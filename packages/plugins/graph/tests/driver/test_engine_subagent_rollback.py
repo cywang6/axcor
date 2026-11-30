@@ -15,7 +15,7 @@
 """子代理回滚异步确认链测试：op 登记立即返回、链推进与拒绝路径。
 
 链每一步以合成通知推进（恢复回执 → 失效落账 + 绑定确认 → 绑定回执 →
-节点重绑新会话 + 操作完成），宿主执行面缺席、驱动不感知。
+节点重绑新会话 + 操作完成），宿主执行面不在位、驱动不感知。
 """
 
 from __future__ import annotations
@@ -202,7 +202,7 @@ def test_subagent_rollback_on_passed_propagates_to_integrated_chain(tmp_path: Pa
 
 
 def test_subagent_chain_action_failures_fail_operation(tmp_path: Path) -> None:
-    """链内动作失败置操作失败：恢复动作按链内操作号、绑定失败按操作号对账。"""
+    """链内动作失败置操作失败：恢复动作按链内操作号、绑定失败按操作号核对。"""
     driver = _running_member_driver(tmp_path)
     driver.handle_op("rollback_subagent", _op_args())
     decide(driver)  # 发恢复动作

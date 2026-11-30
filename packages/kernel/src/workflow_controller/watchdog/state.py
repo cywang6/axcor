@@ -15,7 +15,7 @@
 """Watchdog 数据结构。
 
 Alert 是 fault.* 告警事件的 payload；CallRecord 是超时规则的内存态调用记录
-（stop 即清），NodeClock 是节点累计超时的时钟账（持久化随账本），其余规则
+（stop 即清），NodeClock 是节点累计超时的时钟账（持久化随记录），其余规则
 字段随规则类扩展。
 """
 
@@ -143,19 +143,19 @@ class NodeClock:
     """节点累计超时的时钟账：键为 (run_id, node_id, gen)。
 
     running 段计时、其余状态与暂停冻结；新代次（回滚）换新键从零计时。
-    持久化随 ledger 账本（重启保留已用时间）。
+    持久化随 ledger 记录（重启保留已用时间）。
     """
 
     run_id: str
     node_id: str
     gen: int
     threshold_seconds: int
-    started_at: datetime  # 本代首次开始时刻（告警载荷）
+    started_at: datetime  # 本代首次开始时刻（告警 payload）
     accumulated_seconds: float = 0.0
     running_since: datetime | None = None  # 当前计时段起点；None = 冻结
     fired: bool = False  # 同代同调用只报一次
-    attempt: int = 0  # 最近 attempt 号（告警载荷）
-    session_id: str = ""  # 执行/验收 session（告警载荷，可得范围内）
+    attempt: int = 0  # 最近 attempt 号（告警 payload）
+    session_id: str = ""  # 执行/验收 session（告警 payload，可得范围内）
     verify_session_id: str = ""
 
     def elapsed_seconds_exact(self, now: datetime) -> float:
@@ -166,7 +166,7 @@ class NodeClock:
         return total
 
     def elapsed_seconds(self, now: datetime) -> int:
-        """累计用时（告警载荷的整秒呈现）。"""
+        """累计用时（告警 payload 的整秒呈现）。"""
         return int(self.elapsed_seconds_exact(now))
 
 

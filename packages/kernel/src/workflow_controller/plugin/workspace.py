@@ -99,7 +99,7 @@ class WorkspaceTreeConfig:
 
 @dataclass(frozen=True)
 class PrepareScopeWorkspace(RunAction):
-    """建区动作：宿主在父作用域当前头建子工作区并登记账本。
+    """建区动作：宿主在父作用域当前头建子工作区并登记入记录。
 
     writes 为节点声明的写路径 glob（claims 软预检登记面），可空。
     """
@@ -149,7 +149,7 @@ class RestoreCommitted(RunAction):
 
     无独立回执通知——紧随的建区/绑定动作回执即确认（核心重建闸门接线
     前本动作为纯确认，宿主接受即生效）。restore_binding 为真时表示子
-    代理回滚链：宿主须在此后创建并绑定恢复 session，恢复数据缺席即
+    代理回滚链：宿主须在此后创建并绑定恢复 session，恢复数据缺失即
     动作失败。
     """
 
@@ -165,7 +165,7 @@ class RestoreScope(RunAction):
 
     撤回该组全部副作用（scope_epoch+1、后代子作用域废弃），并准备
     对话恢复数据（截断 + 种子，不启动新 session）；replay_dispatch
-    为真时按组台账校验并携带原始 task 调用参数。
+    为真时按组记录校验并携带原始 task 调用参数。
     """
 
     scope_id: str
@@ -301,7 +301,7 @@ class ScopeIntegrationRejected(RunNotification):
 
 @dataclass(frozen=True)
 class WorkspaceActionFailed(RunNotification):
-    """动作失败回执：错误串供编排层按执行失败收口。"""
+    """动作失败回执：错误串供编排层按执行失败收尾。"""
 
     action: str
     client_op_id: str

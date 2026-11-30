@@ -152,7 +152,7 @@ async def test_writer_local_only_change_with_advanced_parent_does_not_conflict(
 
 
 async def test_real_conflict_rejected_and_scope_marked_conflicted(tmp_path: Path) -> None:
-    """真实合并冲突：集成不发生，冲突载荷齐全，账本转冲突态。"""
+    """真实合并冲突：集成不发生，冲突 payload 齐全，作用域记录转冲突态。"""
     root, _repository, manager = build_workspace(tmp_path)
     (root / "design" / "notes.txt").write_text("v0\n", encoding="utf-8")
     orchestrator = FakeOrchestrator(manager)
@@ -298,7 +298,7 @@ async def test_scope_key_with_colon_round_trips_prepare_and_rebuild(tmp_path: Pa
 
 
 async def test_release_after_integration_prunes_worktree_keeps_branch(tmp_path: Path) -> None:
-    """集成后回收：工作树裁剪、账面转已释放，分支与提交留存。"""
+    """集成后回收：工作树裁剪、记录转已释放，分支与提交留存。"""
     _root, repository, manager = build_workspace(tmp_path)
     orchestrator = FakeOrchestrator(manager)
     await orchestrator.bootstrap_root()
@@ -316,7 +316,7 @@ async def test_release_after_integration_prunes_worktree_keeps_branch(tmp_path: 
     assert branch_head is not None
     assert "design/a.md" in _branch_tree_paths(repository, "node-a")
 
-    # 全部操作三阶段收口，无未完账
+    # 全部操作三阶段收尾，无未完账
     oplog_payload = json.loads((repository.tree_dir / OPLOG_FILENAME).read_text(encoding="utf-8"))
     phases = {operation["phase"] for operation in oplog_payload["operations"]}
     assert phases == {"committed"}

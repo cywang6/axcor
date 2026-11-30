@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""集成协调器测试：两档判定与按路径集成树（直连协调器，不经账本）。"""
+"""集成协调器测试：两档判定与按路径集成树（直连协调器，不经记录）。"""
 
 from __future__ import annotations
 
@@ -174,7 +174,7 @@ async def test_git_merge_policy_auto_merges_disjoint_hunks_of_same_file(tmp_path
 
 
 async def test_git_merge_policy_rejects_real_conflict_with_payload(tmp_path: Path) -> None:
-    """可合并档：同片段不同改动的真实冲突被拒，载荷齐全。"""
+    """可合并档：同片段不同改动的真实冲突被拒，payload 齐全。"""
     root, repository, coordinator, _refs = await _setup(tmp_path, policy=ConflictPolicy.GIT_MERGE)
     (root / "design" / "notes.txt").write_text(NOTES_BASE, encoding="utf-8")
     await coordinator.commit_pending_state(

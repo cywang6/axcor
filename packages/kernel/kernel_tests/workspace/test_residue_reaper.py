@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""工作区残留 TTL 清理器测试：崩溃残留树 + 过期账本行。"""
+"""工作区残留 TTL 清理器测试：崩溃残留树 + 过期记录行。"""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def _plant_tree(original: Path, sid: str) -> Path:
 
 
 async def _plant_tree_rows(db_path: Path, sid: str) -> None:
-    """给残留树落检查点行（根 + 主写者 + 子代理三层）与作用域账本行（根 + 主写者）。"""
+    """给残留树落检查点行（根 + 主写者 + 子代理三层）与作用域记录行（根 + 主写者）。"""
     import sqlite3
 
     from workflow_controller.core.checkpoints import (
@@ -152,7 +152,7 @@ def _reaper(
 
 
 async def test_reaps_crash_residual_tree_and_rows(tmp_path: Path) -> None:
-    """会话已消失 + 树超 TTL → 整树回收 + 三层检查点行与作用域账本行删除。"""
+    """会话已消失 + 树超 TTL → 整树回收 + 三层检查点行与作用域记录行删除。"""
     original = tmp_path / "proj"
     original.mkdir()
     sid = uuid.uuid4().hex

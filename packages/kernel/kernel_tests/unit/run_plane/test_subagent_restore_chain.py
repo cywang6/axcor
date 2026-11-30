@@ -183,7 +183,7 @@ class ChainHarness:
         raise AssertionError(f"回执超时：{kind.__name__}")
 
     def run_events(self, event_type: str) -> list[dict[str, Any]]:
-        """读取指定类型的 run 键事件载荷。"""
+        """读取指定类型的 run 键事件 payload。"""
         rows = self.so.event_router.default_store.get_run_events_sync(self.run_id)
         return [dict(row["data"]) for row in rows if row["event_type"] == event_type]
 
@@ -199,7 +199,7 @@ class ChainHarness:
         )
 
     async def wait_scope_epoch(self, scope_id: str, epoch: int) -> None:
-        """等待作用域账面达到指定代次。"""
+        """等待作用域记录达到指定代次。"""
         deadline = asyncio.get_running_loop().time() + 30.0
         while asyncio.get_running_loop().time() < deadline:
             scopes = await self.coord.list_run_scopes(self.run_id)
@@ -210,7 +210,7 @@ class ChainHarness:
         raise AssertionError(f"作用域代次超时：{scope_id} e{epoch}")
 
     async def finish(self) -> None:
-        """收口 run 并等待终态。"""
+        """收尾 run 并等待终态。"""
         _FINISH[id(self)] = True
         self.coord.notify_run(self.run_id, TimerFired(timer_id="test-finish"))
         deadline = asyncio.get_running_loop().time() + 30.0
@@ -282,7 +282,7 @@ def _write_transcript(tmp_path: Path) -> Path:
 
 
 async def _node_workspace_path(h: ChainHarness) -> Path:
-    """节点作用域工作区路径（账面查询）。"""
+    """节点作用域工作区路径（记录查询）。"""
     scopes = await h.coord.list_run_scopes(h.run_id)
     row = next(s for s in scopes if s["scope_id"] == "node-a")
     return Path(row["workspace_path"])
@@ -327,7 +327,7 @@ async def test_group_rollback_withdraws_integrated_sibling_changes(
         # 失效范围 = 组检查点之后全部：A 的集成修改与父检出变化一并撤回
         assert not (node_ws / "out" / "a.txt").exists()
         assert (node_ws / "design" / "base.md").read_text(encoding="utf-8") == "base\n"
-        # 后代子代理工作区废弃：B 的工作区已移除、账面各自换代
+        # 后代子代理工作区废弃：B 的工作区已移除、记录各自换代
         assert not Path(outcome_b.child_cwd).exists()
         await h.wait_scope_epoch("node-a-c2", 2)
         scopes = {s["scope_id"]: s for s in await h.coord.list_run_scopes(h.run_id)}
@@ -483,7 +483,7 @@ async def test_restore_fails_before_reset_when_restore_data_unavailable(
             )
         )
         unbound = await h.wait_note(WorkspaceActionFailed, client_op_id="op-1")
-        assert "恢复数据缺席" in unbound.error
+        assert "恢复数据缺失" in unbound.error
         assert not h.restore_seed_dir("rs-1").exists()
         assert h.so.resumed == []
     finally:

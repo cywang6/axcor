@@ -93,7 +93,7 @@ async def test_unmerged_rollback_rebuilds_on_latest_integration_head(tmp_path: P
     # 恢复复位与回滚重排共同收敛，不影响链路）
     await env.coord.pause_run(run_id)
 
-    # 回滚前快照：根检出文件、作用域账面与 n1 检查点行（零变化比对基准）
+    # 回滚前快照：根检出文件、作用域记录与 n1 检查点行（零变化比对基准）
     work_root = env.tmp / "wd"
     pre_files = {p.name: p.read_text(encoding="utf-8") for p in work_root.iterdir() if p.is_file()}
     pre_scopes = {s["scope_id"]: s for s in await env.coord.list_run_scopes(run_id)}
@@ -173,7 +173,7 @@ async def test_unmerged_rollback_rebuilds_on_latest_integration_head(tmp_path: P
             },
         )
 
-    # 账本断言：旧作用域废弃换代、集成线与失效集外作用域零变化
+    # 记录断言：旧作用域废弃换代、集成线与失效集外作用域零变化
     scopes = {s["scope_id"]: s for s in await env.coord.list_run_scopes(run_id)}
     old = scopes[n2_scope_id]
     assert old["state"] == "discarded"
@@ -189,7 +189,7 @@ async def test_unmerged_rollback_rebuilds_on_latest_integration_head(tmp_path: P
     ):
         assert n1_post[key] == n1_scope[key]
     assert not n2_old_workspace.exists()  # 旧工作区已随废弃移除
-    # n1 检查点行零变化（失效集外账本双断言之检查点侧）
+    # n1 检查点行零变化（失效集外记录双断言之检查点侧）
     post_n1_checkpoints = await env.coord.list_run_checkpoints(
         run_id, scope_id=n1_scope["scope_id"]
     )

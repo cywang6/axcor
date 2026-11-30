@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""作用域树账本测试：CRUD、两层代次与生命周期。"""
+"""作用域树记录测试：CRUD、两层代次与生命周期。"""
 
 from __future__ import annotations
 
@@ -247,7 +247,7 @@ async def test_abandon_discards_subtree_and_advances_epochs() -> None:
 
 
 async def test_abandon_released_scope_bumps_epoch_only() -> None:
-    """验收失败回滚的常态路径：目标已集成并释放，废弃只做账面换代。"""
+    """验收失败回滚的常态路径：目标已集成并释放，废弃只做记录换代。"""
     tree = await _tree_with_active_writer()
     await tree.set_state("node-a", ScopeState.AWAITING_INTEGRATION)
     await tree.set_state("node-a", ScopeState.INTEGRATED)

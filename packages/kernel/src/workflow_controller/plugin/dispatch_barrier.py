@@ -48,7 +48,7 @@ DISPATCH_TOOL_NAMES = ("Task", "Agent")
 
 
 class DispatchCapability(StrEnum):
-    """派发屏障五项能力：拦截 / cwd 注入 / 本地静止 / 锚点 / 组仲裁。"""
+    """派发屏障五项能力：拦截 / cwd 注入 / 本地静止 / 定位点 / 组仲裁。"""
 
     TASK_PRE_INTERCEPT = "task_pre_intercept"
     CHILD_CWD_INJECTION = "child_cwd_injection"
@@ -75,8 +75,8 @@ _NO_CAPABILITIES = frozenset[DispatchCapability]()
 
 # claude SDK（进程内 hook，经 claude_agent_sdk 0.2.184 + 捆绑 CLI 2.1.327
 # 输入面核验，均为代码级结论、未经真实模型验证）：PreToolUse 回调先于
-# 工具执行；父会话停在工具调用上结构性静止；回调载荷带
-# session/tool_use/prompt 上下文、锚点可在派发前形成；写文件类工具前置
+# 工具执行；父会话停在工具调用上结构性静止；回调 payload 带
+# session/tool_use/prompt 上下文、定位点可在派发前形成；写文件类工具前置
 # 拦截 matcher 可自建。
 _SDK_CODE_LEVEL_CAPS = frozenset(
     {

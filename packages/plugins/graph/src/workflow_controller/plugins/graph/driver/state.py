@@ -55,7 +55,7 @@ def default_node() -> dict[str, Any]:
         "subgraph_node_ids": None,
         "subgraph_nodes": None,
         "subgraph_output": None,
-        # 节点作用域工作区映射：恢复后续跑与重试废弃的账面依据
+        # 节点作用域工作区映射：恢复后续跑与重试废弃的记录依据
         "workspace_scope_id": None,
         "workspace_scope_epoch": 0,
         "workspace_path": None,

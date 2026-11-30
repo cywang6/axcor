@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""作用域检查点账本测试：建表迁移、行读写与形态校验。"""
+"""作用域检查点记录测试：建表迁移、行读写与形态校验。"""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ def db_path(tmp_path: Path) -> Path:
 
 @pytest.fixture
 async def store(db_path: Path) -> AsyncIterator[CheckpointStore]:
-    """先经 run 记录库统一迁移铺表，再开检查点账本。"""
+    """先经 run 记录库统一迁移铺表，再开检查点记录。"""
     await RunStore(db_path).list_runs()
     checkpoints = CheckpointStore(db_path)
     yield checkpoints
@@ -180,7 +180,7 @@ class TestCheckpointRoundtrip:
         assert loaded.trigger is CheckpointTrigger.SCOPE_START
         assert loaded.barrier_quality is BarrierQuality.PRECISE
         assert loaded.scope_kind is ScopeKind.MAIN_WRITER
-        assert loaded.dispatch_anchor is None  # 非屏障检查点无锚点
+        assert loaded.dispatch_anchor is None  # 非屏障检查点无定位点
         assert loaded.claims == ()
 
     async def test_before_child_roundtrip_anchor_claims_and_child_map(

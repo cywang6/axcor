@@ -280,7 +280,7 @@ async def test_finalize_syncs_terminal_and_prunes_tree(tmp_path):
     view = await h.host.live_view("sess-1")
     assert view["state"] == "synced"
     assert view["final_sync"]["removed"] == ["run.log"]
-    # 幂等：重复收口返回原结论
+    # 幂等：重复收尾返回原结论
     again = await h.host.finalize_session("sess-1")
     assert again == report
 
@@ -306,7 +306,7 @@ async def test_finalize_conflict_retains_workspace(tmp_path):
     assert view["state"] == "retained"
     assert view["final_sync"]["conflict_paths"] == ["design/base.md"]
 
-    # 会话续用保留树：重激活后回到运行态，外部变化解除即收口成功
+    # 会话续用保留树：重激活后回到运行态，外部变化解除即收尾成功
     await h.host.prepare_session(h.sessions["sess-1"])
     (h.original / "design" / "base.md").write_text("base\n", encoding="utf-8")
     retry = await h.host.finalize_session("sess-1")
@@ -330,7 +330,7 @@ async def test_baseline_external_addition_survives_sync(tmp_path):
 
 
 async def test_crash_reopen_recovers_tree(tmp_path):
-    """崩溃重开：注册表丢失后从作用域账本表重建，工作区续用。"""
+    """崩溃重开：注册表丢失后从作用域记录表重建，工作区续用。"""
     h = Harness(tmp_path)
     await h.migrate()
     session = h.add_session("sess-1")
@@ -347,7 +347,7 @@ async def test_crash_reopen_recovers_tree(tmp_path):
         r for r in await fresh_host.list_checkpoints("sess-1") if r["scope_id"] == "sess-1-main"
     ]
     assert rows
-    # 重建后终态同步照常收口
+    # 重建后终态同步照常收尾
     report = await fresh_host.finalize_session("sess-1")
     assert not report.refused
     assert (h.original / "design" / "base.md").read_text(encoding="utf-8") == "in-flight\n"
@@ -361,7 +361,7 @@ async def test_crash_window_between_prepare_and_checkpoint_row(tmp_path):
     await h.migrate()
     session = h.add_session("sess-1")
     entry = await h.host.prepare_session(session)
-    # 砍掉主写者的 scope_start 行：账本行仍在（建区已落账），工作区/分支也仍在盘上
+    # 砍掉主写者的 scope_start 行：记录行仍在（建区已落账），工作区/分支也仍在盘上
     conn = sqlite3.connect(h.db_path)
     conn.execute(
         "DELETE FROM scope_checkpoints WHERE scope_id = ?", (entry.tree.main_writer_scope_id,)
@@ -381,7 +381,7 @@ async def test_crash_window_between_prepare_and_checkpoint_row(tmp_path):
 
 
 async def test_reopen_after_terminal_integration_rebuilds_main_writer(tmp_path, monkeypatch):
-    """终态集成后、同步前崩溃重开：主写者按已集成重建，废弃后在当前头重建，收口照常。"""
+    """终态集成后、同步前崩溃重开：主写者按已集成重建，废弃后在当前头重建，收尾照常。"""
     h = Harness(tmp_path)
     await h.migrate()
     session = h.add_session("sess-1")
@@ -406,7 +406,7 @@ async def test_reopen_after_terminal_integration_rebuilds_main_writer(tmp_path, 
     assert (h.managed_dir("sess-1") / "design" / "base.md").read_text(
         encoding="utf-8"
     ) == "terminal\n"
-    # 再次收口：新代次的集成操作不与崩溃前的操作号相撞
+    # 再次收尾：新代次的集成操作不与崩溃前的操作号相撞
     synced = await fresh_host.finalize_session("sess-1")
     assert not synced.refused
     assert (h.original / "design" / "base.md").read_text(encoding="utf-8") == "terminal\n"
@@ -569,7 +569,7 @@ async def test_subagent_rollback_restores_group_and_binds_session(
     assert h.host.owns(result["restored_session_id"])
     view = await h.host.live_view(result["restored_session_id"])
     assert view["state"] == "active"
-    # 恢复会话仍可终态收口（别名解析到同一棵树）
+    # 恢复会话仍可终态收尾（别名解析到同一棵树）
     report = await h.host.finalize_session(result["restored_session_id"])
     assert not report.refused
 

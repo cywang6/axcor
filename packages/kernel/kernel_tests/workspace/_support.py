@@ -81,7 +81,7 @@ def build_workspace(
     claims_enforce: bool = False,
     scope_tree: ScopeTree | None = None,
 ) -> tuple[Path, WorkspaceRepository, WorkspaceManager]:
-    """装配根目录、私有仓与工作区管理器，不初始化根作用域；账本缺省只在内存维护。"""
+    """装配根目录、私有仓与工作区管理器，不初始化根作用域；记录缺省只在内存维护。"""
     root = tmp_path / "root"
     root.mkdir()
     make_user_root(root)
@@ -153,5 +153,5 @@ class FakeOrchestrator:
         )
 
     async def release(self, scope_id: str) -> ScopeRecord:
-        """回收作用域工作区，回传回收后的账本行。"""
+        """回收作用域工作区，回传回收后的记录行。"""
         return await self._manager.release_scope(scope_id)

@@ -16,7 +16,7 @@
 
 混合批量端到端（受理 → 集成线回退 → 谱系失效与吸收 → 废弃切片 → 重建
 → 整图完成）、归并等价性、原子拒绝零改动、并发交错防护、迟到回执落账
-与各相位崩溃注入后的幂等收口。命令自证回滚轮次：首轮工作区无标记文件
+与各相位崩溃注入后的幂等收尾。命令自证回滚轮次：首轮工作区无标记文件
 即长眠/失败，回滚重建后的工作区含上游产出即快速通过。
 """
 
@@ -101,12 +101,12 @@ async def _wait_op_phase(env: GraphRunPlaneEnv, run_id: str, operation_id: str, 
 
 
 def _scope_row(owner: str, rows: dict) -> dict:
-    """按 owner 取作用域账面行。"""
+    """按 owner 取作用域记录行。"""
     return next(row for row in rows.values() if row["owner_ref"] == owner)
 
 
 async def _run_scopes(env: GraphRunPlaneEnv, run_id: str) -> dict[str, dict]:
-    """作用域账面（scope_id 键）。"""
+    """作用域记录（scope_id 键）。"""
     return {row["scope_id"]: row for row in await env.coord.list_run_scopes(run_id)}
 
 
@@ -121,7 +121,7 @@ def _rollback_edge_counts(env: GraphRunPlaneEnv, run_id: str) -> Counter:
 def _mixed_batch_workflow(tmp: Path) -> Path:
     """混合批量现场。
 
-    p1 已集成（回退锚点，首轮 one-before / 重跑 one-after 自证回退）、
+    p1 已集成（回退定位点，首轮 one-before / 重跑 one-after 自证回退）、
     p2 保留者（同基线并行集成）、d1 依赖 p1（谱系失效）、u1 未合并目标
     （基线含 p1 集成 → 回退连带吸收）、u2 未合并目标（独立基线 → 走废弃
     切片，f 失败闸门在恢复期挡住重排抢跑）、d2 为 u2 下游。
@@ -203,7 +203,7 @@ async def _register_two_chains_same_round(
 
 
 def _assert_mixed_final_ledger(env: GraphRunPlaneEnv, run_id: str, record: dict) -> None:
-    """混合链收口的账面终态（混合端到端与崩溃注入共用，须在整图完成后调用）。"""
+    """混合链收尾的记录终态（混合端到端与崩溃注入共用，须在整图完成后调用）。"""
     assert record["phase"] == "succeeded"
     assert record["new_gen"] == 1
     assert record["new_root_epoch"] == 2
@@ -294,7 +294,7 @@ async def test_mixed_batch_end_to_end_full_chain(tmp_path: Path) -> None:
     assert replay["phase"] == "succeeded"
     assert replay["merged_from"] == {"u1": "集成线回退"}
 
-    # 作用域账本（run 终态后树运行时退出、账面不可查，须在完成前断言）：
+    # 作用域记录（run 终态后树运行时退出、记录不可查，须在完成前断言）：
     # 根代次 +1；被撤/吸收/切片目标旧作用域废弃换代；保留者 p2 零变化
     scopes = await _run_scopes(env, run_id)
     assert scopes[f"{run_id}-root"]["root_epoch"] == 2
@@ -336,7 +336,7 @@ async def _run_scene_to_completion(
 
 
 def _execution_ledger(env: GraphRunPlaneEnv, run_id: str) -> tuple:
-    """执行结果口径：节点态/代次、回滚预算、回滚边多重集、归档实例键。"""
+    """执行结果摘要：节点态/代次、回滚预算、回滚边多重集、归档实例键。"""
     snap = env.driver_of(run_id).state.snapshot()
     return (
         {nid: (info["status"], info["gen"]) for nid, info in snap["nodes"].items()},
@@ -357,7 +357,7 @@ def _root_checkout(env: GraphRunPlaneEnv) -> dict[str, str]:
 
 
 def _merge_equivalence_workflow(tmp: Path) -> Path:
-    """未合并归并现场：u 失败（回滚锚点）、v 为其后代且长眠（未合并目标）。"""
+    """未合并归并现场：u 失败（回滚定位点）、v 为其后代且长眠（未合并目标）。"""
     nodes = [
         _bash_node("w", "echo w-ok > w.txt"),
         _bash_node("u", "if [ -f w.txt ]; then echo u-ok > u.txt; else exit 1; fi"),
@@ -427,7 +427,7 @@ async def test_batch_with_descendant_equivalent_to_ancestor_only(
             "v.txt": "v-ok",
         }
     )
-    # 归并账不同：携带后代目标的请求记 merged_from（可审计），锚点单独请求无
+    # 归并账不同：携带后代目标的请求记 merged_from（可审计），定位点单独请求无
     assert record_a["merged_from"] == {"v": "u"}
     assert record_b["merged_from"] == {}
     # 无已合并桶：不做集成线回退
@@ -519,7 +519,7 @@ async def test_cross_bucket_batch_equivalent_to_single_ancestor_rollback(
 
 def _lineage_staleness_workflow(tmp: Path) -> Path:
     """阶段一交错现场：c 失败（他者回滚目标，其后代含已合并 a）、a 已集成
-    （批量回滚目标，回退锚点）、d 依赖 a（谱系失效）、k 依赖 c 长眠保活。
+    （批量回滚目标，回退定位点）、d 依赖 a（谱系失效）、k 依赖 c 长眠保活。
 
     他者回滚 c 的 reset 集含后代 a：其计划先行落账会把 a 的代次推进到
     批量链登记时的期望之上，批量链回退回执命中过期谱系计划。
@@ -552,7 +552,7 @@ async def test_concurrent_rollback_stales_lineage_plan_fails_with_cleanup(
     tmp_path: Path,
 ) -> None:
     """并发交错阶段一：他者回滚先行推进已合并目标代次——批量链回退回执
-    命中过期谱系计划，按实际失效清单以新鲜代收口落账后操作置 failed；
+    命中过期谱系计划，按实际失效清单以新鲜代收尾落账后操作置 failed；
     失效覆盖不丢、代次单调不回退、归档键不碰撞。"""
     env = GraphRunPlaneEnv(tmp_path)
     yaml_path = _lineage_staleness_workflow(env.tmp)
@@ -580,7 +580,7 @@ async def test_concurrent_rollback_stales_lineage_plan_fails_with_cleanup(
     assert (await env.store.get(run_id)).status == "paused"
     await env.coord.resume_run(run_id)
 
-    # 回退只发生一次（根代次恰好 +1）；代次单调：a 0→1（他者）→2（收口）
+    # 回退只发生一次（根代次恰好 +1）；代次单调：a 0→1（他者）→2（收尾）
     scopes = await _run_scopes(env, run_id)
     assert scopes[f"{run_id}-root"]["root_epoch"] == 2
     # 失效覆盖不丢：回执失效集（a/d）与显式目标全部被重置过
@@ -588,9 +588,9 @@ async def test_concurrent_rollback_stales_lineage_plan_fails_with_cleanup(
         assert env.node_info(run_id, node_id)["gen"] == 2, node_id
     assert env.node_info(run_id, "c")["gen"] == 1
     assert env.node_info(run_id, "k")["gen"] == 1
-    # 回滚边不重：他者一条（c）、收口一条（a，从推进后代次到新鲜代）
+    # 回滚边不重：他者一条（c）、收尾一条（a，从推进后代次到新鲜代）
     assert _rollback_edge_counts(env, run_id) == Counter({("c", 0, "c", 1): 1, ("a", 1, "a", 2): 1})
-    # 归档键不碰撞：他者计划归档一轮（c/k/a/d 的 0 代）、收口再归档 a/d 的 1 代
+    # 归档键不碰撞：他者计划归档一轮（c/k/a/d 的 0 代）、收尾再归档 a/d 的 1 代
     retired = set(env.driver_of(run_id).state.snapshot()["retired_instances"])
     assert retired == {"c#0", "k#0", "a#0", "a#1", "d#0", "d#1"}
 
@@ -606,7 +606,7 @@ async def test_concurrent_rollback_stales_lineage_plan_fails_with_cleanup(
 
 
 def _slice_monotonicity_workflow(tmp: Path) -> Path:
-    """阶段二交错现场：a 已集成（批量回滚目标，回退锚点）、d 依赖 a（谱系
+    """阶段二交错现场：a 已集成（批量回滚目标，回退定位点）、d 依赖 a（谱系
     失效）、c 失败（他者回滚目标，其后代 u 为批量链未合并目标）、u 长眠保活。
 
     他者回滚 c 的 reset 集含后代 u：其计划先行落账推进 u 的代次但不动 u
@@ -638,7 +638,7 @@ async def _slice_skip_scene_ready(env: GraphRunPlaneEnv, run_id: str) -> bool:
 
 async def test_concurrent_rollback_skips_advanced_slice_target(tmp_path: Path) -> None:
     """并发交错阶段二：他者回滚推进未合并目标代次——切片按单调性核验
-    跳过落账（失效覆盖由他者计划承担，不丢不重），操作照常收口。"""
+    跳过落账（失效覆盖由他者计划承担，不丢不重），操作照常收尾。"""
     env = GraphRunPlaneEnv(tmp_path)
     yaml_path = _slice_monotonicity_workflow(env.tmp)
     run_id = await env.start_graph_run(yaml_path=yaml_path)
@@ -780,7 +780,7 @@ async def test_late_abandon_receipt_after_failure_still_falls_slice(
 
 
 async def _crash_run_task(env: GraphRunPlaneEnv, run_id: str) -> None:
-    """模拟进程崩溃：取消 run 任务（无任何收尾），现场留给恢复对账。"""
+    """模拟进程崩溃：取消 run 任务（无任何收尾），现场留给恢复核对。"""
     task = env.coord._tasks.get(run_id)
     assert task is not None, "run 任务不在册（可能已终态）"
     done = asyncio.Event()
@@ -814,7 +814,7 @@ async def _reboot_and_recover(tmp: Path) -> GraphRunPlaneEnv:
 async def _crash_recovery_assertions(
     rebooted: GraphRunPlaneEnv, run_id: str, operation_id: str
 ) -> None:
-    """崩溃恢复后的收口断言：操作幂等收口、整图完成、终态账面与文件一致。"""
+    """崩溃恢复后的收尾断言：操作幂等收尾、整图完成、终态记录与文件一致。"""
     record = await _wait_op_phase(rebooted, run_id, operation_id, "succeeded")
     # 根代次恰 +1（run 终态后树运行时退出，须在完成前断言回退未重复执行）
     scopes = await _run_scopes(rebooted, run_id)
@@ -874,9 +874,9 @@ async def test_crash_at_retracting_phase_recovers_idempotently(tmp_path: Path) -
         "crash-retracting",
         expected_root_epoch=1,
     )
-    # 回退动作在途（真实 git 重放进行中）时取消任务
+    # 回退动作进行中（真实 git 重放进行中）时取消任务
     await _crash_at_operation_phase(env, run_id, "crash-retracting", "retracting")
-    # 等被取消任务触发的孤儿子进程（git 引用推进）落定，恢复按盘上事实对账
+    # 等被取消任务触发的孤儿子进程（git 引用推进）落定，恢复按盘上事实核对
     await asyncio.sleep(0.5)
 
     rebooted = await _reboot_and_recover(tmp_path)
@@ -898,8 +898,8 @@ async def test_crash_at_retracting_phase_recovers_idempotently(tmp_path: Path) -
 
 
 async def test_crash_at_abandoning_phase_recovers_idempotently(tmp_path: Path) -> None:
-    """废弃中崩溃：谱系失效已落账、未合并目标的废弃在途（部分账已落），
-    恢复后重发废弃按稳定动作号幂等收口——切片恰落一次、不重复废弃。"""
+    """废弃中崩溃：谱系失效已落账、未合并目标的废弃进行中（部分账已落），
+    恢复后重发废弃按稳定动作号幂等收尾——切片恰落一次、不重复废弃。"""
     env = GraphRunPlaneEnv(tmp_path)
     yaml_path = _mixed_batch_workflow(env.tmp)
     run_id = await env.start_graph_run(yaml_path=yaml_path)
@@ -929,7 +929,7 @@ async def test_crash_at_abandoning_phase_recovers_idempotently(tmp_path: Path) -
 
 async def test_crash_at_rebuilding_phase_recovers_idempotently(tmp_path: Path) -> None:
     """重建中崩溃：全部失效账已落（切片/covered 持久化），恢复后不重复落账、
-    重建照常收口，整图完成。"""
+    重建照常收尾，整图完成。"""
     env = GraphRunPlaneEnv(tmp_path)
     yaml_path = _mixed_batch_workflow(env.tmp)
     run_id = await env.start_graph_run(yaml_path=yaml_path)
@@ -948,7 +948,7 @@ async def test_crash_at_rebuilding_phase_recovers_idempotently(tmp_path: Path) -
     )
     await env.coord.resume_run(run_id)
     record = await _crash_at_operation_phase(env, run_id, "crash-rebuilding", "rebuilding")
-    # 崩溃点：全部显式目标账已落（谱系 + 切片），重建未收口
+    # 崩溃点：全部显式目标账已落（谱系 + 切片），重建未收尾
     assert record["lineage_done"] is True
     assert set(record["slices"]) == {"u2"}
 
@@ -957,11 +957,11 @@ async def test_crash_at_rebuilding_phase_recovers_idempotently(tmp_path: Path) -
 
 
 def _terminal_finalize_workflow(tmp: Path) -> Path:
-    """终态化收口现场：p1 已集成（回退锚点）、m 依赖 p1（首轮过、重跑轮因
+    """终态化收尾现场：p1 已集成（回退定位点）、m 依赖 p1（首轮过、重跑轮因
     新产出必失败——跳过传播源）、x 依赖 m 长眠（未合并目标，回退连带吸收）。
 
     回滚后 p1 重跑产出 one-after 使 m 重跑失败，x（依赖 m）被失败传播置
-    skipped 且无新工作区——操作按终态收口，恰发生在整图失败收口的同一轮。
+    skipped 且无新工作区——操作按终态收尾，恰发生在整图失败收尾的同一轮。
     """
     nodes = [
         _bash_node(
@@ -980,7 +980,7 @@ def _terminal_finalize_workflow(tmp: Path) -> Path:
 
 
 async def _terminal_scene_ready(env: GraphRunPlaneEnv, run_id: str) -> bool:
-    """p1/p2/m 已集成、x 长眠保活（终态化收口现场）。"""
+    """p1/p2/m 已集成、x 长眠保活（终态化收尾现场）。"""
     return (
         all(env.node_info(run_id, n)["status"] == "passed" for n in ("p1", "p2", "m"))
         and env.node_info(run_id, "x")["status"] == "running"
@@ -991,12 +991,12 @@ async def _terminal_scene_ready(env: GraphRunPlaneEnv, run_id: str) -> bool:
 async def test_rebuilding_terminal_finalization_completes_in_failure_round(
     tmp_path: Path,
 ) -> None:
-    """rebuilding 终态收口：被吸收目标被失败传播置 skipped 且无新工作区时，
-    操作在该轮按终态收口记入操作记录（与工作区就绪路径可区分），不悬挂。"""
+    """rebuilding 终态收尾：被吸收目标被失败传播置 skipped 且无新工作区时，
+    操作在该轮按终态收尾记入操作记录（与工作区就绪路径可区分），不悬挂。"""
     env = GraphRunPlaneEnv(tmp_path)
     yaml_path = _terminal_finalize_workflow(env.tmp)
     run_id = await env.start_graph_run(yaml_path=yaml_path)
-    await _wait_until(lambda: _terminal_scene_ready(env, run_id), 30.0, "终态化收口现场未就绪")
+    await _wait_until(lambda: _terminal_scene_ready(env, run_id), 30.0, "终态化收尾现场未就绪")
 
     await env.coord.pause_run(run_id)
     await _request_batch_rollback(
@@ -1025,7 +1025,7 @@ async def test_rebuilding_terminal_finalization_completes_in_failure_round(
     assert _rollback_edge_counts(env, run_id) == Counter(
         {("p1", 0, "p1", 1): 1, ("x", 0, "x", 1): 1}
     )
-    # m 重跑失败使整图失败——操作收口与整图失败同轮（晚于终局评估即悬挂）
+    # m 重跑失败使整图失败——操作收尾与整图失败同轮（晚于终局评估即悬挂）
     run = await await_run_status(env, run_id, {"failed"}, timeout_s=60.0)
     assert run.status == "failed"
     # 根检出：保留者与 p1 新代产出在场；m 旧产出随回退撤除且重跑失败未再集成
@@ -1033,7 +1033,7 @@ async def test_rebuilding_terminal_finalization_completes_in_failure_round(
 
 
 async def test_invalid_target_rejects_whole_request_zero_change(tmp_path: Path) -> None:
-    """原子拒绝：任一目标代次不符整体拒绝，文件/账本/编排状态零改动。"""
+    """原子拒绝：任一目标代次不符整体拒绝，文件/作用域记录/编排状态零改动。"""
     env = GraphRunPlaneEnv(tmp_path)
     yaml_path = _mixed_batch_workflow(env.tmp)
     run_id = await env.start_graph_run(yaml_path=yaml_path)
@@ -1071,7 +1071,7 @@ async def test_invalid_target_rejects_whole_request_zero_change(tmp_path: Path) 
             "reject-2",
         )
 
-    # 快照级零改动：根检出逐字节、作用域账本、节点档案与操作账全一致
+    # 快照级零改动：根检出逐字节、作用域记录、节点档案与操作账全一致
     post_files = {p.name: p.read_bytes() for p in work_root.iterdir() if p.is_file()}
     assert post_files == pre_files
     assert await _run_scopes(env, run_id) == pre_scopes
@@ -1106,7 +1106,7 @@ def _empty_integration_workflow(tmp: Path) -> Path:
 
 
 async def _empty_scene_ready(env: GraphRunPlaneEnv, run_id: str) -> bool:
-    """空集成现场就绪：a/b/c 已通过、down 长眠在途。"""
+    """空集成现场就绪：a/b/c 已通过、down 长眠运行中。"""
     return (
         all(env.node_info(run_id, n)["status"] == "passed" for n in ("a", "b", "c"))
         and env.node_info(run_id, "down")["status"] == "running"
@@ -1168,7 +1168,7 @@ async def test_batch_rollback_with_empty_integration_node(tmp_path: Path) -> Non
 
 
 def _empty_only_rollback_workflow(tmp: Path) -> Path:
-    """仅空集成目标回滚现场：b 首轮无文件改动，a/c 各写一文件，down 短眠在途。"""
+    """仅空集成目标回滚现场：b 首轮无文件改动，a/c 各写一文件，down 短眠运行中。"""
     nodes = [
         _bash_node("b", "true"),
         _bash_node("a", "printf a > a.txt", depends_on=["b"]),
@@ -1181,7 +1181,7 @@ def _empty_only_rollback_workflow(tmp: Path) -> Path:
 async def test_batch_rollback_of_only_empty_node_keeps_inflight_downstream(
     tmp_path: Path,
 ) -> None:
-    """仅回滚空集成节点（不暂停）：线不动、根代次不推进，在途下游不重跑、
+    """仅回滚空集成节点（不暂停）：线不动、根代次不推进，运行中的下游不重跑、
     其集成不被旧根代次拒绝，整图完成。"""
     env = GraphRunPlaneEnv(tmp_path)
     yaml_path = _empty_only_rollback_workflow(env.tmp)
@@ -1192,7 +1192,7 @@ async def test_batch_rollback_of_only_empty_node_keeps_inflight_downstream(
     a_before = dict(_scope_row("a", pre_scopes))
     b_old = _scope_row("b", pre_scopes)["scope_id"]
 
-    # 不暂停：down 在途时直接受理（线不动形态的可达现场）
+    # 不暂停：down 进行中时直接受理（线不动形态的可达现场）
     result = await _request_batch_rollback(
         env,
         run_id,
@@ -1215,11 +1215,11 @@ async def test_batch_rollback_of_only_empty_node_keeps_inflight_downstream(
     for key in ("scope_epoch", "root_epoch", "state", "integration_base_commit"):
         assert a_after[key] == a_before[key], key
 
-    # 编排：空集成目标换代重跑；谱系与在途下游不受牵连（不重跑）
+    # 编排：空集成目标换代重跑；谱系与运行中的下游不受牵连（不重跑）
     assert env.node_info(run_id, "b")["gen"] == 1
     for node_id in ("a", "c", "down"):
         assert env.node_info(run_id, node_id)["gen"] == 0, node_id
 
-    # 在途下游完成后照常集成（基线仍属当前根代次），整图完成不失败
+    # 运行中的下游完成后照常集成（基线仍属当前根代次），整图完成不失败
     await await_run_status(env, run_id, {"completed"}, timeout_s=60.0)
     assert _root_checkout(env) == {"a.txt": "a", "c.txt": "c", "down.txt": "done"}

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""工作区作用域树：私有仓、作用域账本（内存账本与落表存储）、写入闸门与三阶段操作日志。"""
+"""工作区作用域树：私有仓、作用域记录（内存记录与落表存储）、写入闸门与三阶段操作日志。"""
 
 from workflow_controller.core.workspace.actions import (
     AbandonScope,

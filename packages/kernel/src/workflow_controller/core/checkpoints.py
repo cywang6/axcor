@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""作用域检查点账本——回滚恢复点的持久化行。
+"""作用域检查点记录——回滚恢复点的持久化行。
 
 scope_checkpoints 表住项目库 events.db，建表归 run 记录库的统一迁移管理，
 本模块只提供读写面、不自行建表。每行绑定「文件态提交引用 + 可选对话恢复
-锚点 + 不透明编排状态引用」；文件提交引用必须先于行存在（record 入口强制
+定位点 + 不透明编排状态引用」；文件提交引用必须先于行存在（record 入口强制
 workspace_commit 必填）。遗留插件在同一库内维护自己的旧检查点表，以旧列集
 继续读写，与本表互不相扰。
 """
@@ -65,7 +65,7 @@ class BarrierQuality(StrEnum):
 
 @dataclass(frozen=True)
 class DispatchAnchor:
-    """派发屏障内形成的对话恢复锚点六元组（子会话诞生前即可写出）。"""
+    """派发屏障内形成的对话恢复定位点六元组（子会话诞生前即可写出）。"""
 
     parent_native_session_id: str
     parent_message_id: str
@@ -187,7 +187,7 @@ def _tree_scope_ids(conn: sqlite3.Connection, root_scope_id: str) -> set[str]:
 
 
 class CheckpointStore:
-    """作用域检查点账本的读写面（建表归 run 记录库统一迁移）。"""
+    """作用域检查点记录的读写面（建表归 run 记录库统一迁移）。"""
 
     def __init__(self, db_path: Path) -> None:
         """只记路径不落盘：连接与表核查随首次访问发生。"""
@@ -418,14 +418,14 @@ class CheckpointStore:
         return self._conn
 
     def _require_scope_checkpoints_table(self, conn: sqlite3.Connection) -> None:
-        """表缺席即快速失败：须经 run 记录库统一迁移铺设。"""
+        """表缺失即快速失败：须经 run 记录库统一迁移铺设。"""
         present = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scope_checkpoints'"
         ).fetchone()
         if present is None:
             raise RuntimeError(
                 f"{self.db_path}：scope_checkpoints 表未建——"
-                "检查点账本须经 run 记录库的统一迁移建表后使用"
+                "检查点记录须经 run 记录库的统一迁移建表后使用"
             )
 
 
@@ -459,7 +459,7 @@ def checkpoint_to_dict(checkpoint: ScopeCheckpoint) -> dict[str, Any]:
 
 
 def _validate_for_record(checkpoint: ScopeCheckpoint) -> None:
-    """落行前的接口形态校验：文件提交引用先行、枚举与代次合法、锚点归属触发。
+    """落行前的接口形态校验：文件提交引用先行、枚举与代次合法、定位点归属触发。
 
     作用域身份与编排状态引用的存在性不在此层（接线方负责）；此处只保证
     「先有文件提交引用再有行」的写入形态与词面合法。
@@ -482,7 +482,7 @@ def _validate_for_record(checkpoint: ScopeCheckpoint) -> None:
         checkpoint.dispatch_anchor is not None
         and checkpoint.trigger is not CheckpointTrigger.BEFORE_CHILD
     ):
-        raise ValueError("对话恢复锚点只随派发屏障检查点落账")
+        raise ValueError("对话恢复定位点只随派发屏障检查点落账")
     if (
         checkpoint.barrier_quality is BarrierQuality.LATE_BARRIER
         and checkpoint.trigger is not CheckpointTrigger.BEFORE_CHILD

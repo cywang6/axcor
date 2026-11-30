@@ -15,7 +15,7 @@
 """claims 软预检：单元出生时的声明写路径登记与相交判定。
 
 声明（``writes`` glob 清单）只在出生期做软预检：强制档下与在册存活
-声明相交即拒绝后出生单元；默认只登记，集成期冲突判定兜底。声明与
+声明相交即拒绝后出生单元；默认只登记，集成期冲突判定作后备。声明与
 实际写入不符不在此层拦截。
 """
 
@@ -58,7 +58,7 @@ def claims_overlap(left: str, right: str) -> bool:
 
     以对方的字面前缀为本方规格的探测路径做双向匹配：前缀是声明覆盖
     面的骨架，命中即视为相交。该判定对「目录桶与桶内字面」「同桶前后
-    缀」精确，对个别双方皆通配的形态保守（宁可误拒，集成判定兜底）。
+    缀」精确，对个别双方皆通配的形态保守（宁可误拒，集成判定作后备）。
     """
     if left == right:
         return True
@@ -70,7 +70,7 @@ def claims_overlap(left: str, right: str) -> bool:
 
 
 class ClaimRejectedError(RuntimeError):
-    """出生期 claims 相交拒绝：携带相交声明与持有者供事件载荷。"""
+    """出生期 claims 相交拒绝：携带相交声明与持有者供事件 payload。"""
 
     def __init__(
         self,
@@ -78,7 +78,7 @@ class ClaimRejectedError(RuntimeError):
         claims: tuple[str, ...],
         conflicts: tuple[tuple[str, tuple[str, ...]], ...],
     ) -> None:
-        """组装拒绝载荷：被拒键、其声明与各持有者相交的声明。"""
+        """组装拒绝 payload：被拒键、其声明与各持有者相交的声明。"""
         self.scope_key = scope_key
         self.claims = claims
         self.conflicts = conflicts

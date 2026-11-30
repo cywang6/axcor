@@ -14,7 +14,7 @@
 
 """工作区管理器：作用域工作区的生命周期编排、物化与回收。
 
-建区经私有仓完成检出与物化、账本登记激活，全程走三阶段操作日志；
+建区经私有仓完成检出与物化、记录登记激活，全程走三阶段操作日志；
 集成前先落父侧与写者侧的未提交状态，再交集成协调器按两档判定并
 入父树；废弃先把换代落账、再物理移除目标及后代工作区；释放把已
 集成或已废弃的工作区裁剪掉、分支保留。本模块不直接调 git，一切
@@ -113,7 +113,7 @@ class WorkspaceManagerError(RuntimeError):
 
 
 class ScopeQuiesceFailedError(WorkspaceManagerError):
-    """作用域闸门不可静止：操作未执行，按故障收口。"""
+    """作用域闸门不可静止：操作未执行，按故障收尾。"""
 
 
 class WorkspaceManager:
@@ -130,7 +130,7 @@ class WorkspaceManager:
         drain_background_writers: BackgroundDrainHook | None = None,
         claims_enforce: bool = False,
     ) -> None:
-        """装配编排所需的账本、日志、清单、协调器、排空钩子与 claims 档位。"""
+        """装配编排所需的记录、日志、清单、协调器、排空钩子与 claims 档位。"""
         self._repository = repository
         self._tree = scope_tree
         self._oplog = oplog
@@ -150,7 +150,7 @@ class WorkspaceManager:
         owner_ref: str | None = None,
         root_workspace_dir: Path | None = None,
     ) -> RootRefs:
-        """建立根作用域：导入基线、立根双引用并登记账本。
+        """建立根作用域：导入基线、立根双引用并登记入记录。
 
         root_workspace_dir 显式指定根检出落点（默认根目录本身）：单会话
         树的原目录须保持基线不动，集成线检出落在树目录内的内部目录。
@@ -175,7 +175,7 @@ class WorkspaceManager:
         """建子工作区：父闸门内自父当前头检出、按策略物化并登记激活。"""
         parent = await self._require_scope(request.parent_scope_id)
         if request.spec.inherit_from is not None:
-            raise WorkspaceManagerError("继承绑定建区尚未开放：先经检查点账本解析")
+            raise WorkspaceManagerError("继承绑定建区尚未开放：先经检查点记录解析")
         if request.spec.scope_kind is ScopeKind.ROOT:
             raise WorkspaceManagerError("根作用域须经初始化建立")
         if parent.state is not ScopeState.ACTIVE:
@@ -404,7 +404,7 @@ class WorkspaceManager:
     ) -> ScopeRestored:
         """组检查点恢复：闸门内 reset 到组恢复点并撤回全部组内副作用。
 
-        闸门内落当前态、reset 到组恢复点并记新头；账面（目标换代保持活动、
+        闸门内落当前态、reset 到组恢复点并记新头；记录变更（目标换代保持活动、
         后代废弃换代）落表后才移除后代工作区；全程三阶段记账。
         """
         record = await self._require_scope(scope_id)
@@ -468,7 +468,7 @@ class WorkspaceManager:
         线与根检出不动、root epoch 不推进。逐目标过全部校验条件（在册、
         根直接写者、已集成/已释放、提交在当前线上、是当前集成头的严格祖
         先、区间不含自建路径变更、根检出干净；空集成目标免线位置与区间
-        校验），任一不满足即拒绝——根头、根工作树、根代次与账本零变化。
+        校验），任一不满足即拒绝——根头、根工作树、根代次与记录零变化。
         失效集 = 目标集 ∪ 基线谱系含任一目标集成提交的写者（含基于失效基
         线的活动写者）；保留者中最晚一条集成提交晚于回退点的按原集成序重
         放（preserved 只列被重放者，空集成与回退点之前的保留者不在内）；
@@ -552,7 +552,7 @@ class WorkspaceManager:
             await self._oplog.record_new_head(client_op_id, new_head)
             await self._coordinator.advance_root_checkout(new_head)
             # 根代次只随线动：线未动（目标集全为空集成）时不推进，
-            # 在途写者基线仍属当前代次、集成不被旧代次拒绝
+            # 活动写者基线仍属当前代次、集成不被旧代次拒绝
             if new_head != current_head:
                 new_root_epoch = await self._tree.advance_root_epoch(
                     expected_root_epoch=expected_root_epoch
@@ -589,7 +589,7 @@ class WorkspaceManager:
         canonical_targets: list[list[str]],
         expected_root_epoch: int,
     ) -> IntegrationLineRetracted:
-        """同操作号重放：已收口按参数一致（规范形目标集）返回原结果，其余显式拒绝。"""
+        """同操作号重放：已收尾按参数一致（规范形目标集）返回原结果，其余显式拒绝。"""
         metadata = existing.metadata
         consistent = (
             existing.op_kind == "retract_integration_line"
@@ -600,11 +600,11 @@ class WorkspaceManager:
             raise WorkspaceManagerError(f"操作号已绑定不同的回退请求：{existing.client_op_id}")
         if existing.phase is not OperationPhase.COMMITTED:
             raise WorkspaceManagerError(
-                f"回退操作未收口（{existing.phase.value}），须经崩溃恢复核对后重试"
+                f"回退操作未收尾（{existing.phase.value}），须经崩溃恢复核对后重试"
             )
         payload = existing.result
         if not isinstance(payload, dict):
-            raise WorkspaceManagerError(f"已收口回退缺少结果账：{existing.client_op_id}")
+            raise WorkspaceManagerError(f"已收尾回退缺少结果账：{existing.client_op_id}")
         return IntegrationLineRetracted(
             new_root_head=str(payload["new_root_head"]),
             new_root_epoch=int(payload["new_root_epoch"]),
@@ -791,7 +791,7 @@ class WorkspaceManager:
         return commit, branch
 
     async def abandon_scope(self, request: AbandonScope) -> ScopeAbandoned:
-        """废弃作用域及后代：账面各自换代一次并落表，随后移除工作区。
+        """废弃作用域及后代：记录各自换代一次并落表，随后移除工作区。
 
         目标已被同一操作号废弃在预期代次的下一代，说明同一请求在崩溃前
         已经换代、回执未达：按原结果回执，不再换代。操作号不同即他者先行
@@ -836,7 +836,7 @@ class WorkspaceManager:
     async def _abandon_scope_physically(
         self, target: ScopeRecord, *, abandon_op_id: str | None = None
     ) -> list[AbandonedScope]:
-        """账面各自换代一次并落表，随后才移除目标及后代工作区。"""
+        """记录各自换代一次并落表，随后才移除目标及后代工作区。"""
         abandoned = await self._tree.abandon_scope(
             target.scope_id, expected_scope_epoch=target.scope_epoch, abandon_op_id=abandon_op_id
         )
@@ -856,7 +856,7 @@ class WorkspaceManager:
             await self._coordinator.release_worktree(path)
 
     async def release_scope(self, scope_id: str) -> ScopeRecord:
-        """回收工作区：已集成者账面先转已释放并落表，随后裁剪工作树，分支保留。"""
+        """回收工作区：已集成者记录先转已释放并落表，随后裁剪工作树，分支保留。"""
         record = await self._require_scope(scope_id)
         if record.scope_kind is ScopeKind.ROOT:
             raise WorkspaceManagerError("根作用域不可释放")
@@ -872,7 +872,7 @@ class WorkspaceManager:
         return record
 
     async def get_scope(self, scope_id: str) -> ScopeRecord | None:
-        """查询作用域账本行。"""
+        """查询作用域记录行。"""
         return await self._tree.get_scope(scope_id)
 
     def is_reader_scope(self, scope_id: str) -> bool:
@@ -880,7 +880,7 @@ class WorkspaceManager:
         return scope_id in self._reader_scopes
 
     def restore_claims(self, scope_id: str, claims: tuple[str, ...]) -> None:
-        """崩溃恢复后补登记作用域的声明写路径（出生声明的账面重建）。"""
+        """崩溃恢复后补登记作用域的声明写路径（出生声明的记录重建）。"""
         if claims:
             self._claims.register(scope_id, claims)
 
@@ -892,7 +892,7 @@ class WorkspaceManager:
         """集成的崩溃补账：集成已生效的作用域行转已集成。
 
         只在操作日志按父作用域引用核对通过后调用；行已是已集成或已
-        释放即崩溃前已落账，跳过。行与操作对不上（作用域不在账本内、
+        释放即崩溃前已落账，跳过。行与操作对不上（作用域不在记录内、
         代次不符或不在待集成态）显式失败。
         """
         if operation.op_kind != "integrate_scope":
@@ -942,7 +942,7 @@ class WorkspaceManager:
         """集成线回退的崩溃补账：根代次推进与失效废弃按已生效事实补齐。
 
         只在引用推进确认后调用（操作处于已写阶段）；各步幂等——根代
-        次已推进到目标值或失效作用域已废弃时跳过，收口结果按操作账
+        次已推进到目标值或失效作用域已废弃时跳过，收尾结果按操作账
         重建。
         """
         if operation.op_kind != "retract_integration_line":
@@ -957,12 +957,12 @@ class WorkspaceManager:
                 raise WorkspaceManagerError(
                     f"根代次与回退操作对不上账：{operation.client_op_id}（current={current}）"
                 )
-        # 收口结果须列全失效集：编排层按回执里的作用域清单落失效账，重放时读的就是它
+        # 收尾结果须列全失效集：编排层按回执里的作用域清单落失效账，重放时读的就是它
         abandoned: list[tuple[str, int]] = []
         for scope_id in operation.metadata.get("invalidated", ()):
             record = await self._tree.get_scope(str(scope_id))
             if record is None:
-                continue  # 不在账本内
+                continue  # 不在记录内
             if record.state is ScopeState.DISCARDED:
                 abandoned.append((record.scope_id, record.scope_epoch))  # 崩溃前已废弃过
                 continue
@@ -981,7 +981,7 @@ class WorkspaceManager:
         )
 
     async def list_scopes(self) -> list[ScopeRecord]:
-        """全部作用域账本行（根起深度优先）。"""
+        """全部作用域记录行（根起深度优先）。"""
         return await self._tree.list_all_scopes()
 
     async def current_integration_head(self) -> str | None:
@@ -1052,7 +1052,7 @@ class WorkspaceManager:
             await self._drain_hook(scope_id)
 
     def _target_for(self, record: ScopeRecord) -> WorkspaceTarget:
-        """把账本行转为可提交的 git 工作区定位（根检出按账面引用落点）。"""
+        """把记录行转为可提交的 git 工作区定位（根检出按记录引用落点）。"""
         if record.scope_kind is ScopeKind.ROOT:
             path = Path(record.workspace_ref) if record.workspace_ref else self._repository.root_dir
             return WorkspaceTarget(path=path, separated_env=True)
@@ -1085,7 +1085,7 @@ class WorkspaceManager:
         return Path(path), branch
 
     async def _require_scope(self, scope_id: str) -> ScopeRecord:
-        """取作用域账本行；不存在即报错。"""
+        """取作用域记录行；不存在即报错。"""
         record = await self._tree.get_scope(scope_id)
         if record is None:
             raise WorkspaceManagerError(f"作用域不存在：{scope_id}")

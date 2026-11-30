@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 
 def _anchor(**overrides: object) -> DispatchAnchor:
-    """默认锚点（可按用例覆盖字段）。"""
+    """默认定位点（可按用例覆盖字段）。"""
     fields: dict[str, object] = {
         "parent_native_session_id": "ses-parent",
         "parent_message_id": "turn-1",
@@ -67,7 +67,7 @@ def test_message_level_truncation_drops_whole_message() -> None:
 
 
 def test_unpersisted_message_falls_back_to_previous_boundary() -> None:
-    """锚点消息未完整持久化：边界回退上一完整 message。"""
+    """定位点消息未完整持久化：边界回退上一完整 message。"""
     parts = [
         TranscriptPart(message_id="msg-user", role="user", turn_key="turn-1"),
         TranscriptPart(message_id="msg-a", role="assistant", turn_key="turn-1"),
@@ -88,7 +88,7 @@ def test_unpersisted_message_falls_back_to_previous_boundary() -> None:
 
 
 def test_same_message_multiple_tasks_share_boundary() -> None:
-    """同 message 多 task：两个锚点共用同一恢复边界。"""
+    """同 message 多 task：两个定位点共用同一恢复边界。"""
     parts = [
         TranscriptPart(message_id="msg-user", role="user", turn_key="turn-1"),
         TranscriptPart(
@@ -105,7 +105,7 @@ def test_same_message_multiple_tasks_share_boundary() -> None:
 
 
 def test_turn_key_falls_back_to_first_assistant_message() -> None:
-    """回合键兜底：截到回合内首条助手消息，保留同回合用户消息。"""
+    """回合键回退：截到回合内首条助手消息，保留同回合用户消息。"""
     parts = [
         TranscriptPart(message_id="msg-user", role="user", turn_key="turn-1"),
         TranscriptPart(message_id="msg-b", role="assistant", turn_key="turn-1"),
@@ -176,7 +176,7 @@ def _project_key_of(workspace: Path) -> str:
 
 
 async def test_restorer_prepare_truncates_and_seeds(tmp_path: Path) -> None:
-    """prepare：按锚点截断源 JSONL 并落种子，不启动新会话。"""
+    """prepare：按定位点截断源 JSONL 并落种子，不启动新会话。"""
     source = tmp_path / "projects" / "key" / "ses-parent.jsonl"
     _write_source_transcript(source)
     started: list[dict[str, Any]] = []

@@ -15,7 +15,7 @@
 """批量节点回滚异步状态机测试：原子受理、归并、混合链与回执增量落账。
 
 批量链每一步以合成通知推进（回退回执 → 谱系失效计划 + 逐目标废弃 →
-切片落账 → 重建收口），宿主执行面缺席、驱动不感知；动作号与相位迁移
+切片落账 → 重建收尾），宿主执行面不在位、驱动不感知；动作号与相位迁移
 随操作账可查。
 """
 
@@ -229,7 +229,7 @@ def test_any_invalid_target_rejects_whole_request_zero_change(tmp_path: Path) ->
         )
     with pytest.raises(ValueError, match="无有效检查点"):
         no_scope = build_driver(tmp_path, [_bash_node("x")], traceback=_TRACEBACK_CFG)
-        decide(no_scope)  # 建区动作在途、映射未落账
+        decide(no_scope)  # 建区动作进行中、映射未落账
         no_scope.handle_op(
             "rollback_nodes",
             {"targets": [{"node_id": "x", "expected_epoch": 1}], "client_op_id": "co-1"},
@@ -313,10 +313,10 @@ def _mixed_scene_driver(tmp_path: Path) -> GraphDriver:
 
 
 def test_mixed_chain_retracts_then_abandons_slices_and_rebuilds(tmp_path: Path) -> None:
-    """混合链：回退回执当场落谱系失效计划，废弃回执逐张落切片，重建收口。
+    """混合链：回退回执当场落谱系失效计划，废弃回执逐张落切片，重建收尾。
 
     已合并 a 回退（连带失效未合并 e、保留 b）→ 未合并 c 废弃切片共用
-    预分配代 → 全部目标新工作区就绪后操作收口。
+    预分配代 → 全部目标新工作区就绪后操作收尾。
     """
     driver = _mixed_scene_driver(tmp_path)
     result = driver.handle_op(
@@ -391,7 +391,7 @@ def test_mixed_chain_retracts_then_abandons_slices_and_rebuilds(tmp_path: Path) 
     assert driver.state.rollback_left("a", "a", 1) == 0
     assert driver.state.rollback_left("c", "c", 1) == 0
 
-    # 重建收口：a 重跑过验收后 c/e 才可重排，目标新工作区就绪即完成
+    # 重建收尾：a 重跑过验收后 c/e 才可重排，目标新工作区就绪即完成
     decide(driver, (_prepared("a", seq=2),))  # type: ignore[arg-type]
     decide(driver, (proc_exit("node=a", 0),))
     decide(driver, (_terminal("a", seq=2),))  # type: ignore[arg-type]
@@ -455,13 +455,13 @@ def test_unmerged_only_batch_skips_retract_and_shares_preallocated_gen(
     assert len(confirms) == 1
     assert _op_phase(driver) == "rebuilding"
     assert _op_view(driver)["new_root_epoch"] == 0  # 无集成线回退
-    # 重建：目标各自新工作区就绪后收口
+    # 重建：目标各自新工作区就绪后收尾
     decide(driver, (_prepared("c", seq=2), _prepared("e", seq=2)))  # type: ignore[arg-type]
     assert _op_phase(driver) == "succeeded"
 
 
 def test_single_target_batch_equivalent_to_single_chain(tmp_path: Path) -> None:
-    """单目标批量请求与未合并单目标链语义等价（状态账本逐字段一致）。"""
+    """单目标批量请求与未合并单目标链语义等价（状态记录逐字段一致）。"""
     scene = [_bash_node("a"), _bash_node("down", depends_on=["a"])]
 
     def build(tmp: Path) -> GraphDriver:
@@ -498,7 +498,7 @@ def test_single_target_batch_equivalent_to_single_chain(tmp_path: Path) -> None:
 
     assert ledger(single) == ledger(batch)
     assert _op_phase(single) == "rebuilding" and _op_phase(batch) == "rebuilding"
-    # 新工作区就绪即收口（两条链同轮完成）
+    # 新工作区就绪即收尾（两条链同轮完成）
     decide(single, (_prepared("a", seq=2),))  # type: ignore[arg-type]
     decide(batch, (_prepared("a", seq=2),))  # type: ignore[arg-type]
     assert _op_phase(single) == "succeeded" and _op_phase(batch) == "succeeded"
@@ -558,7 +558,7 @@ def test_cross_bucket_merge_runs_as_ancestor_rollback(tmp_path: Path) -> None:
     assert driver.state.node_workspace("u") is None
     assert driver.state.node_workspace("v") == ("v-w1", 1, "/tmp/ws-v-1")
     assert _op_phase(driver) == "rebuilding"
-    # 重建收口：归并后唯一显式目标 u 的新工作区就绪
+    # 重建收尾：归并后唯一显式目标 u 的新工作区就绪
     decide(driver, (_prepared("u", seq=2),))  # type: ignore[arg-type]
     assert _op_phase(driver) == "succeeded"
 
@@ -611,7 +611,7 @@ def test_slice_monotonicity_skips_advanced_target_and_freshens_other(
 
 
 def test_skipped_slice_as_last_piece_completes_accounting(tmp_path: Path) -> None:
-    """切片跳过为最后一片：照常发确认收口进重建相，操作不悬挂。"""
+    """切片跳过为最后一片：照常发确认收尾进重建相，操作不悬挂。"""
     driver = _independent_running_driver(tmp_path, ("c", "e"))
     driver.handle_op(
         "rollback_nodes",
@@ -641,7 +641,7 @@ def test_skipped_slice_as_last_piece_completes_accounting(tmp_path: Path) -> Non
 
 
 def test_stale_lineage_plan_falls_cleanup_invalidation_then_fails(tmp_path: Path) -> None:
-    """回退回执命中过期计划：按实际失效清单以新鲜代收口落账后操作置败。"""
+    """回退回执命中过期计划：按实际失效清单以新鲜代收尾落账后操作置败。"""
     driver = _independent_running_driver(tmp_path, ("a", "b"))
     _drive_passed(driver, "a")
     driver.handle_op(
@@ -658,7 +658,7 @@ def test_stale_lineage_plan_falls_cleanup_invalidation_then_fails(tmp_path: Path
     op = _op_view(driver)
     assert op["phase"] == "failed"
     assert "陈旧" in (op["error"] or "")
-    # 物理后果反映到编排：失效清单节点以新鲜代收口（已重排新 attempt）、映射清
+    # 物理后果反映到编排：失效清单节点以新鲜代收尾（已重排新 attempt）、映射清
     assert driver.state.gen("a") == 5
     assert driver.state.status("a") == "running"
     assert driver.state.node_workspace("a") is None
@@ -778,7 +778,7 @@ def test_batch_generator_targets_share_parent_gen_once(tmp_path: Path) -> None:
     assert ("gen:s2", 0, "gen:s2", 1) in edges
     assert driver.state.gen("gen:s1") == 1 and driver.state.gen("gen:s2") == 1
     assert _op_phase(driver) == "rebuilding"
-    # 子图目标重排：新工作区就绪后收口
+    # 子图目标重排：新工作区就绪后收尾
     decide(driver, (_prepared("gen:s1", seq=2), _prepared("gen:s2", seq=2)))  # type: ignore[arg-type]
     assert _op_phase(driver) == "succeeded"
 
@@ -801,14 +801,14 @@ def test_recovery_demotes_phases_and_resends_stable_action_ids(tmp_path: Path) -
     actions = decide(driver)
     retract_op_id = pick(actions, RetractIntegrationLine)[0].client_op_id
 
-    # 回退中崩溃：退登记态重发命中同一动作号（核心幂等缓存兜底）
+    # 回退中崩溃：退登记态重发命中同一动作号（核心幂等缓存作后备）
     driver.prepare_recovery(running=False)
     assert _op_phase(driver) == "pending"
     actions = decide(driver)
     retracts = pick(actions, RetractIntegrationLine)
     assert len(retracts) == 1 and retracts[0].client_op_id == retract_op_id
 
-    # 回退回执落谱系失效计划、b 的废弃动作在途崩溃：已落账目标不重落、
+    # 回退回执落谱系失效计划、b 的废弃动作进行中崩溃：已落账目标不重落、
     # 未落账目标按稳定动作号重发
     actions = decide(driver, (_retracted_note((("a-w1", 2),)),))
     abandon_op_id = pick(actions, AbandonScope)[0].client_op_id
@@ -830,7 +830,7 @@ def test_recovery_demotes_phases_and_resends_stable_action_ids(tmp_path: Path) -
 
 
 def test_rebuilding_terminal_state_completes_without_workspace(tmp_path: Path) -> None:
-    """终态化收口：目标被编排终态化（skipped/failed）而无新工作区时操作不悬挂，
+    """终态化收尾：目标被编排终态化（skipped/failed）而无新工作区时操作不悬挂，
     终态化目标记入操作记录（与工作区就绪路径可区分）。"""
     driver = _independent_running_driver(
         tmp_path, ("c",), extra_nodes=[_bash_node("down", depends_on=["c"])]
@@ -848,7 +848,7 @@ def test_rebuilding_terminal_state_completes_without_workspace(tmp_path: Path) -
         (ScopeAbandoned(scope_id="c-w1", new_scope_epoch=2, context="batch=co-1/c"),),  # type: ignore[arg-type]
     )
     assert _op_phase(driver) == "rebuilding"
-    # 目标被失败传播置 skipped（无新工作区）：按终态收口
+    # 目标被失败传播置 skipped（无新工作区）：按终态收尾
     driver.state.set_node_status("c", "skipped")
     decide(driver)
     op = _op_view(driver)
@@ -857,7 +857,7 @@ def test_rebuilding_terminal_state_completes_without_workspace(tmp_path: Path) -
 
 
 def test_retract_action_failure_fails_operation_zero_change(tmp_path: Path) -> None:
-    """回退动作失败（按链内动作号对账）：操作置败，谱系失效不落账。"""
+    """回退动作失败（按链内动作号核对）：操作置败，谱系失效不落账。"""
     driver = _independent_running_driver(tmp_path, ("a", "b"))
     _drive_passed(driver, "a")
     driver.handle_op(
@@ -921,7 +921,7 @@ def test_operations_persist_through_snapshot_roundtrip(tmp_path: Path) -> None:
 
 
 def test_rebuild_prepare_failure_fails_operation(tmp_path: Path) -> None:
-    """重建期建区失败（按目标对账）：操作置失败（重建未完成）。"""
+    """重建期建区失败（按目标核对）：操作置失败（重建未完成）。"""
     driver = _independent_running_driver(tmp_path, ("c",))
     driver.handle_op(
         "rollback_nodes",

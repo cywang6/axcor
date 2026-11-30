@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""作用域检查点账本领域的单元测试。"""
+"""作用域检查点记录领域的单元测试。"""

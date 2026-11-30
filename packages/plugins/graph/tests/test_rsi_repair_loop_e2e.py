@@ -16,7 +16,7 @@
 
 真实 run 平面（真实 GraphPlugin + RunCoordinator + 内核 workspace/检查点 +
 真实 git 与 bash 进程，fake session 宿主）固化 RSI 适配器消费的协议序列：
-目标节点超时（fault.node_timeout 落 run 事件面）→ 暂停（在途执行停止）→
+目标节点超时（fault.node_timeout 落 run 事件面）→ 暂停（进行中的执行停止）→
 导出证据 → 模拟修复应用（改工作流源文件 + 原地重载定义，Run 不换）→
 异步回滚（暂停期轮询 operation 至完成、核对回执，再 resume）→ 目标新代
 重跑（新基线含上游已集成成果）→ 下游继续 → 整图完成；同键回滚幂等、
@@ -112,7 +112,7 @@ async def _target_first_attempt_running(env: GraphRunPlaneEnv, run_id: str) -> b
 
 
 async def _inflight_stopped(api: RunAPI, run_id: str) -> bool:
-    """在途执行停止证据：长眠进程被杀（负值退码）且图已暂停的事件落面。"""
+    """进行中的执行停止证据：长眠进程被杀（负值退码）且图已暂停的事件落面。"""
     rows = (await api.fetch_events(run_id))[0]
     exited = any(
         row["event_type"] == "process_exit" and (row["data"].get("returncode") or 0) < 0
@@ -125,7 +125,7 @@ async def _inflight_stopped(api: RunAPI, run_id: str) -> bool:
 async def _fire_node_timeout(rule: NodeTimeoutRule, api: RunAPI, run_id: str) -> dict[str, Any]:
     """推进 watchdog 巡检直至目标节点超时告警落 run 事件面，返回告警行。
 
-    巡检拍是常量，直调 sweep 最稳：时限经 node_history 载荷建账，累计到
+    巡检拍是常量，直调 sweep 最稳：时限经 node_history payload 建账，累计到
     阈值即告警（与生产周期巡检同一判定路径）。
     """
     deadline = time.monotonic() + 15.0
@@ -186,7 +186,7 @@ async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path)
 
     run_id = await env.start_graph_run(yaml_path=yaml_path)
 
-    # a. 目标节点超时：告警经 run 事件面可轮询、载荷完整
+    # a. 目标节点超时：告警经 run 事件面可轮询、payload 完整
     await _wait_until(
         lambda: _target_first_attempt_running(env, run_id),
         15.0,
@@ -198,7 +198,7 @@ async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path)
     assert payload["node_id"] == "target"
     assert payload["gen"] == 0
     assert payload["attempt"] == 1
-    # 进程节点无会话身份，契约键恒在
+    # 进程节点无会话身份，约定键恒在
     assert "session_id" in payload and "verify_session_id" in payload
     assert payload["started_at"]
     assert payload["elapsed_seconds"] >= _TIMEOUT_S
@@ -212,11 +212,11 @@ async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path)
     assert first_running["checkpoint"]["ref"].endswith(":scope_start:e1")
     assert len(first_running["checkpoint"]["commit"]) == 40  # 私有仓里的文件态提交
 
-    # b. 暂停：run 状态 paused、在途执行停止（杀进程负值退码事件先于图暂停落面）
+    # b. 暂停：run 状态 paused、进行中的执行停止（杀进程负值退码事件先于图暂停落面）
     await env.coord.pause_run(run_id)
     run = await env.store.get(run_id)
     assert run.status == "paused"
-    await _wait_until(lambda: _inflight_stopped(api, run_id), 15.0, "暂停后在途进程未停止")
+    await _wait_until(lambda: _inflight_stopped(api, run_id), 15.0, "暂停后运行中的进程未停止")
 
     # c. 导出证据：本轮运行档案（bundle 落 run 根 export/）
     exported = await api.export_run(run_id)
@@ -224,7 +224,7 @@ async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path)
     assert (Path(exported["path"]) / "workflow.json").is_file()
     assert exported["members"] >= 3
 
-    # 回滚前快照：作用域账面与目标检查点（失效集外零变化比对基准）
+    # 回滚前快照：作用域记录与目标检查点（失效集外零变化比对基准）
     scopes_before = {row["scope_id"]: row for row in await api.list_run_scopes(run_id)}
     by_owner = {row["owner_ref"]: row for row in scopes_before.values()}
     target_scope = by_owner["target"]
@@ -299,7 +299,7 @@ async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path)
             scope_id=target_scope["scope_id"],
         )
 
-    # 账本断言：旧作用域废弃换代、失效集外零变化、私有仓全程在场
+    # 记录断言：旧作用域废弃换代、失效集外零变化、私有仓全程在场
     scopes_now = {row["scope_id"]: row for row in await api.list_run_scopes(run_id)}
     old = scopes_now[target_scope["scope_id"]]
     assert old["state"] == "discarded"

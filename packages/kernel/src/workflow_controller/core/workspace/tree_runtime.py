@@ -14,9 +14,9 @@
 
 """作用域树运行时的共享装配：Graph run 与单会话两平面共用的树组件。
 
-树运行时把私有仓、账本、闸门、操作日志、集成协调器、管理器、检查点
-账本、作用域账本存储与组仲裁装配为一件可执行单元；首个工作区动作惰
-性建立，重开或崩溃后的既有仓经深度恢复从账本表重建账本（对不上账
+树运行时把私有仓、记录、闸门、操作日志、集成协调器、管理器、检查点
+记录、作用域记录存储与组仲裁装配为一件可执行单元；首个工作区动作惰
+性建立，重开或崩溃后的既有仓经深度恢复从记录表重建记录（对不上账
 显式失败）。本模块自 run 协调器抽出，供会话宿主侧等价装配（树 id 与
 根作用域标识不同），并承载两平面共用的生命周期检查点落账、子代理结
 果收尾链与子代理自身副作用的放行判定。
@@ -180,9 +180,9 @@ class PendingSubagentRestore:
 
 
 class WorkspaceTreeRuntime:
-    """一棵作用域树的运行时装配：管理器、账本与组仲裁的就绪形态。
+    """一棵作用域树的运行时装配：管理器、记录与组仲裁的就绪形态。
 
-    树随首个工作区动作惰性建立；私有仓已存在时走深度恢复重建账本。
+    树随首个工作区动作惰性建立；私有仓已存在时走深度恢复重建记录。
     Graph run 与单会话共用本装配，差异仅在树标识、根作用域命名与根
     检出落点（单会话树的根检出在树目录内的内部目录，原目录不动）。
     """
@@ -197,7 +197,7 @@ class WorkspaceTreeRuntime:
         root_checkout_subdir: str | None = None,
         drain_background_writers: BackgroundDrainHook | None = None,
     ) -> None:
-        """按配置装配私有仓、清单、协调器、管理器与检查点账本。
+        """按配置装配私有仓、清单、协调器、管理器与检查点记录。
 
         冲突档位词面校验失败即抛错（转失败通知），不静默取默认；
         root_checkout_subdir 非空时根检出落树目录内的该子目录（单会话
@@ -209,7 +209,7 @@ class WorkspaceTreeRuntime:
         self.repository = repository
         self.replay_ledger = DispatchReplayLedger(repository.tree_dir / "dispatch")
         self.root_scope_id = root_scope_id or f"{tree_id}-root"
-        # 作用域账本与检查点账本同库：行随动作落表，重开或崩溃后据此重建
+        # 作用域记录与检查点记录同库：行随动作落表，重开或崩溃后据此重建
         self.checkpoints = checkpoints
         self.ledger = ScopeLedgerStore(checkpoints.db_path, root_scope_id=self.root_scope_id)
         scope_tree = ScopeTree(store=self.ledger)
@@ -255,12 +255,12 @@ class WorkspaceTreeRuntime:
         return self._root_checkout_subdir is not None
 
     def close(self) -> None:
-        """释放检查点账本与作用域账本的连接（树运行时离场时调用）。"""
+        """释放检查点记录与作用域记录的连接（树运行时离场时调用）。"""
         self.checkpoints.close()
         self.ledger.close()
 
     async def initialize(self) -> None:
-        """建立根作用域并持久化树配置；私有仓已存在时走深度恢复重建账本。"""
+        """建立根作用域并持久化树配置；私有仓已存在时走深度恢复重建记录。"""
         if self.repository.repo_dir.exists():
             self.recovery_report = await rebuild_workspace_tree(
                 repository=self.repository,
@@ -379,7 +379,7 @@ class WorkspaceTreeRuntime:
 
         编排状态版本由调用方先落（引用随参数给出），其后才是闸门内的
         文件提交与检查点行，与节点终态提交同一持久化顺序。reader 快照
-        永不集成，只释放工作区。作用域已不在账本或已离开活动态时不做动作，
+        永不集成，只释放工作区。作用域已不在记录或已离开活动态时不做动作，
         重复回执按幂等跳过；冲突与闸门不可静止原样上抛给调用方按故障留痕。
         """
         record = await self.manager.get_scope(scope_id)

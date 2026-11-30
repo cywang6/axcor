@@ -144,7 +144,7 @@ def _graph_event(run_id: str, event_type: str, when: datetime | None = None) -> 
 def _make_node_rule(
     cfg: WatchdogConfig | None = None, **extra: Any
 ) -> tuple[NodeTimeoutRule, _FakeBus]:
-    """构造节点累计超时规则（内存态，无账本），返回 (规则, 总线)。"""
+    """构造节点累计超时规则（内存态，无记录），返回 (规则, 总线)。"""
     bus = _FakeBus()
     rule = NodeTimeoutRule(cfg or WatchdogConfig(), bus, MagicMock(), **extra)
     rule.subscribe()
@@ -248,7 +248,7 @@ class TestSubagentTimeout:
         assert not bus.emitted
 
     async def test_alert_payload_carries_run_and_node_identity(self):
-        """载荷补齐：Run/节点/session/子代理身份、开始时间/实际耗时/阈值。"""
+        """payload 补齐：Run/节点/session/子代理身份、开始时间/实际耗时/阈值。"""
         bus = _make_rule(SubagentTimeoutRule, WatchdogConfig(subagent_timeout_seconds=60))
         start = _subagent_event(
             "ses",
@@ -362,7 +362,7 @@ class TestNodeTimeout:
         assert [e.event_type for e in bus.emitted] == [fault_event_type("node_timeout")]
 
     async def test_node_without_timeout_not_tracked(self):
-        """未配时限（timeout_seconds 缺席）的节点不建账、不告警。"""
+        """未配时限（timeout_seconds 缺失）的节点不建账、不告警。"""
         rule, bus = _make_node_rule()
         t0 = datetime.now(tz=UTC) - timedelta(seconds=999)
         await bus.dispatch(
@@ -372,13 +372,13 @@ class TestNodeTimeout:
         assert not bus.emitted
 
     async def test_continuous_events_still_fire_and_payload_complete(self):
-        """持续输出（反复 running 刷新）的慢任务照常告警；载荷契约完整。"""
+        """持续输出（反复 running 刷新）的慢任务照常告警；payload 约定完整。"""
         rule, bus = _make_node_rule()
         t0 = datetime.now(tz=UTC) - timedelta(seconds=100)
         await bus.dispatch(
             _node_history_event("run_1", "n1", "running", attempt=1, when=t0, timeout_seconds=60)
         )
-        # 验收相位照发 running（载荷带验收会话）
+        # 验收相位照发 running（payload 带验收会话）
         await bus.dispatch(
             _node_history_event(
                 "run_1",
@@ -483,7 +483,7 @@ class TestNodeTimeout:
         assert not bus.emitted
 
     async def test_restart_preserves_accumulated_via_ledger(self, tmp_path):
-        """重启保留已用时间：账本行往返，崩溃开段按冻结收段。"""
+        """重启保留已用时间：记录行往返，崩溃开段按冻结收段。"""
         from workflow_controller.core.runs import RunStore
         from workflow_controller.watchdog.ledger import NodeClockLedger
 
@@ -499,7 +499,7 @@ class TestNodeTimeout:
         await rule.sweep(t0 + timedelta(seconds=100))  # 滚动落账：累计 100s、开段前移
         ledger.close()
 
-        # 重启：新规则实例从账本恢复，崩溃开段冻结（宕机时长不计入）
+        # 重启：新规则实例从记录恢复，崩溃开段冻结（宕机时长不计入）
         rule2, bus2 = _make_node_rule(ledger=NodeClockLedger(db_path))
         await rule2.restore()
         t_resume = t0 + timedelta(seconds=5000)

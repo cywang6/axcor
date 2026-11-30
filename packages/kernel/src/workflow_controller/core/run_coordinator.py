@@ -856,7 +856,7 @@ class _RecoveryService:
         await self._run_store.finish(run.run_id, RunStatus.FAILED, error=reason)
 
 
-# SDK 作用域种类 → 内核账本种类
+# SDK 作用域种类 → 内核记录种类
 _WORKSPACE_SCOPE_KINDS = {
     WorkspaceScopeKind.MAIN_WRITER: ScopeKind.MAIN_WRITER,
     WorkspaceScopeKind.SUBAGENT: ScopeKind.SUBAGENT,
@@ -1330,7 +1330,7 @@ class RunCoordinator:
         return [self._run_session_info(row, rt) for row in rows]
 
     async def list_run_scopes(self, run_id: str) -> list[dict[str, Any]]:
-        """run 的作用域账面查询：树不在内存时按盘上配置重建。
+        """run 的作用域记录查询：树不在内存时按盘上配置重建。
 
         重建需要 run 仍在运行（有驱动运行时）；未开启工作区隔离、或 run 已
         无运行时（终态）时返回空。
@@ -1535,7 +1535,7 @@ class RunCoordinator:
         """派发屏障入口：会话宿主发起，经 FIFO 在 run 任务内执行核心动作。
 
         有界等待：窗口与后台排空同界，超窗按 fault.scope_quiesce_failed
-        语义收口为拒绝，不让 hook 挂死。盘上没有树配置的 run（未开启工作
+        语义上以拒绝收尾，不让 hook 挂死。盘上没有树配置的 run（未开启工作
         区隔离）直接放行——不注入 cwd、不建组，与既有路径零差异；树只在
         盘上的 run（重启或重开之后）照常入队，由 run 任务重建树后执行。
         parent_tool_use_id 与 agent_id 标识子代理来源，缺省为空即父会话自身的调用。
@@ -1579,7 +1579,7 @@ class RunCoordinator:
             return BarrierDeny(
                 reason=(
                     f"派发屏障等待超窗（>{wait_timeout_s}s），"
-                    f"按 {fault_event_type(SCOPE_QUIESCE_FAILED_RULE)} 收口，本次副作用不执行"
+                    f"以 {fault_event_type(SCOPE_QUIESCE_FAILED_RULE)} 收尾，本次副作用不执行"
                 ),
                 fault=fault_event_type(SCOPE_QUIESCE_FAILED_RULE),
             )
@@ -2084,7 +2084,7 @@ class RunCoordinator:
             self._stop_marked.discard(run_id)
         tree = self._workspace_trees.pop(run_id, None)
         if tree is not None:
-            tree.close()  # 释放账本连接（磁盘产物留给 GC）
+            tree.close()  # 释放记录连接（磁盘产物留给 GC）
         for key in [k for k in self._dispatch_admissions if k[0] == run_id]:
             self._dispatch_admissions.pop(key, None)
         if not task.cancelled() and task.exception() is not None:
@@ -2612,11 +2612,11 @@ class RunCoordinator:
 
     @staticmethod
     def _barrier_anchor(req: DispatchBarrierRequest, preallocated_scope_id: str) -> DispatchAnchor:
-        """由屏障载荷构造锚点草稿（组标识由组仲裁回填）。"""
+        """由屏障 payload 构造定位点草稿（组标识由组仲裁回填）。"""
         data = req.data
         message_key = str(data.get("prompt_id") or data.get("message_id") or "")
         if not message_key:
-            raise RuntimeError("屏障载荷缺少消息标识，无法形成派发锚点")
+            raise RuntimeError("屏障 payload 缺少消息标识，无法形成派发定位点")
         return DispatchAnchor(
             parent_native_session_id=str(
                 data.get("native_session_id") or data.get("session_id") or ""
@@ -2630,7 +2630,7 @@ class RunCoordinator:
 
     @staticmethod
     def _settle_barrier_reply(req: DispatchBarrierRequest, outcome: BarrierOutcome) -> None:
-        """回填屏障应答；调用方已超时离场时留痕（该次派发按拒绝收口）。"""
+        """回填屏障应答；调用方已超时离场时留痕（该次派发按拒绝收尾）。"""
         reply: asyncio.Future[BarrierOutcome] = req.reply
         if reply.done():
             logger.warning(
@@ -2811,7 +2811,7 @@ class RunCoordinator:
                 rt.run_id, action.event_type, action.data or {}, context=action.context
             )
             # 驱动 run 键事件同流总线分发（只分发不落库）：watchdog 等内核
-            # 订阅者由此观察节点/图生命周期，节点身份经事件载荷透传
+            # 订阅者由此观察节点/图生命周期，节点身份经事件 payload 透传
             await self._bus.emit_ephemeral(
                 Event(
                     id=uuid4().hex,
@@ -2861,7 +2861,7 @@ class RunCoordinator:
     async def _ensure_workspace_tree(
         self, rt: RunRuntime, config: WorkspaceTreeConfig | None = None
     ) -> WorkspaceTreeRuntime | None:
-        """取本 run 的工作区树；缺席时按持久化配置（或建区携带的配置）重建。
+        """取本 run 的工作区树；缺失时按持久化配置（或建区携带的配置）重建。
 
         建区动作携带完整配置，可全新初始化；屏障、废弃、恢复、回退与查询
         面不携带配置，只能依据仓树目录里持久化的配置经深度恢复重建——
@@ -2900,7 +2900,7 @@ class RunCoordinator:
         """run 任务之外的取树入口（作用域查询与重放前置校验）。
 
         树不在内存而 run 仍有驱动运行时则重建；run 已无运行时或盘上没有
-        树配置时返回 None，由调用方按各自语义收口。
+        树配置时返回 None，由调用方按各自语义收尾。
         """
         tree = self._workspace_trees.get(run_id)
         if tree is not None:
@@ -2943,7 +2943,7 @@ class RunCoordinator:
             )
             scope = await tree.manager.get_scope(prepared.scope_id)
             if scope is None:
-                raise RuntimeError(f"建区后作用域账本缺行：{prepared.scope_id}")
+                raise RuntimeError(f"建区后作用域记录缺行：{prepared.scope_id}")
             await tree.record_lifecycle_checkpoint(
                 scope=scope,
                 trigger=CheckpointTrigger.SCOPE_START,
@@ -3053,7 +3053,7 @@ class RunCoordinator:
             commit, _branch = await tree.manager.commit_scope_terminal(action.scope_id)
             scope = await tree.manager.get_scope(action.scope_id)
             if scope is None:
-                raise RuntimeError(f"终态提交后作用域账本缺行：{action.scope_id}")
+                raise RuntimeError(f"终态提交后作用域记录缺行：{action.scope_id}")
             integration_head = await tree.manager.current_integration_head()
             checkpoint_id = await tree.record_lifecycle_checkpoint(
                 scope=scope,
@@ -3220,7 +3220,7 @@ class RunCoordinator:
                 )
             anchor = checkpoint.dispatch_anchor
             if anchor is None or not anchor.dispatch_group_id:
-                raise ValueError(f"检查点缺少派发锚点：{action.checkpoint_id}")
+                raise ValueError(f"检查点缺少派发定位点：{action.checkpoint_id}")
             if action.checkpoint_id != (
                 f"{action.scope_id}:before_child:{anchor.dispatch_group_id}"
             ):
@@ -3316,7 +3316,7 @@ class RunCoordinator:
             for entry in action.targets:
                 checkpoint = await tree.checkpoints.get(entry.checkpoint_id)
                 if checkpoint is None:
-                    raise ValueError(f"回退目标检查点未在账本登记：{entry.checkpoint_id}")
+                    raise ValueError(f"回退目标检查点未在作用域记录登记：{entry.checkpoint_id}")
                 if checkpoint.trigger is not CheckpointTrigger.SCOPE_START:
                     raise ValueError(f"回退目标须为 scope_start 检查点：{entry.checkpoint_id}")
                 if checkpoint.scope_id != entry.scope_id:
@@ -3363,7 +3363,7 @@ class RunCoordinator:
                 WorkspaceActionFailed(
                     action="RestoreCommitted",
                     client_op_id=action.client_op_id,
-                    error=(f"恢复数据缺席（树运行时重建或恢复链丢失）：{action.scope_id}"),
+                    error=(f"恢复数据缺失（树运行时重建或恢复链丢失）：{action.scope_id}"),
                     context=action.context,
                 ),
             )

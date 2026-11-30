@@ -604,7 +604,7 @@ async def _sdk_subagent_start_cb(
 async def _sdk_subagent_stop_cb(
     input_data: dict[str, Any], tool_use_id: str | None, context: object, *, hooks: DriverHooks
 ) -> dict[str, Any]:
-    """子代理停止钩子：先做结果交付前的收尾，再通知在途跟踪。"""
+    """子代理停止钩子：先做结果交付前的收尾，再通知进行中的跟踪。"""
     if hooks.before_subagent_result is not None:
         # 收尾失败不外抛：子代理照常结束，失败由宿主侧留痕
         try:

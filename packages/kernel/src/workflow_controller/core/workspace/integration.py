@@ -104,7 +104,7 @@ class WorkspaceTarget:
 
 @dataclass(frozen=True)
 class IntegrationConflict:
-    """一次集成冲突的完整载荷：路径与双方身份、双侧提交与共同基准。"""
+    """一次集成冲突的完整 payload：路径与双方身份、双侧提交与共同基准。"""
 
     conflict_paths: tuple[str, ...]
     writer_scope_id: str
@@ -132,7 +132,7 @@ class ReplayStep:
 
 
 class IntegrationCoordinator:
-    """一棵作用域树的集成引擎：无账本状态，全部参数由调用方显式给出。"""
+    """一棵作用域树的集成引擎：不持有记录状态，全部参数由调用方显式给出。"""
 
     def __init__(
         self,
@@ -210,7 +210,7 @@ class IntegrationCoordinator:
         writer_head: str,
         parent_head: str,
     ) -> IntegrationConflict:
-        """组装冲突载荷：路径、双方身份、双侧提交与共同基准。"""
+        """组装冲突 payload：路径、双方身份、双侧提交与共同基准。"""
         return IntegrationConflict(
             conflict_paths=conflict_paths,
             writer_scope_id=writer_scope_id,
@@ -272,7 +272,7 @@ class IntegrationCoordinator:
         return {commit for commit, _subject in await self._first_parent_subjects(head)}
 
     async def earliest_line_commit(self, head: str, commits: Sequence[str]) -> str | None:
-        """求一组提交在集成线首父链上的最早者（离头最远）；缺席任一返回 None。"""
+        """求一组提交在集成线首父链上的最早者（离头最远）；缺失任一返回 None。"""
         order = {
             commit: index
             for index, (commit, _subject) in enumerate(await self._first_parent_subjects(head))

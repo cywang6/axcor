@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""工作区残留 TTL 清理器：单会话崩溃残留树与过期账本行。
+"""工作区残留 TTL 清理器：单会话崩溃残留树与过期记录行。
 
 正常路径的树回收是确定性的（终态同步干净即整树删除、会话删除即回收），
 本清理器只兜崩溃/断电窗口：守护进程死在「树已落盘、会话已消失」的组合里。
@@ -72,7 +72,7 @@ def _dir_is_old(path: Path, cutoff: float) -> bool:
 
 
 class WorkspaceResidueReaper:
-    """单会话残留树 + 过期账本行（检查点与作用域）的 TTL 清理器。"""
+    """单会话残留树 + 过期记录行（检查点与作用域）的 TTL 清理器。"""
 
     def __init__(
         self,
@@ -162,7 +162,7 @@ class WorkspaceResidueReaper:
         return report
 
     async def _delete_tree_rows(self, sid: str) -> int:
-        """删除残留树的检查点行与作用域账本行（树根作用域锚定，best-effort）。"""
+        """删除残留树的检查点行与作用域记录行（树根作用域锚定，best-effort）。"""
         root_scope_id = f"{sid}-root"
         db_path = self._checkpoint_db_path()
         checkpoints = CheckpointStore(db_path)
@@ -183,7 +183,7 @@ class WorkspaceResidueReaper:
         try:
             return int(await coroutine)
         except Exception:
-            logger.debug("残留清理：账本行删除失败（不阻塞树回收）", exc_info=True)
+            logger.debug("残留清理：记录行删除失败（不阻塞树回收）", exc_info=True)
             return 0
 
 

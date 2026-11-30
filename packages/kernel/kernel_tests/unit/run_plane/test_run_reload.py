@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""重载当前工作流定义的 run 平面入口测试：准入门、工厂载荷与换装 op 通道。
+"""重载当前工作流定义的 run 平面入口测试：准入门、工厂 payload 与换装 op 通道。
 
-驱动为静默玩具（不派发不收口，run 停在 running 等控制）；工厂可选
+驱动为静默玩具（不派发不收尾，run 停在 running 等控制）；工厂可选
 实现 reload_definition（翻译侧 I/O 替身），换装经 op 应答通道回执。
 """
 
@@ -33,7 +33,7 @@ from .test_run_coordinator import FakeSO
 
 
 class IdleDriver:
-    """静默驱动：不派发不收口；记录收到的 op 供断言。"""
+    """静默驱动：不派发不收尾；记录收到的 op 供断言。"""
 
     def __init__(self) -> None:
         self.ops: list[tuple[str, dict]] = []
@@ -56,7 +56,7 @@ class IdleDriver:
 
 
 class ReloadFactory:
-    """支持重载的工厂：翻译侧返回合成载荷并留档调用。"""
+    """支持重载的工厂：翻译侧返回合成 payload 并留档调用。"""
 
     def __init__(self, error: Exception | None = None) -> None:
         self.format = "fake@1"

@@ -15,7 +15,7 @@
 """已合并回滚异步链测试：集成线回退动作、失效重排与保留者不重跑。
 
 回退链每一步以合成通知推进（回退回执 → 失效计划 + 恢复确认 → 重排
-建区回执 → 操作收口），宿主执行面缺席、驱动不感知。
+建区回执 → 操作收尾），宿主执行面不在位、驱动不感知。
 """
 
 from __future__ import annotations
@@ -128,7 +128,7 @@ def _retract_op_id(driver: GraphDriver) -> str:
 
 
 def test_integrated_chain_retracts_invalidates_and_preserves(tmp_path: Path) -> None:
-    """完整链：回退动作 → 失效重排新代、保留者保持 passed → 新工作区就绪收口。"""
+    """完整链：回退动作 → 失效重排新代、保留者保持 passed → 新工作区就绪收尾。"""
     driver = _all_passed_driver(tmp_path, ("a", "b", "d"))
     result = driver.handle_op(
         "rollback_node",
@@ -176,7 +176,7 @@ def test_integrated_chain_retracts_invalidates_and_preserves(tmp_path: Path) -> 
     assert events[0].data["preserved"] == ["b-w1"]
     assert events[0].data["new_root_epoch"] == 2
 
-    # 目标新工作区就绪：操作收口（其后执行属节点自身路径）
+    # 目标新工作区就绪：操作收尾（其后执行属节点自身路径）
     decide(driver, (_prepared("a", seq=2),))  # type: ignore[arg-type]
     assert _op_phase(driver) == "succeeded"
     op = driver.handle_op("get_operation", {"operation_id": "co-1"})

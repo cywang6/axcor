@@ -57,7 +57,7 @@ class _Request:
 
 
 def _result_text(content: object) -> str:
-    """工具结果统一成文本（字符串或文本块列表）。"""
+    """工具结果统一为文本（字符串或文本块列表）。"""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -158,7 +158,7 @@ class ScriptedGateway:
     """loopback 上的脚本化假模型：按标记选脚本，按对话状态出下一步。"""
 
     def __init__(self, scripts: dict[str, Script]) -> None:
-        """脚本表按标记匹配首轮用户文本；都不命中时用兜底回复。"""
+        """脚本表按标记匹配首轮用户文本；都不命中时用后备回复。"""
         self._scripts = scripts
         self._fallback = Answer("OK")
         self._server: ThreadingHTTPServer | None = None

@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""深度恢复：工作区树运行时崩溃后的重建与对账。
+"""深度恢复：工作区树运行时崩溃后的重建与核对。
 
-重开或崩溃后工作区树运行时（内存账本）缺席——本模块从作用域账本表读
-出该树的全部行装入账本：状态、两层代次、工作区引用、双基线与属主一律
+重开或崩溃后工作区树运行时（内存记录）缺失——本模块从作用域记录表读
+出该树的全部行装入内存记录：状态、两层代次、工作区引用、双基线与属主一律
 以行为准，闸门状态归运行（崩溃的进程没有持有中的闸门）。随后对操作日
 志做三态核对：意图未生效可放弃、已写只补账、对不上账显式失败（分叉即
-停，绝不自动回退）；核对通过的操作把账面后果补到行上。最后对盘上事
+停，绝不自动回退）；核对通过的操作把记录变更补到行上。最后对盘上事
 实：活动与待集成作用域的工作区目录与分支必须在，否则作用域损坏；已
 释放与已废弃的行若工作区仍在盘，按账移除。检查点行仍是 claims 的来
 源；活动派发组是进程内状态，恢复后在报告里显式降级，不静默。
@@ -74,7 +74,7 @@ _RESTORE_OP_KIND = "restore_scope"
 
 # 工作区须在盘的状态；其余状态的工作区在不在盘都不改账
 _LIVE_STATES = (ScopeState.ACTIVE, ScopeState.AWAITING_INTEGRATION)
-# 工作区按账应已移除的状态；仍在盘即账面已落、移除未完成的崩溃残留
+# 工作区按账应已移除的状态；仍在盘即记录已落表、移除未完成的崩溃残留
 _RECLAIMED_STATES = (ScopeState.RELEASED, ScopeState.DISCARDED)
 
 
@@ -104,7 +104,7 @@ async def rebuild_workspace_tree(
     oplog: SagaOplog,
     ledger: ScopeLedgerStore,
 ) -> WorkspaceRecoveryReport:
-    """从账本表重建作用域账本，对操作日志与盘上事实对账；对不上账抛错（分叉即停）。"""
+    """从记录表重建作用域记录，对操作日志与盘上事实核对；对不上账抛错（分叉即停）。"""
     report = WorkspaceRecoveryReport()
     head = await repository.resolve_ref(ROOT_INTEGRATION_REF)
     seed = await repository.resolve_ref(ROOT_SEED_REF)
@@ -115,7 +115,7 @@ async def rebuild_workspace_tree(
     rows = await ledger.list_for_tree()
     if not any(row.scope_kind is ScopeKind.ROOT for row in rows):
         raise WorkspaceRecoveryError(
-            f"作用域账本没有根作用域 {ledger.root_scope_id} 的行：建树未完成，无法恢复工作区树"
+            f"作用域记录没有根作用域 {ledger.root_scope_id} 的行：建树未完成，无法恢复工作区树"
         )
     # 闸门状态是进程内瞬态：崩溃时可能停在静止中或已静止，重建一律归运行并写回
     records = [replace(row, gate_state=ScopeGateState.RUNNING) for row in rows]
@@ -124,7 +124,7 @@ async def rebuild_workspace_tree(
     try:
         await scope_tree.load_records(records)
     except ScopeTreeError as exc:
-        raise WorkspaceRecoveryError(f"作用域账本对不上账：{exc}") from exc
+        raise WorkspaceRecoveryError(f"作用域记录核对不上：{exc}") from exc
     report.rebuilt_scope_ids = [record.scope_id for record in records]
     await _reconcile_oplog(
         oplog=oplog,
@@ -136,7 +136,7 @@ async def rebuild_workspace_tree(
         report=report,
     )
     report.root_epoch = scope_tree.current_root_epoch
-    # 对账可能改动行（补账、后代废弃），盘上核验与降级判定取对账后的账
+    # 核对可能改动行（补账、后代废弃），盘上核验与降级判定取核对后的账
     settled = await scope_tree.list_all_scopes()
     for record in settled:
         if record.scope_kind is ScopeKind.ROOT:
@@ -158,7 +158,7 @@ async def _verify_live_workspace(
 ) -> None:
     """活动与待集成作用域的盘上核验：工作区目录与分支必须在，不在即作用域损坏。"""
     if path is None or not path.exists():
-        where = path if path is not None else "账本行没有工作区引用"
+        where = path if path is not None else "记录行没有工作区引用"
         raise WorkspaceRecoveryError(
             f"作用域损坏：{record.scope_id}（{record.state.value}）的工作区目录不在盘上：{where}"
         )
@@ -218,7 +218,7 @@ def _workspace_location(record: ScopeRecord) -> tuple[Path | None, str]:
 
 
 def _scope_branches(records: list[ScopeRecord]) -> dict[str, str]:
-    """账本内各作用域的分支名（根检出的引用不带分支段，reader 快照没有分支）。"""
+    """记录内各作用域的分支名（根检出的引用不带分支段，reader 快照没有分支）。"""
     return {
         record.scope_id: branch
         for record in records
@@ -239,7 +239,7 @@ async def _reconcile_oplog(
 ) -> None:
     """操作日志三态核对：在操作所在的引用上取实测头，未生效放弃、已写补账、分叉即停。
 
-    核对通过（操作已生效）的先补账面后果再收口；补账幂等，补账后、收
+    核对通过（操作已生效）的先补记录变更再收尾；补账幂等，补账后、收
     口前再崩溃由下一次恢复跳过已落账的行。
     """
     for operation in await oplog.pending_operations():
@@ -279,7 +279,7 @@ async def _reconcile_oplog(
 
 
 async def _complete_ledger(manager: WorkspaceManager, operation: SagaOperation) -> None:
-    """已生效操作的账面后果：建区只收口不补行，集成与恢复各自补到行上。"""
+    """已生效操作的记录变更：建区只收尾不补行，集成与恢复各自补到行上。"""
     if operation.op_kind == _INTEGRATE_OP_KIND:
         await manager.complete_integration_ledger(operation)
     elif operation.op_kind == _RESTORE_OP_KIND:
@@ -292,7 +292,7 @@ def _operation_ref(
     root_scope_id: str,
     scope_branches: Mapping[str, str],
 ) -> str | None:
-    """操作对账所在的引用：已写阶段是新头所在的引用，意图阶段是旧头所在的引用。
+    """操作核对所在的引用：已写阶段是新头所在的引用，意图阶段是旧头所在的引用。
 
     建区的新头落在新作用域的分支（取自建区意图），旧头在父作用域；集成
     的新旧头都在父作用域（父为根即集成线）；恢复的新旧头都在作用域自己
@@ -325,7 +325,7 @@ async def _resolve_operation_head(
 ) -> tuple[str, str]:
     """取操作所在引用的实测头，返回 (引用名, 头)。
 
-    引用定位不出（操作种类未知、意图缺分支、作用域不在重建的账本内）
+    引用定位不出（操作种类未知、意图缺分支、作用域不在重建的记录内）
     或引用已被删除时无从核对，也不能证明操作未生效：显式失败，不按
     放弃或分叉处理。
     """
@@ -333,7 +333,7 @@ async def _resolve_operation_head(
     if ref is None:
         raise WorkspaceRecoveryError(
             f"操作 {operation.client_op_id}（{operation.op_kind}）所在引用无法定位"
-            "（操作种类未知、意图缺分支或作用域不在重建的账本内）：停止恢复"
+            "（操作种类未知、意图缺分支或作用域不在重建的记录内）：停止恢复"
         )
     current_head = await repository.resolve_ref(ref)
     if current_head is None:

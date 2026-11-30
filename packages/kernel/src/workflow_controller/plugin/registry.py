@@ -449,7 +449,7 @@ class PluginRegistry:
         )
 
     def run_driver_factories(self) -> dict[str, RunDriverFactory]:
-        """驱动格式派发表：各插件登记的 run 驱动工厂合并表，同款重名报错纪律。"""
+        """驱动格式派发表：各插件登记的 run 驱动工厂合并表，同样重名报错纪律。"""
         merged: dict[str, RunDriverFactory] = {}
         owner: dict[str, str] = {}
         for p in self._plugins:

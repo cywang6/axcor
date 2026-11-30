@@ -837,7 +837,7 @@ class SessionAPI:
 
         Args:
             clean_reconstruct: 删除清理范围，原样透传进 ``session_delete`` 事件
-                （磁盘清理由路由/清理侧消费；控制台删除路由按关键字传参的契约面）。
+                （磁盘清理由路由/清理侧消费；控制台删除路由按关键字传参的接口约定面）。
                 仅接受 ``"workflow_controller"``、``"all"`` 或 ``None``；非法值抛 ValueError。
 
         Returns: ``{"ok": bool, "deleted_session_ids": [session_id]}``。
@@ -1470,7 +1470,7 @@ class SessionAPI:
         # 必须在 delete_session 之前 emit：bus.emit 会落盘事件，若放在 delete_session
         # 之后，事件会重新写回刚清空的 DB 留下孤儿行。先 emit 再 delete_session：
         # 事件落入正确项目库，随即被清掉。拦截器（如 file_provenance 的脱敏）
-        # 在此内联完成 own 状态清理；clean_reconstruct 为清理范围载荷
+        # 在此内联完成 own 状态清理；clean_reconstruct 为清理范围 payload
         # （消费面在路由/清理侧）。
         await self._orch.bus.emit(
             Event.create(

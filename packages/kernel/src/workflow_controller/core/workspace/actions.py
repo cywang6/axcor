@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""通用动作 / 通知协议类型：编排层与工作区核心之间的数据契约。
+"""通用动作 / 通知协议类型：编排层与工作区核心之间的数据约定。
 
 动作是编排层经宿主发给核心的请求，通知是核心回投编排层的结果；多步
 动作一律携带操作号供幂等与崩溃恢复核对。本模块只定义数据形态，不接
@@ -61,7 +61,7 @@ class ScopeWorkspaceSpec:
 
 @dataclass(frozen=True)
 class PrepareScopeWorkspace:
-    """建区动作请求：在父作用域当前头建子工作区并登记账本。
+    """建区动作请求：在父作用域当前头建子工作区并登记入记录。
 
     workspace_dir 显式指定工作区落点（默认按作用域键转义落 workspaces/ 下）：
     单会话主写者用固定 ``root/`` 落点承载终态检出。
@@ -134,7 +134,7 @@ class ScopeIntegrated:
 
 @dataclass(frozen=True)
 class ScopeIntegrationRejected:
-    """集成拒绝通知：冲突载荷含冲突路径与双方身份。"""
+    """集成拒绝通知：冲突 payload 含冲突路径与双方身份。"""
 
     scope_id: str
     parent_scope_id: str

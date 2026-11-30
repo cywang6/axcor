@@ -14,7 +14,7 @@
 
 """当前定义换装的驱动侧测试：纯换装语义、状态保留与受理拒绝面。
 
-载荷由测试侧翻译生成（等价工厂产物），换装经 reload_definition op
+payload 由测试侧翻译生成（等价工厂产物），换装经 reload_definition op
 受理；暂停态以 PAUSED 控制通知置位，续跑以 RESUMED 控制通知复位。
 """
 
@@ -52,7 +52,7 @@ def _translate(tmp_path: Path, name: str, nodes: list[dict], **cfg: object) -> A
 
 
 def _payload(program: Any, **extra: object) -> dict[str, Any]:
-    """换装 op 载荷（工厂侧产物 + 宿主侧补的冻结路径）。"""
+    """换装 op payload（工厂侧产物 + 宿主侧补的冻结路径）。"""
     payload: dict[str, Any] = {"program": program, "subgraph_plans": []}
     payload.update(extra)
     return payload

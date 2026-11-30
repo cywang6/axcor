@@ -180,7 +180,7 @@ class BridgeHarness:
         raise AssertionError("run 未在限期内落终态")
 
     def run_events(self, run_id: str, event_type: str) -> list[dict[str, Any]]:
-        """读取指定类型的 run 键事件载荷。"""
+        """读取指定类型的 run 键事件 payload。"""
         rows = self.so.event_router.default_store.get_run_events_sync(run_id)
         return [dict(row["data"]) for row in rows if row["event_type"] == event_type]
 
@@ -246,7 +246,7 @@ async def test_prepare_builds_real_workspace_and_replies(tmp_path: Path) -> None
 
 
 async def test_duplicate_scope_key_replies_failure(tmp_path: Path) -> None:
-    """重复建区键被账本拒绝：失败显式回投，run 正常收口。"""
+    """重复建区键被记录拒绝：失败显式回投，run 正常收尾。"""
     work_root = tmp_path / "root"
     work_root.mkdir()
 
@@ -352,7 +352,7 @@ async def test_integrate_merges_writer_output_and_releases(tmp_path: Path) -> No
 
 
 async def test_integration_conflict_replies_rejection(tmp_path: Path) -> None:
-    """同基线双写者改同一路径：先集成者胜，后到者按档位拒绝并携带冲突载荷。"""
+    """同基线双写者改同一路径：先集成者胜，后到者按档位拒绝并携带冲突 payload。"""
     work_root = tmp_path / "root"
     work_root.mkdir()
     config = WorkspaceTreeConfig(root_dir=str(work_root), conflict_policy="strict")
@@ -704,7 +704,7 @@ async def test_quiesce_failure_emits_fault_and_fails_action(tmp_path: Path) -> N
 
 
 async def test_run_api_lists_scopes_and_checkpoints(tmp_path: Path) -> None:
-    """CoreAPI 作用域/检查点查询：树在位返回账面行，检查点按树根锚定。"""
+    """CoreAPI 作用域/检查点查询：树在位返回记录行，检查点按树根锚定。"""
     from workflow_controller.api.run_api import RunAPI
 
     work_root = tmp_path / "root"
@@ -823,7 +823,7 @@ async def test_run_api_rollback_op_channel_and_operation_lookup(tmp_path: Path) 
 
 
 async def test_run_api_batch_rollback_op_channel(tmp_path: Path) -> None:
-    """request_run_rollback_nodes 经驱动 op 转发；显式检查点先对账核验。"""
+    """request_run_rollback_nodes 经驱动 op 转发；显式检查点先核对核验。"""
     from workflow_controller.api.run_api import RunAPI
 
     work_root = tmp_path / "root"
@@ -971,7 +971,7 @@ async def test_integration_retract_missing_checkpoint_rejected_zero_change(tmp_p
     failures = _notes_of(h.driver, WorkspaceActionFailed)
     assert len(failures) == 1
     assert failures[0].action == "RetractIntegrationLine"
-    assert "未在账本登记" in failures[0].error
+    assert "未在作用域记录登记" in failures[0].error
     # 拒绝零改动的判据：同根代次的合法回退随后成功（代次仍为 1）
     retracted = _notes_of(h.driver, IntegrationLineRetracted)
     assert len(retracted) == 1
@@ -979,7 +979,7 @@ async def test_integration_retract_missing_checkpoint_rejected_zero_change(tmp_p
 
 
 def _multi_retraction_plan(work_root: Path, *, bogus_second: bool = False):
-    """双写者集成后一次回退两个目标的动作计划（可注入第二目标检查点缺席）。"""
+    """双写者集成后一次回退两个目标的动作计划（可注入第二目标检查点缺失）。"""
 
     def plan(driver: ProbeDriver) -> list[RunAction] | None:
         if _notes_of(driver, IntegrationLineRetracted) or _notes_of(driver, WorkspaceActionFailed):

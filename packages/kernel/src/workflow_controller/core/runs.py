@@ -108,9 +108,9 @@ def _coerce_enum(value: str, enum_cls: type[StrEnum]) -> str:
 # v1 = runs 族建表；v2 = events 重建（维度列/持久主键）+ run_events + runs 扩删列；
 # v3 = 驱动状态两表（最新快照 + append-only 历史）；
 # v4 = run_driver_state 增终态投影列（/state 降级读源）；
-# v5 = 作用域检查点账本表（与遗留插件的旧检查点表并存，互不相扰）；
-# v6 = watchdog 节点累计时钟账本表（节点超时规则的重启保留面）；
-# v7 = 作用域账本表（作用域状态的事实源，树运行时崩溃后据此重建）。
+# v5 = 作用域检查点记录表（与遗留插件的旧检查点表并存，互不相扰）；
+# v6 = watchdog 节点累计时钟记录表（节点超时规则的重启保留面）；
+# v7 = 作用域记录表（作用域状态的事实源，树运行时崩溃后据此重建）。
 SCHEMA_VERSION = 7
 
 # 档位特征列：判定库 schema 是否齐备（幂等位探针）。

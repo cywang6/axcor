@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""节点累计时钟账本——节点超时规则的持久化行。
+"""节点累计时钟记录——节点超时规则的持久化行。
 
 watchdog_node_clocks 表住守护进程库 events.db，建表归 run 记录库的统一迁移
 管理（阶梯 v6），本模块只提供读写面、不自行建表。每行是 (run_id, node_id,
@@ -70,7 +70,7 @@ _COLUMNS = (
 
 
 class NodeClockLedger:
-    """节点累计时钟账本的读写面（建表归 run 记录库统一迁移）。"""
+    """节点累计时钟记录的读写面（建表归 run 记录库统一迁移）。"""
 
     def __init__(self, db_path: Path) -> None:
         """只记路径不落盘：连接与表核查随首次访问发生。"""
@@ -99,7 +99,7 @@ class NodeClockLedger:
     # ── 同步面（锁内）──
 
     def _table_present(self) -> bool:
-        """账本表是否已在库（建表归 run 记录库统一迁移，非本模块职责）。"""
+        """记录表是否已在库（建表归 run 记录库统一迁移，非本模块职责）。"""
         conn = self._ensure_conn()
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         present = "watchdog_node_clocks" in tables
@@ -115,15 +115,15 @@ class NodeClockLedger:
         return self._conn
 
     def _connect(self) -> sqlite3.Connection:
-        """写路径连接：表缺席即失败（写入方必经 run 记账库初始化的库）。"""
+        """写路径连接：表缺失即失败（写入方必经 run 记账库初始化的库）。"""
         if not self._schema_checked and not self._table_present():
             raise RuntimeError(
-                f"{self.db_path}：watchdog_node_clocks 表缺席——须经 run 记录库统一迁移铺设"
+                f"{self.db_path}：watchdog_node_clocks 表缺失——须经 run 记录库统一迁移铺设"
             )
         return self._ensure_conn()
 
     def _load_all_locked(self) -> list[NodeClock]:
-        """全量读回；表缺席（run 记账库尚未初始化）视为无存留行。"""
+        """全量读回；表缺失（run 记账库尚未初始化）视为无存留行。"""
         from datetime import datetime
 
         from workflow_controller.watchdog.state import NodeClock

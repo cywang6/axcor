@@ -212,9 +212,9 @@ async def test_parallel_nodes_isolate_then_integrate_into_root(tmp_path: Path) -
 
 
 async def test_crash_recovery_rebuilds_workspace_tree_and_resumes(tmp_path: Path) -> None:
-    """崩溃后重开：树运行时经深度恢复从作用域账本表重建后续跑。
+    """崩溃后重开：树运行时经深度恢复从作用域记录表重建后续跑。
 
-    n1 已集成（账面重建保留）、n2 崩溃时在跑（重排走欠账清理：旧作用域
+    n1 已集成（记录重建保留）、n2 崩溃时在跑（重排走欠账清理：旧作用域
     废弃、新工作区重跑）；集成线与根检出原样，根代次不变。
     """
     env = GraphRunPlaneEnv(tmp_path)
@@ -265,7 +265,7 @@ async def test_crash_recovery_rebuilds_workspace_tree_and_resumes(tmp_path: Path
             pytest.fail("恢复后未完成旧作用域废弃与新工作区重建")
         await asyncio.sleep(0.05)
 
-    # 账面重建断言：n1 已集成的行保留、根代次不变、n2 旧作用域换代废弃
+    # 记录重建断言：n1 已集成的行保留、根代次不变、n2 旧作用域换代废弃
     assert scopes[old_n1]["state"] in ("integrated", "released")
     assert (
         scopes[old_n1]["integration_base_commit"] == old_scopes[old_n1]["integration_base_commit"]
@@ -290,7 +290,7 @@ async def _wait_until(predicate, timeout_s: float, message: str) -> None:
 
 
 async def test_cold_recovery_reused_member_session_integrates_into_root(tmp_path: Path) -> None:
-    """进程重启后复用在途成员会话：终态提交 → 验收 → 集成照常走完。
+    """进程重启后复用活动成员会话：终态提交 → 验收 → 集成照常走完。
 
     重启后工作区树不在内存，终态提交与集成按盘上配置重建树执行；节点
     产出进根检出、作用域工作区释放，下游从集成头建区读得到产出。
@@ -336,7 +336,7 @@ async def test_cold_recovery_reused_member_session_integrates_into_root(tmp_path
     await _wait_until(
         lambda: rebooted.node_info(run_id, "b")["status"] != "pending",
         60.0,
-        "恢复后 a 未收口、下游 b 未起步",
+        "恢复后 a 未收尾、下游 b 未起步",
     )
     work_root = tmp_path / "wd"
     assert (work_root / "a.txt").read_text(encoding="utf-8") == "from-a"
@@ -367,7 +367,7 @@ async def test_cold_recovery_dispatch_barrier_rebuilds_workspace_tree(
     """进程重启后工作区树不在内存：成员会话的屏障重建树后执行，不静默直通。
 
     节点沿用原作用域续跑；task 派发拿到子工作区 cwd，副作用落组检查点，
-    作用域查询带回节点属主（属主随账本行落表）。
+    作用域查询带回节点属主（属主随记录行落表）。
     """
     env = GraphRunPlaneEnv(tmp_path, auto_release=False)
     yaml_path = _write_traceback_workflow(

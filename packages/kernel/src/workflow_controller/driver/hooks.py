@@ -156,7 +156,7 @@ class BarrierProceed:
 
 @dataclass(frozen=True)
 class BarrierDeny:
-    """屏障拒绝结果：reason 进入工具失败面，fault 为收口语义（可选）。"""
+    """屏障拒绝结果：reason 进入工具失败面，fault 为收尾语义（可选）。"""
 
     reason: str
     fault: str | None = None

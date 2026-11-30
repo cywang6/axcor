@@ -23,7 +23,7 @@
 批量链（rollback_nodes 单 operation 多目标：先集成线回退落谱系失效计
 划，再逐目标废弃落计划切片，回执即落账），op 只登记操作账并立即返回
 operation_id，每一步都由 decide 驱动、回执接力。当前定义换装走
-reload_definition op：工厂侧翻译成载荷、暂停态下纯换装，节点状态与运
+reload_definition op：工厂侧翻译成 payload、暂停态下纯换装，节点状态与运
 行档案原样保留。
 """
 
@@ -176,7 +176,7 @@ def _writer_dispatch_tool_denial(runtime: str | None) -> tuple[str, ...]:
     """严格档下 runtime 缺 cwd 注入能力时禁用的派发工具（cc 词面）。
 
     runtime 未声明（None）时不做出生侧拒绝——该形态由屏障链侧按会话
-    实际 runtime 裁决；显式声明的无屏障 runtime（如 opencode）在此
+    实际 runtime 判定；显式声明的无屏障 runtime（如 opencode）在此
     fail-closed。
     """
     if not runtime:
@@ -198,7 +198,7 @@ def _node_writes(node: Mapping[str, Any]) -> tuple[str, ...]:
 def _node_timeout_resolver(
     config: Mapping[str, Any],
 ) -> Callable[[str], int | None]:
-    """解析节点累计超时时限（整图默认 + 单节点覆盖），随事件载荷透传给 watchdog。
+    """解析节点累计超时时限（整图默认 + 单节点覆盖），随事件 payload 透传给 watchdog。
 
     yaml 顶层 ``timeouts`` 段：``node_seconds`` 整图默认，``nodes`` 单节点
     覆盖；值 ≤ 0 或未配置 = 该节点关闭规则（解析为 None）。
@@ -403,7 +403,7 @@ class GraphDriver:
         self._dag_needs_members = any(self._node_needs_member(n) for n in self._dag.nodes)
         # 建区键序号：驱动生命周期内单调递增，保证不重号
         self._workspace_seq = 0
-        # 子代理回滚链在途的绑定确认操作号（回执到达或崩溃恢复后清/重发）
+        # 子代理回滚链处理中的绑定确认操作号（回执到达或崩溃恢复后清/重发）
         self._binding_confirmed: set[str] = set()
         # 步进状态（runtime-only；恢复后由调度重建）
         self._nodes: dict[str, NodeActivity] = {}
@@ -612,7 +612,7 @@ class GraphDriver:
             # 就绪节点启动会改变图状态；本轮返回前与节点档案保持一致。
             self._sync_graph_status(actions)
             actions.extend(self._maybe_finish(world))
-            # 终局评估可能传播失败跳过：重建相操作的收口判定放在其后，
+            # 终局评估可能传播失败跳过：重建相操作的收尾判定放在其后，
             # 同轮终态化（skipped/failed）不悬挂到下一轮
             self._complete_rebuilding_restore_ops()
             return self._persist_before_actions(prior_state, actions)
@@ -632,7 +632,7 @@ class GraphDriver:
         self._demote_abandoning_restore_ops()
         self._demote_restoring_subagent_ops()
         self._demote_retracting_restore_ops()
-        # 在途绑定确认是否送达未知：恢复后重发（宿主侧幂等）
+        # 处理中的绑定确认是否送达未知：恢复后重发（宿主侧幂等）
         self._binding_confirmed.clear()
         self._paused_held.clear()
         self._group_paused = paused
@@ -1469,7 +1469,7 @@ class GraphDriver:
     def _on_scope_terminal_committed(
         self, note: ScopeTerminalCommitted, actions: list[RunAction]
     ) -> None:
-        """终态提交回执：执行态已静止落账，继续执行收口后的推进。"""
+        """终态提交回执：执行态已静止落账，继续执行收尾后的推进。"""
         act = self._activity_by_context(note.context)
         if act is None or act.phase != _PHASE_TERMINAL:
             return
@@ -1503,7 +1503,7 @@ class GraphDriver:
         )
 
     def _on_workspace_failed(self, note: WorkspaceActionFailed, actions: list[RunAction]) -> None:
-        """工作区动作失败回执：按所处相位收口，不降级共享目录继续跑。"""
+        """工作区动作失败回执：按所处相位收尾，不降级共享目录继续跑。"""
         self._fail_restore_op_on_action_failure(note)
         act = self._activity_by_context(note.context)
         if act is None:
@@ -2130,7 +2130,7 @@ class GraphDriver:
         return actions
 
     def _after_executor(self, act: NodeActivity, actions: list[RunAction]) -> None:
-        """执行阶段收口：隔离时先过闸门落终态执行态，再按节点形态推进。"""
+        """执行阶段收尾：隔离时先过闸门落终态执行态，再按节点形态推进。"""
         node = self._dag_node(act.node_id)
         if node is None:
             self._drop_activity(act)
@@ -2160,7 +2160,7 @@ class GraphDriver:
     def _advance_after_executor(
         self, act: NodeActivity, node: dict[str, Any], actions: list[RunAction]
     ) -> None:
-        """执行收口后的推进：generator 读子图、report 落盘或直接进验收。"""
+        """执行收尾后的推进：generator 读子图、report 落盘或直接进验收。"""
         if node.get("task_type") == "generator" and not act.executor_error:
             act.phase = _PHASE_SUB_READ
             ctx = {
@@ -2327,7 +2327,7 @@ class GraphDriver:
         actions: list[RunAction],
         verify: dict[str, Any] | None = None,
     ) -> None:
-        """验收通过收口：隔离时先进待集成相位发集成动作，回执到达才落 passed。"""
+        """验收通过收尾：隔离时先进待集成相位发集成动作，回执到达才落 passed。"""
         if self._workspace_config is not None and act.workspace_scope_id is not None:
             act.phase = _PHASE_INTEGRATION
             act.pass_verify = verify
@@ -2482,15 +2482,15 @@ class GraphDriver:
     def _apply_reload_definition(self, args: Mapping[str, Any]) -> dict[str, Any]:
         """换装新程序定义：只换定义侧装配，节点状态/代次/映射档案原样保留。
 
-        受理面：仅暂停态（运行中换装会与在途执行交错出半个现场）；
+        受理面：仅暂停态（运行中换装会与进行中的执行交错出半个现场）；
         新定义删除/改名既有主图节点时明确拒绝——既有状态无处安放，
-        不静默丢弃。载荷由插件工厂翻译（读文件在工厂侧），此处纯换装。
+        不静默丢弃。payload 由插件工厂翻译（读文件在工厂侧），此处纯换装。
         """
         if not self._group_paused:
             raise ValueError("运行中的 run 不允许重载定义（仅暂停态受理，请先暂停）")
         program = args.get("program")
         if not isinstance(program, translator.GraphProgram):
-            raise ValueError("reload_definition 载荷缺少程序翻译产物")
+            raise ValueError("reload_definition payload 缺少程序翻译产物")
         new_ids = set(program.dag.all_ids())
         removed = sorted(self._main_node_ids - new_ids)
         if removed:
@@ -2740,7 +2740,7 @@ class GraphDriver:
         """推进回滚操作链：登记态请求经在册性核验后发出废弃动作。
 
         映射或代次已被他者改变（重试清欠账、并发回滚）时操作置失败，
-        不静默吞。已合并链在登记态发集成线回退动作。重建相收口统一
+        不静默吞。已合并链在登记态发集成线回退动作。重建相收尾统一
         走轮末的 `_complete_rebuilding_restore_ops`。
         """
         for record in self._state.operations().values():
@@ -2826,7 +2826,7 @@ class GraphDriver:
 
     def _demote_retracting_restore_ops(self) -> None:
         """恢复时把回退中相位退回登记态：重发按稳定操作号幂等——核心
-        侧已收口则返回原结果，未生效则照常执行（单目标与批量链同规则）。"""
+        侧已收尾则返回原结果，未生效则照常执行（单目标与批量链同规则）。"""
         for record in self._state.operations().values():
             if record.get("kind") not in ("rollback_integrated", "rollback_nodes"):
                 continue
@@ -2837,8 +2837,8 @@ class GraphDriver:
             self._state.upsert_operation(record)
 
     def _demote_abandoning_restore_ops(self) -> None:
-        """恢复时把在途废弃相位退回登记态：崩溃窗内废弃是否已执行未知，
-        重发废弃动作按代次幂等——已换代则显式失败收口，未执行则照常完成。"""
+        """恢复时把进行中废弃相位退回登记态：崩溃窗内废弃是否已执行未知，
+        重发废弃动作按代次幂等——已换代则显式失败收尾，未执行则照常完成。"""
         for record in self._state.operations().values():
             if record.get("phase") != _OP_ABANDONING:
                 continue
@@ -2942,7 +2942,7 @@ class GraphDriver:
         self._set_graph_status(actions, self._status_after_rollback())
 
     def _complete_rebuilding_operations(self, node_id: str) -> None:
-        """重建等待中的回滚操作在目标新工作区就绪时收口。"""
+        """重建等待中的回滚操作在目标新工作区就绪时收尾。"""
         for record in self._state.operations().values():
             if record.get("phase") != _OP_REBUILDING or record.get("node_id") != node_id:
                 continue
@@ -3282,7 +3282,7 @@ class GraphDriver:
     ) -> tuple[list[dict[str, Any]], dict[str, str]]:
         """DAG 包含归并：后代目标并入祖先，已合并后代并入未合并祖先改判未合并。
 
-        被归并目标退出显式目标集（其重置由锚点切片覆盖、物理清理由重排
+        被归并目标退出显式目标集（其重置由定位点切片覆盖、物理清理由重排
         起步欠账清理收敛）；归并只认包含关系，reset 集相交但互不包含的
         兄弟目标合法共存，失效集由切片并集承担。
         """
@@ -3311,7 +3311,7 @@ class GraphDriver:
                 None,
             )
             if anchor:
-                # 跨桶归并改判未合并编排语义：集成成果保留、随锚点新 attempt 重跑
+                # 跨桶归并改判未合并编排语义：集成成果保留、随定位点新 attempt 重跑
                 merged_from[node_id] = anchor
             else:
                 kept.append(target)
@@ -3376,7 +3376,7 @@ class GraphDriver:
 
         废弃相位不在此推进——切片随回执增量落账；崩溃恢复经登记态重发
         （已落账目标在复核中跳过，动作号稳定命中宿主幂等面）；重建相
-        收口走轮末统一判定。
+        收尾走轮末统一判定。
         """
         phase = record.get("phase")
         if phase != _OP_PENDING:
@@ -3426,7 +3426,7 @@ class GraphDriver:
         self._advance_batch_abandoning(record, actions)
 
     def _advance_batch_abandoning(self, record: dict[str, Any], actions: list[RunAction]) -> None:
-        """废弃相位：未落账目标逐个发废弃动作（同轮发出、动作号稳定可对账）。"""
+        """废弃相位：未落账目标逐个发废弃动作（同轮发出、动作号稳定可核对）。"""
         targets = record.get("targets") or []
         slices = record.get("slices") or {}
         absorbed = record.get("absorbed") or []
@@ -3487,7 +3487,7 @@ class GraphDriver:
         self._settle_after_accounting(record)
 
     def _check_batch_rebuilding(self, record: dict[str, Any]) -> None:
-        """重建收口：全部显式目标新工作区就绪或编排终态化（skipped/failed）。"""
+        """重建收尾：全部显式目标新工作区就绪或编排终态化（skipped/failed）。"""
         nodes = self._state.snapshot()["nodes"]
         finalized: dict[str, str] = {}
         for target in record.get("targets") or []:
@@ -3512,7 +3512,7 @@ class GraphDriver:
         )
 
     def _complete_rebuilding_restore_ops(self) -> None:
-        """轮末重建收口：各回滚链按「新工作区就绪 ∨ 编排终态化」边界完成。"""
+        """轮末重建收尾：各回滚链按「新工作区就绪 ∨ 编排终态化」边界完成。"""
         for record in self._state.operations().values():
             if record.get("phase") != _OP_REBUILDING:
                 continue
@@ -3523,10 +3523,10 @@ class GraphDriver:
                 self._check_rebuilding_restore_op(record)
 
     def _check_rebuilding_restore_op(self, record: dict[str, Any]) -> None:
-        """单目标链重建收口：目标新工作区就绪或编排终态化（skipped/failed）。
+        """单目标链重建收尾：目标新工作区就绪或编排终态化（skipped/failed）。
 
         终态化分支记入操作记录（terminal_finalized），与工作区就绪路径
-        可区分；目标随子图废弃移除时按已承接收口。
+        可区分；目标随子图废弃移除时按已承接收尾。
         """
         node_id = str(record.get("node_id"))
         info = self._state.snapshot()["nodes"].get(node_id)
@@ -3561,7 +3561,7 @@ class GraphDriver:
         *,
         clear_mapping_nodes: set[str],
     ) -> None:
-        """落一张批量切片：停在途会话、归档重置、清工作区映射、同步图状态。"""
+        """落一张批量切片：停活动会话、归档重置、清工作区映射、同步图状态。"""
         snapshot = self._state.snapshot()
         stop_sids = [
             sid
@@ -3592,7 +3592,7 @@ class GraphDriver:
 
         失效节点取回执 invalidated 作用域映射的节点；被连带失效的显式未
         合并目标补记归并不再发废弃动作；计划过期（目标代次被他者推进）
-        时仍按实际失效清单以新鲜代落一次收口失效后置败——物理后果必须
+        时仍按实际失效清单以新鲜代落一次最终失效后置败——物理后果必须
         反映到编排。
         """
         context = note.context or ""
@@ -3714,7 +3714,7 @@ class GraphDriver:
         self._state.upsert_operation(record)
         if record.get("phase") == _OP_ABANDONING:
             # 同轮进废弃相位：未被回退吸收的未合并目标立即发废弃动作；
-            # 全部被吸收或无未合并目标时由该入口收口进重建相
+            # 全部被吸收或无未合并目标时由该入口收尾进重建相
             self._advance_batch_abandoning(record, actions)
         return True
 
@@ -3894,7 +3894,7 @@ class GraphDriver:
 
         回滚目标为派发组检查点（组恢复点行）；已集成到根（节点 passed）
         的传播按已合并回滚链受理（集成线回退）。replay_dispatch 的「单
-        task、无其他副作用」校验在宿主侧（组副作用台账），受理面只透传。
+        task、无其他副作用」校验在宿主侧（组副作用记录），受理面只透传。
         """
         if self._workspace_config is None:
             raise ValueError("traceback workspace 未开启，拒绝文件回滚")
@@ -4008,7 +4008,7 @@ class GraphDriver:
                 )
             elif record.get("phase") == _OP_BINDING:
                 if str(record.get("operation_id")) in self._binding_confirmed:
-                    continue  # 确认在途不重发；崩溃恢复后由此重发（宿主侧幂等）
+                    continue  # 确认处理中不重发；崩溃恢复后由此重发（宿主侧幂等）
                 # 恢复数据已备好：每轮重发确认直至绑定回执（宿主侧幂等）
                 actions.append(
                     RestoreCommitted(
@@ -4021,7 +4021,7 @@ class GraphDriver:
 
     def _demote_restoring_subagent_ops(self) -> None:
         """恢复时把恢复中相位退回登记态：崩溃窗内恢复是否已执行未知，
-        重发恢复动作按代次幂等——已换代则宿主侧显式失败收口。"""
+        重发恢复动作按代次幂等——已换代则宿主侧显式失败收尾。"""
         for record in self._state.operations().values():
             if record.get("kind") != "rollback_subagent" or record.get("phase") != _OP_RESTORING:
                 continue
@@ -4071,7 +4071,7 @@ class GraphDriver:
                     restore_binding=True,
                 )
             )
-            # 本轮已发确认：推进面跳过，避免同轮双发（宿主侧幂等兜底）
+            # 本轮已发确认：推进面跳过，避免同轮双发（宿主侧幂等作后备）
             self._binding_confirmed.add(str(record["operation_id"]))
             record["phase"] = _OP_BINDING
             record["updated_at"] = datetime.now(tz=UTC).isoformat()
@@ -4079,7 +4079,7 @@ class GraphDriver:
             return
 
     def _on_restore_session_bound(self, note: RestoreSessionBound) -> None:
-        """恢复会话绑定回执：重绑节点执行会话，操作收口。"""
+        """恢复会话绑定回执：重绑节点执行会话，操作收尾。"""
         for record in self._state.operations().values():
             if record.get("kind") != "rollback_subagent" or record.get("phase") != _OP_BINDING:
                 continue

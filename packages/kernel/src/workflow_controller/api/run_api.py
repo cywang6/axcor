@@ -412,7 +412,7 @@ class RunAPI:
     ) -> dict[str, Any]:
         """节点回滚请求（异步）：转发驱动 rollback_node op，返回 operation_id。
 
-        显式给出的 checkpoint_id 先对 run 的检查点账本核验存在（无有效
+        显式给出的 checkpoint_id 先对 run 的检查点记录核验存在（无有效
         检查点明确拒绝）；目标已集成（passed）时为已合并回滚，须另携带
         旧根代次 expected_root_epoch（取 run 作用域查询的根行值）；其余
         前置（traceback 开关、代次）由驱动在受理时校验。
@@ -452,7 +452,7 @@ class RunAPI:
 
         targets 每项携带 node_id 与 expected_epoch（可选 scope_id 与
         checkpoint_id）；每个显式给出的 checkpoint_id 先对 run 的检查点
-        账本核验存在（无有效检查点明确拒绝）；其余前置（traceback 开关、
+        记录核验存在（无有效检查点明确拒绝）；其余前置（traceback 开关、
         映射/代次、目标归并）由驱动在受理时校验。含已合并目标时须另携
         带旧根代次 expected_root_epoch。
         """
@@ -599,7 +599,7 @@ class RunAPI:
     # ── 工作区残留清理面（HTTP 路由装配住控制台发行包）──
 
     async def reap_workspace_residue(self) -> dict[str, Any]:
-        """显式触发一轮工作区残留清理（崩溃残留树与过期账本行）。"""
+        """显式触发一轮工作区残留清理（崩溃残留树与过期记录行）。"""
         return await self._coord.reap_workspace_residue()
 
     async def reload_run_definition(

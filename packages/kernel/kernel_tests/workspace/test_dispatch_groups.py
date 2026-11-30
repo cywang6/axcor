@@ -53,7 +53,7 @@ _ORIGIN_REF = "driver-snapshot:1"
 
 
 def _anchor(message_id: str, tool_use_id: str, *, preallocated: str = "") -> DispatchAnchor:
-    """构造锚点草稿（组标识由仲裁回填）。"""
+    """构造定位点草稿（组标识由仲裁回填）。"""
     return DispatchAnchor(
         parent_native_session_id="ses-parent",
         parent_message_id=message_id,
@@ -156,7 +156,7 @@ async def test_subsequent_task_joins_group_and_advances_child_base(tmp_path: Pat
     )
     assert first.child_cwd and Path(first.child_cwd).is_dir()
     assert first.child_scope_id == "node-a-c1"
-    # 首派发的组行即本派发锚点行（组检查点 = 首副作用锚点）
+    # 首派发的组行即本派发定位点行（组检查点 = 首副作用定位点）
     assert first.checkpoint_id == first.group_checkpoint_id
     group_commit_row = await store.get(first.group_checkpoint_id)
     assert group_commit_row is not None

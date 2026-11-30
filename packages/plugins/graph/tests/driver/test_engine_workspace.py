@@ -215,7 +215,7 @@ def test_bash_node_uses_workspace_cwd_and_env(tmp_path: Path) -> None:
 
 
 def test_prepare_failure_fails_node(tmp_path: Path) -> None:
-    """建区失败回执按执行失败收口：节点落失败，不降级共享目录。"""
+    """建区失败回执按执行失败收尾：节点落失败，不降级共享目录。"""
     driver = build_driver(
         tmp_path,
         [
@@ -402,7 +402,7 @@ def test_retry_abandons_stale_scope_before_rebuild(tmp_path: Path) -> None:
     assert prepares[0].scope_key == "a-w4"  # 新作用域键（序号不回卷）
     assert driver.state.snapshot()["nodes"]["a"]["workspace_scope_id"] is None
 
-    # 第二次执行走完同样链路，重试预算耗尽后失败收口
+    # 第二次执行走完同样链路，重试预算耗尽后失败收尾
     decide(driver, (prepared_note("node=a", "/tmp/ws-a2"),))  # type: ignore[arg-type]
     decide(driver, (proc_exit("node=a", 0),))
     decide(driver, (terminal_note("node=a"),))  # type: ignore[arg-type]
@@ -483,12 +483,12 @@ def test_cold_recovery_rerun_of_orchestrated_generator_integrates_its_scope(monk
         traceback=_TRACEBACK_CFG,
     )
     driver.state.set_node_workspace("gen", "gen-w1", 1, "/tmp/ws-gen")
-    driver.state.set_node_status("gen", "running")  # 验收进程在途时崩溃（无会话）
+    driver.state.set_node_status("gen", "running")  # 验收进程进行中时崩溃（无会话）
     driver.state.set_subgraph_generated("gen", True)
     cold_reload(driver, monkeypatch)
     driver.prepare_recovery(running=True)
 
-    actions = decide(driver)  # 无在途成员：重排后已编排的 generator 短路读子图
+    actions = decide(driver)  # 无活动成员：重排后已编排的 generator 短路读子图
     assert first(actions, ReadArtifact).context == "node=gen"
     actions = decide(driver, (_artifact("node=gen", "sub.yaml", yaml.safe_dump(_SUB_YAML)),))
     assert first(actions, StartProcess).cwd == "/tmp/ws-gen"  # 复验仍在原作用域工作区

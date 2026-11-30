@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""深度恢复对账测试：从账本表重建账本，对操作日志与盘上事实对账。
+"""深度恢复核对测试：从记录表重建记录，对操作日志与盘上事实核对。
 
-现场以真实 git、检查点账与作用域账本表构造各状态的作用域后丢弃内存账
+现场以真实 git、检查点账与作用域记录表构造各状态的作用域后丢弃内存账
 本，断言重建结果逐字段与重启前一致；崩溃注入覆盖回退补账、未生效放弃、
-分叉即停，以及建区、集成、恢复按各自所在的引用对账后的行补账。
+分叉即停，以及建区、集成、恢复按各自所在的引用核对后的行补账。
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ _ROOT_SCOPE_ID = "run-1-root"
 
 
 async def _record(manager: WorkspaceManager, scope_id: str) -> ScopeRecord:
-    """取作用域账本行；缺席即断言失败。"""
+    """取作用域记录行；缺失即断言失败。"""
     record = await manager.get_scope(scope_id)
     assert record is not None
     return record
@@ -85,7 +85,7 @@ async def _exploding(*_args: object, **_kwargs: object) -> None:
 
 
 class _CrashSite:
-    """带检查点账与账本表的谱系现场：桥式落 scope_start 行，账本行随动作落表。"""
+    """带检查点账与记录表的谱系现场：桥式落 scope_start 行，记录行随动作落表。"""
 
     def __init__(self, tmp_path: Path, *, retain_after_merge: bool = False) -> None:
         self.db_path = tmp_path / "events.db"
@@ -100,11 +100,11 @@ class _CrashSite:
         self.bases: dict[str, str] = {}
         self.scope_bases: dict[str, str] = {}
         self._row_seq = 0
-        # rebuild() 重建出的账本存储（与原存储不是同一连接，对应重启后的新进程）
+        # rebuild() 重建出的记录存储（与原存储不是同一连接，对应重启后的新进程）
         self.reloaded_ledger = ScopeLedgerStore(self.db_path, root_scope_id=_ROOT_SCOPE_ID)
 
     async def build(self) -> None:
-        """铺检查点表与账本表后建现场：w1（集成后释放）、w2（活动带声明）、w3（废弃）。"""
+        """铺检查点表与记录表后建现场：w1（集成后释放）、w2（活动带声明）、w3（废弃）。"""
         await RunStore(self.db_path).list_runs()  # 统一迁移铺 scope_checkpoints 与 scopes 表
         await self.orchestrator.bootstrap_root()
         ws_a = await self.prepare("node-a")
@@ -163,7 +163,7 @@ class _CrashSite:
     async def integrate(self, key: str) -> None:
         outcome = await self.orchestrator.integrate(key)
         assert isinstance(outcome, ScopeIntegrated)
-        # 默认收口：集成成功即释放工作区（分支保留）；保留配置下工作区留在盘上
+        # 默认收尾：集成成功即释放工作区（分支保留）；保留配置下工作区留在盘上
         if not self.retain_after_merge:
             await self.manager.release_scope(key)
 
@@ -198,7 +198,7 @@ class _CrashSite:
         return await self.pending_op()
 
     async def rebuild(self) -> tuple[WorkspaceManager, WorkspaceRecoveryReport]:
-        """丢弃内存账本后以全新部件重建（重开/崩溃后的树运行时再生）。"""
+        """丢弃内存记录后以全新部件重建（重开/崩溃后的树运行时再生）。"""
         repository = WorkspaceRepository(self.root, tree_id="run-1")
         ledger = ScopeLedgerStore(self.db_path, root_scope_id=_ROOT_SCOPE_ID)
         scope_tree = ScopeTree(store=ledger)
@@ -225,7 +225,7 @@ class _CrashSite:
 
 
 async def test_recovery_rebuilds_ledger_from_ledger_table(tmp_path: Path) -> None:
-    """正常重建：状态、代次与属主取自账本表，claims 复登记，活动组内存态显式降级。"""
+    """正常重建：状态、代次与属主取自记录表，claims 复登记，活动组内存态显式降级。"""
     site = _CrashSite(tmp_path)
     await site.build()
 
@@ -251,7 +251,7 @@ async def test_recovery_rebuilds_ledger_from_ledger_table(tmp_path: Path) -> Non
     ]
     assert report.claims_restored == ["node-w2"]
     assert report.degraded == ["活动组内存态未恢复：恢复后的首个副作用将开新组"]
-    # 重建后账本可用：新写者建区照常（基线取当前集成头）
+    # 重建后记录可用：新写者建区照常（基线取当前集成头）
     prepared = await manager.prepare_scope_workspace(
         PrepareScopeWorkspace(
             parent_scope_id=_ROOT_SCOPE_ID,
@@ -373,7 +373,7 @@ async def test_recovery_reloads_every_scope_unchanged(
 
     # 遍历序（根最先、各父作用域的子作用域按建区序）与重启前一致
     assert await manager.list_scopes() == before
-    # 表里的行与内存账本一致（表按建区序存放，不按父子遍历序；闸门状态列按稳态看）
+    # 表里的行与内存记录一致（表按建区序存放，不按父子遍历序；闸门状态列按稳态看）
     rows = await site.reloaded_ledger.list_for_tree()
     assert {row.scope_id: at_rest(row) for row in rows} == {r.scope_id: r for r in before}
     by_id = {r.scope_id: r for r in before}
@@ -427,7 +427,7 @@ async def test_recovery_completes_retract_ledger_after_reset_crash(
         await site.retract_a()
     monkeypatch.undo()
 
-    # 崩溃现场：引用与根检出已回退（a/d 的产物撤回、b 的保留），账面代次未落
+    # 崩溃现场：引用与根检出已回退（a/d 的产物撤回、b 的保留），记录代次未落
     assert not (site.root / "design" / "node-a.md").exists()
     assert not (site.root / "design" / "d.md").exists()
     assert (site.root / "design" / "node-b.md").exists()
@@ -477,7 +477,7 @@ async def test_recovery_completes_retract_after_partial_invalidation_crash(
     assert states["node-d"] == (ScopeState.DISCARDED, 2)
     assert not (site.repository.workspaces_dir / "node-a").exists()
     assert not (site.repository.workspaces_dir / "node-d").exists()
-    # 重放命中已收口缓存：失效清单列全（崩溃前已废弃的也在内）
+    # 重放命中已完成操作的缓存：失效清单列全（崩溃前已废弃的也在内）
     replay = await manager.retract_integration_line(
         targets=(RetractTarget(scope_id="node-a", base_commit=site.bases["node-a"]),),
         expected_root_epoch=1,
@@ -489,7 +489,7 @@ async def test_recovery_completes_retract_after_partial_invalidation_crash(
 async def test_recovery_completes_multi_target_retract_after_crash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """多目标回退在 reset 后、代次落账前崩溃：补账收口后同操作号重放返回原结果。"""
+    """多目标回退在 reset 后、代次落账前崩溃：补账收尾后同操作号重放返回原结果。"""
     site = _CrashSite(tmp_path)
     await site.build()
     ws_d = await site.prepare("node-d")
@@ -526,7 +526,7 @@ async def test_recovery_completes_multi_target_retract_after_crash(
     assert states["node-w1"][0] is ScopeState.RELEASED
     assert states["node-w2"][0] is ScopeState.ACTIVE
 
-    # 重载后的操作账命中已收口缓存：规范形目标集一致即返回原结果
+    # 重载后的操作账命中已完成操作的缓存：规范形目标集一致即返回原结果
     replay = await manager.retract_integration_line(
         targets=(targets[1], targets[0]), expected_root_epoch=1, client_op_id="retract-multi-crash"
     )
@@ -581,10 +581,10 @@ async def test_recovery_completes_empty_only_retract_without_epoch_advance(
 async def test_recovery_completes_prepare_written_before_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, abandoned_before: bool
 ) -> None:
-    """建区崩溃在已记新头后、账本落账前：按作用域分支核对补账，不误报分叉。
+    """建区崩溃在已记新头后、记录落账前：按作用域分支核对补账，不误报分叉。
 
     废弃后同键重建（rebuilt）的新工作区按代次另起分支，分支名只能取自建
-    区意图。两种情况都只收口操作、不补行：半成品作用域不进账本。
+    区意图。两种情况都只做操作收尾、不补行：半成品作用域不进记录。
     """
     site = _CrashSite(tmp_path)
     await site.build()
@@ -637,7 +637,7 @@ async def test_recovery_abandons_prepare_before_new_head_recorded(
 async def test_recovery_reconciles_restore_against_scope_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written: bool
 ) -> None:
-    """组检查点恢复按作用域自己的分支对账：reset 前崩溃判未生效放弃，已记新头补代次。"""
+    """组检查点恢复按作用域自己的分支核对：reset 前崩溃判未生效放弃，已记新头补代次。"""
     site = _CrashSite(tmp_path)
     await site.build()
     crash_target = ScopeTree if written else WorkspaceRepository
@@ -684,7 +684,7 @@ async def test_recovery_reconciles_integration_against_parent_ref(
     phase: OperationPhase,
     completed: bool,
 ) -> None:
-    """集成按父作用域的引用对账（父为根即集成线）。
+    """集成按父作用域的引用核对（父为根即集成线）。
 
     未落提交判未生效放弃，作用域留在待集成；落了提交未记新头按判据补记
     新头；已记新头只补账。核对通过的作用域行转已集成。
@@ -714,7 +714,7 @@ async def test_recovery_reconciles_integration_against_parent_ref(
 async def test_recovery_prunes_workspace_left_after_ledger_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
-    """废弃/释放在账面落表后、工作区移除前崩溃：行已是终态，恢复按账移除残留工作区。"""
+    """废弃/释放在记录落表后、工作区移除前崩溃：行已是终态，恢复按账移除残留工作区。"""
     site = _CrashSite(tmp_path)
     await site.build()
     key = "node-w2" if action == "abandon" else "node-w1"
@@ -731,7 +731,7 @@ async def test_recovery_prunes_workspace_left_after_ledger_write(
     )
 
     async def exploding(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("崩溃注入：账面已落、工作区移除前")
+        raise RuntimeError("崩溃注入：记录已落表、工作区移除前")
 
     monkeypatch.setattr(WorkspaceManager, "_release_workspace_if_present", exploding)
     with pytest.raises(RuntimeError, match="崩溃注入"):
@@ -799,7 +799,7 @@ async def test_recovery_resets_gate_state_left_by_crash(
 
 
 async def test_recovery_fails_when_root_row_is_missing(tmp_path: Path) -> None:
-    """盘上有树而账本表没有根行：建树未完成，显式失败。"""
+    """盘上有树而记录表没有根行：建树未完成，显式失败。"""
     site = _CrashSite(tmp_path)
     await site.build()
     with sqlite3.connect(site.db_path) as conn:
@@ -876,7 +876,7 @@ async def test_recovery_stops_when_operation_branch_is_gone(
 
 
 async def test_recovery_stops_when_operation_ref_cannot_be_located(tmp_path: Path) -> None:
-    """操作意图定位不到所在引用（缺父作用域、作用域不在账本内）：显式失败。"""
+    """操作意图定位不到所在引用（缺父作用域、作用域不在记录内）：显式失败。"""
     site = _CrashSite(tmp_path)
     await site.build()
     await SagaOplog(site.repository.tree_dir).begin(

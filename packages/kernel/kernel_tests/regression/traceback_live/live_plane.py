@@ -103,7 +103,7 @@ def _flatten_nodes(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def transcript_rows(path: Path) -> list[dict[str, Any]]:
-    """逐行读 CLI 会话转录；文件缺席返回空表。"""
+    """逐行读 CLI 会话转录；文件缺失返回空表。"""
     if not path.is_file():
         return []
     return [
@@ -155,7 +155,7 @@ class LivePlane:
 
     @property
     def db_path(self) -> Path:
-        """守护进程单库：账面、事件与检查点同库。"""
+        """守护进程单库：记录、事件与检查点同库。"""
         return self.project_dir / ".workflow-controller" / "events.db"
 
     async def start_run(self, yaml_path: Path, name: str, *, declare_runtime: bool = True) -> str:
@@ -270,9 +270,9 @@ class LivePlane:
         return WorkspaceRepository(self.work_dir, run_id)
 
     async def abandon_as_killed(self) -> None:
-        """同进程模拟进程被强杀：先停在途协程，再杀 CLI 进程组，全程不走关停序。
+        """同进程模拟进程被强杀：先停进行中的协程，再杀 CLI 进程组，全程不走关停序。
 
-        会话运行时只置停止位并取消，账面上的会话状态原样留下，等下次启动
+        会话运行时只置停止位并取消，记录上的会话状态原样留下，等下次启动
         按崩溃遗留恢复；run 任务与宿主后台任务直接取消。
         """
         self.abandoned = True

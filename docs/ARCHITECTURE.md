@@ -333,7 +333,7 @@ class RunRecord:
 ### 装配序（组合根成文）
 
 - 装配权归 `core_api.boot()`：RunCoordinator 在 `await orch.start()` 之后、`create_core_api` 之前构造（两者之间是天然装配位）。
-- RunCoordinator 显式持有五引用：`orchestrator`（session 平面）、`run_store`（账面）、`bus`（事件）、`plugin_registry`（驱动工厂表——经 `get_run_driver_factories()` 获取，格式是唯一的派发键；core 不 import plugins，依赖门禁不破）、`affiliation`（归属服务，中立基础设施）。
+- RunCoordinator 显式持有五引用：`orchestrator`（session 平面）、`run_store`（run 记录库）、`bus`（事件）、`plugin_registry`（驱动工厂表——经 `get_run_driver_factories()` 获取，格式是唯一的派发键；core 不 import plugins，依赖门禁不破）、`affiliation`（归属服务，中立基础设施）。
 - orchestrator 仍可代为构造 session 侧服务（构造顺序便利），但章程上它只是持有者不是所有者；boot 恢复链由 RunCoordinator 而非 orchestrator 执行（插件装载完成后调用 `run_coordinator.recover_at_boot()`——此时驱动工厂才存在）。
 - boot 恢复序（组合根单处排序）：`orch.start()`（名册装载）→ 归属服务自有恢复（缓存重建 + 崩溃窗口补铸 + 正向孤儿回收）→ RunCoordinator 构造 → `recover_at_boot()`。恢复服务按步拆分（名册成员对账 / 分类判定 / 驱动重建 / 续跑拉起），每步按名可跳过（`skip` 名单，启动路径排障用；无驱动 run 的状态重算随 `restore` 步名跳过）；恢复扫描含隐式 run（崩溃后 ghost 投影要重算）；无驱动 run 的容器重估在 boot 形态用 ghost 谓词（ghost 无活 runtime，陈旧 loop_status=yes 不保非终态；idle+user_pause 可恢复断点豁免——与隐式投影的 state 判据同源）；名册成员对账先于账面守卫（runs 族表缺失的升级库不漏 reviewer 重建，恢复仍不造库）；run 级与成员级对账循环共用同一幂等重入骨架（逐项隔离失败，整轮可重放）。
 - 关停走同一条装配通道：组合根把协调器关停登记为 orchestrator 的 shutdown 步骤（`register_shutdown_step`），在 session 运行时与池停止之前执行；关停不落终态，非终态 run 由下次 boot 恢复链接续。
@@ -545,7 +545,7 @@ from workflow_controller.plugin.sdk import Plugin, StopHookResult, IterationGate
 
 ### PluginContext
 
-`PluginContext`（`plugin/context.py`）是 plugin 唯一的宿主接入点，由 `PluginRegistry.load` / `reload_plugin` 构造并注入。字段：`bus` / `type_registry` / `hook_server` / `work_dir` / `services`。`services` 是宿主向 plugin 暴露的能力端口对象，plugin 经它调用需要穿透到宿主内部（`event_router` / `pool` 等）的操作——plugin 不持有宿主对象，绕过端口直访宿主成员会触发属性边界门禁（direct-orchestrator-access / no-host-private-access），新代码必须经 `services` 端口。端口族覆盖：session 查询/枚举/启停/等待/落盘、事件读取与批量写入、在途 subagent 查询、驱动创建、插件实例解析、交接链谱系读写（后继/前驱/交接关系/loop 状态记录）、CLI session ID 反解、全局 runtime 与起始 prompt。`PluginRegistry` 在构造 ctx 时从 orchestrator 装配 services；SDK 基类的拦截翻译助手（stop / iteration 边界）也经 `services.find_session` 取 session，不触碰 orchestrator 对象。守护进程事件库所在目录同样经端口暴露（`services.events_project_dir()`，指向 `event_router.project_dir`）——plugin 侧的外部读库方（如 breather 注入 handoff prompt 的 narrative 读库路径）经此寻址。
+`PluginContext`（`plugin/context.py`）是 plugin 唯一的宿主接入点，由 `PluginRegistry.load` / `reload_plugin` 构造并注入。字段：`bus` / `type_registry` / `hook_server` / `work_dir` / `services`。`services` 是宿主向 plugin 暴露的能力端口对象，plugin 经它调用需要穿透到宿主内部（`event_router` / `pool` 等）的操作——plugin 不持有宿主对象，绕过端口直访宿主成员会触发属性边界门禁（direct-orchestrator-access / no-host-private-access），新代码必须经 `services` 端口。端口族覆盖：session 查询/枚举/启停/等待/落盘、事件读取与批量写入、进行中 subagent 查询、驱动创建、插件实例解析、交接链谱系读写（后继/前驱/交接关系/loop 状态记录）、CLI session ID 反解、全局 runtime 与起始 prompt。`PluginRegistry` 在构造 ctx 时从 orchestrator 装配 services；SDK 基类的拦截翻译助手（stop / iteration 边界）也经 `services.find_session` 取 session，不触碰 orchestrator 对象。守护进程事件库所在目录同样经端口暴露（`services.events_project_dir()`，指向 `event_router.project_dir`）——plugin 侧的外部读库方（如 breather 注入 handoff prompt 的 narrative 读库路径）经此寻址。
 
 ### Plugin 能力
 
@@ -625,9 +625,9 @@ def _register_interceptors(self, ctx):
 
 > **单会话回溯（内核能力，仅工作区模式）**：单会话回溯由 `core/session_workspace.py`（会话树接入、终态三方同步、子代理级回滚）与 `core/restore/conversation.py`（对话态重建编排：message 级截断、Claude 系 JSONL 种子、经 `start_session_with_resume` 创建并绑定恢复会话）承载。快照代能力——历史快照仓（`.workflow-controller/snapshots`）读取、旧 `checkpoints` 表兼容读取、快照代检查点重放——与外部 session db 文件重建导入（import-db）已退役删除：旧表的唯一在册写入方是导入能力，删除后读取与重放面只剩读取已退役插件时代的存量数据，且两仓均无调用方。旧 `agent_traceback` 插件独占的 SDK 端口与回调（持久化记录读、事件库寻址、创建/resume 起 session、hook 配置写入、runtime 解析、最近项目移除，以及 `EventStoreRouter` 的插件自开连接寻址面与 session 删除回调注册面）随插件退役一并删除。
 
-> **session 删除清理链路**：`delete` 的 `clean_reconstruct` 查询参数（`workflow_controller` / `all` / 省略）经 `SessionAPI.delete` 校验后透传进 `session_delete` 事件 data（消费面在路由/清理侧；该形参是控制台删除路由按关键字传参的契约面）。崩溃窗口遗留的工作区残留树（`.workflow-controller/scopes/<sid>/`：树已落盘、会话已消失）连同其检查点行与作用域账本行，由内核启动期 `WorkspaceResidueReaper`（`core/workspace/residue_reaper.py`）按 TTL 回收（默认 7 天，窗口内可深度恢复续用；活动集不可判定时整体跳过）。
+> **session 删除清理链路**：`delete` 的 `clean_reconstruct` 查询参数（`workflow_controller` / `all` / 省略）经 `SessionAPI.delete` 校验后透传进 `session_delete` 事件 data（消费面在路由/清理侧；该形参是控制台删除路由按关键字传参的接口约定面）。崩溃窗口遗留的工作区残留树（`.workflow-controller/scopes/<sid>/`：树已落盘、会话已消失）连同其检查点行与作用域记录行，由内核启动期 `WorkspaceResidueReaper`（`core/workspace/residue_reaper.py`）按 TTL 回收（默认 7 天，窗口内可深度恢复续用；活动集不可判定时整体跳过）。
 >
-> `delete` 返回 `{ok, deleted_session_ids}`。`SessionAPI._delete_one` 顺序为 `pool.remove → reclaim_deleted_session_affiliation → bus.emit(session_delete) → event_router.delete_session`——emit 在前使事件落正确项目库，delete_session 随即清掉它，避免孤儿事件行；归属回收与名册删除同点（隐式归属连行带 run 幂等回收，显式 run 的成员行是调用方的记录、不连坐删——与 boot 正向孤儿回收同一判定），删除即清账、不等 boot 兜底（名册全删空时 boot 兜底不触发）。`EventStoreRouter.delete_session` 同时删 default DB（metadata owner）+ 项目 DB（事件），防止重启后 `load_sessions` 从残留 metadata 行复活已删 session。
+> `delete` 返回 `{ok, deleted_session_ids}`。`SessionAPI._delete_one` 顺序为 `pool.remove → reclaim_deleted_session_affiliation → bus.emit(session_delete) → event_router.delete_session`——emit 在前使事件落正确项目库，delete_session 随即清掉它，避免孤儿事件行；归属回收与 sessions 表删除同点（隐式归属连行带 run 幂等回收，显式 run 的成员行是调用方的记录、不连带删除——与 boot 正向孤儿回收同一判定），删除即清账、不等 boot 时的回收（sessions 表全删空时 boot 回收不触发）。`EventStoreRouter.delete_session` 同时删 default DB（metadata owner）+ 项目 DB（事件），防止重启后 `load_sessions` 从残留 metadata 行复活已删 session。
 
 **翻译归插件、副作用归框架**——这是本重构的核心边界，避免 orchestrator 反向 import plugin SDK 的结果类型：
 

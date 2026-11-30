@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""作用域账本表测试：统一迁移建表、行随管理器动作落表、按树隔离与建区序。"""
+"""作用域记录表测试：统一迁移建表、行随管理器动作落表、按树隔离与建区序。"""
 
 from __future__ import annotations
 
@@ -97,7 +97,7 @@ class TestSchemaMigration:
 
 class TestLedgerRows:
     async def test_rows_follow_manager_actions(self, tmp_path: Path) -> None:
-        """建区、集成、废弃、释放与恢复之后，表里的行与内存账本一致（闸门状态列按稳态看）。"""
+        """建区、集成、废弃、释放与恢复之后，表里的行与内存记录一致（闸门状态列按稳态看）。"""
         db_path = tmp_path / "events.db"
         await RunStore(db_path).list_runs()
         ledger = ScopeLedgerStore(db_path, root_scope_id=_ROOT_SCOPE_ID)

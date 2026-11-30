@@ -19,7 +19,7 @@
 child_base_commit（用于该子建区与补账，不作为恢复目标）。本模块只做
 runtime 无关的核心逻辑，屏障的受理与有界等待在 run 平面。
 
-另承载组副作用台账（DispatchReplayLedger）：按组留存原始 task 调用
+另承载组副作用记录（DispatchReplayLedger）：按组留存原始 task 调用
 参数与副作用计数，供 replay_dispatch 的「单 task、无其他副作用」校验。
 """
 
@@ -114,7 +114,7 @@ class _ActiveGroup:
 
 @dataclass(frozen=True)
 class GroupSideEffectRecord:
-    """组副作用台账行：task 调用参数与全部副作用的工具调用号。"""
+    """组副作用记录行：task 调用参数与全部副作用的工具调用号。"""
 
     group_id: str
     tasks: tuple[dict[str, str], ...] = ()
@@ -122,10 +122,10 @@ class GroupSideEffectRecord:
 
 
 class DispatchReplayLedger:
-    """组副作用台账：JSON 文件按组留存，供恢复时重放与校验。"""
+    """组副作用记录：JSON 文件按组留存，供恢复时重放与校验。"""
 
     def __init__(self, base_dir: Path) -> None:
-        """台账目录惰性创建于首次写入。"""
+        """记录目录惰性创建于首次写入。"""
         self._base_dir = base_dir
 
     def record_task(
@@ -160,7 +160,7 @@ class DispatchReplayLedger:
         """校验组满足重放前提并返回唯一 task 的原始调用参数。
 
         多 task 或存在其他副作用的组回滚会撤回整组，只重放目标 task 会
-        缺输入——明确拒绝；台账缺席（崩溃残留丢失或旧组）同样拒绝。
+        缺输入——明确拒绝；记录缺失（崩溃残留丢失或旧组）同样拒绝。
         """
         record = self._load(group_id)
         if not record.tasks or record.side_effect_tool_use_ids or len(record.tasks) != 1:
@@ -172,7 +172,7 @@ class DispatchReplayLedger:
         return record.tasks[0]
 
     def _load(self, group_id: str) -> GroupSideEffectRecord:
-        """读组台账；文件缺席返回空记录。"""
+        """读组记录；文件缺失返回空记录。"""
         path = self._path(group_id)
         if not path.is_file():
             return GroupSideEffectRecord(group_id=group_id)
@@ -187,7 +187,7 @@ class DispatchReplayLedger:
         )
 
     def _save(self, group_id: str, record: GroupSideEffectRecord) -> None:
-        """写组台账（原子替换）。"""
+        """写组记录（原子替换）。"""
         self._base_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "tasks": [dict(t) for t in record.tasks],
@@ -199,7 +199,7 @@ class DispatchReplayLedger:
         tmp.replace(path)
 
     def _path(self, group_id: str) -> Path:
-        """组台账文件路径（组标识含作用域前缀，天然不冲突）。"""
+        """组记录文件路径（组标识含作用域前缀，天然不冲突）。"""
         return self._base_dir / f"{group_id}.json"
 
 
@@ -212,7 +212,7 @@ class DispatchGroupArbiter:
         checkpoints: CheckpointStore,
         replay_ledger: DispatchReplayLedger | None = None,
     ) -> None:
-        """装配工作区管理器、检查点账本与可选组副作用台账。"""
+        """装配工作区管理器、检查点记录与可选组副作用记录。"""
         self._manager = manager
         self._checkpoints = checkpoints
         self._replay_ledger = replay_ledger
@@ -232,7 +232,7 @@ class DispatchGroupArbiter:
     ) -> DispatchAdmission:
         """受理一个副作用屏障：建组或入组，task 场景建子工作区并回 cwd。
 
-        锚点草稿的 dispatch_group_id 由本方法回填（组身份在此产生）；
+        定位点草稿的 dispatch_group_id 由本方法回填（组身份在此产生）；
         编排状态引用必须先于文件提交持久化（调用方保证）。
         """
         if not orchestration_state_ref:
@@ -242,9 +242,9 @@ class DispatchGroupArbiter:
             raise DispatchGroupError(f"父作用域不存在：{parent_scope_id}")
         message_key = anchor.parent_message_id
         if not message_key:
-            raise DispatchGroupError("锚点缺少父消息标识，无法做 message 级分组")
+            raise DispatchGroupError("定位点缺少父消息标识，无法做 message 级分组")
         if child is not None and anchor.preallocated_scope_id != child.scope_key:
-            raise DispatchGroupError("锚点预置作用域与派发建区请求不一致")
+            raise DispatchGroupError("定位点预置作用域与派发建区请求不一致")
 
         group = self._active.get(parent_scope_id)
         establishing = (
@@ -339,7 +339,7 @@ class DispatchGroupArbiter:
         tool_name: str,
         tool_input: object,
     ) -> None:
-        """组台账登记 task 调用参数（replay_dispatch 的重放数据源）。"""
+        """组记录登记 task 调用参数（replay_dispatch 的重放数据源）。"""
         if self._replay_ledger is not None:
             self._replay_ledger.record_task(
                 group.group_id,
@@ -349,7 +349,7 @@ class DispatchGroupArbiter:
             )
 
     def _record_side_effect(self, group: _ActiveGroup, tool_use_id: str) -> None:
-        """组台账登记非 task 副作用（多副作用组拒绝重放的判据）。"""
+        """组记录登记非 task 副作用（多副作用组拒绝重放的判据）。"""
         if self._replay_ledger is not None:
             self._replay_ledger.record_side_effect(group.group_id, tool_use_id=tool_use_id)
 
@@ -365,7 +365,7 @@ class DispatchGroupArbiter:
         )
 
     def forget(self, parent_scope_id: str) -> None:
-        """丢弃父作用域的活动组（作用域收口/换代后组失效）。"""
+        """丢弃父作用域的活动组（作用域收尾/换代后组失效）。"""
         self._active.pop(parent_scope_id, None)
 
     async def _establish_group(
@@ -438,7 +438,7 @@ class DispatchGroupArbiter:
 
     @staticmethod
     def _finalize_anchor(anchor: DispatchAnchor, group_id: str) -> DispatchAnchor:
-        """回填锚点的组标识；已携带且一致的保留原值。"""
+        """回填定位点的组标识；已携带且一致的保留原值。"""
         if anchor.dispatch_group_id and anchor.dispatch_group_id != group_id:
-            raise DispatchGroupError("锚点组标识与活动组不一致")
+            raise DispatchGroupError("定位点组标识与活动组不一致")
         return replace(anchor, dispatch_group_id=group_id)

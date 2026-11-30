@@ -434,7 +434,7 @@ class TestBatchSlicePlan:
         assert scheduler.plan_batch_lineage(st, [("B", 0)], {"B"}, 8) is None
 
     def test_lineage_cleanup_ignores_gen_validation(self):
-        # 收口计划不做代次核验：显式目标并入失效集，即便代次已被推进
+        # 收尾计划不做代次核验：显式目标并入失效集，即便代次已被推进
         _dag, st = self._scene()
         st.reset_rollback("B", 3)
         plan = scheduler.plan_batch_lineage_cleanup(st, ["B"], {"C"}, 9)

@@ -57,12 +57,12 @@ opencode 的 poller 是独立 task，subagent stop 后 poller 可能还在推最
 | `src/workflow_controller/watchdog/state.py` | 数据结构：Alert / Severity / CallRecord / NodeClock / make_alert_id |
 | `src/workflow_controller/watchdog/fault.py` | `fault.*` 告警事件编解码（类型词表 + payload 解码，检测与消费共用） |
 | `src/workflow_controller/watchdog/core.py` | 规则订阅者（四条检测规则）+ WatchdogCore 组合根（含周期巡检任务） |
-| `src/workflow_controller/watchdog/ledger.py` | 节点累计时钟账本（`watchdog_node_clocks` 表读写面；建表归 run 记录库统一迁移） |
+| `src/workflow_controller/watchdog/ledger.py` | 节点累计时钟记录（`watchdog_node_clocks` 表读写面；建表归 run 记录库统一迁移） |
 | `src/workflow_controller/api/watchdog_api.py` | WatchdogAPI：告警查询公开门面（`CoreAPI.watchdog`，直读事件库） |
 | `src/workflow_controller/api/http/routes/watchdog_routes.py` | HTTP 端点：`GET /api/v1/sessions/{id}/watchdog/alerts` 查历史告警 |
 | `src/workflow_controller/config/settings.py` | `WatchdogConfig`（在 AppConfig 上） |
 | `src/workflow_controller/api/config_api.py` | `get_config_dict` / `update_config` 暴露 watchdog 字段 |
-| `src/workflow_controller/core/orchestrator.py` | `__init__` 构造 `self.watchdog`（账本锚守护进程库 events.db），`start()` 里接入事件总线，`shutdown()` 停巡检 |
+| `src/workflow_controller/core/orchestrator.py` | `__init__` 构造 `self.watchdog`（记录锚定于守护进程库 events.db），`start()` 里接入事件总线，`shutdown()` 停巡检 |
 | `src/workflow_controller/core/run_coordinator.py` | 驱动 `EmitEvent` 动作派发时把 run 键事件同流总线分发（见 §3.7） |
 | `src/workflow_controller/api/http/mounting.py` | 内核路由域表与挂载（含告警查询路由） |
 
@@ -108,10 +108,10 @@ class NodeClock:
     threshold_seconds: int  # 本节点时限（工作流 YAML 解析，随事件透传）
     accumulated_seconds: float  # 已累计用时（暂停/终态冻结）
     running_since: datetime | None  # 当前计时段起点；None = 冻结
-    started_at: datetime    # 本代首次开始时刻（告警载荷）
+    started_at: datetime    # 本代首次开始时刻（告警 payload）
     fired: bool             # 同代同调用只报一次
-    attempt: int            # 最近 attempt 号（告警载荷）
-    session_id: str         # 执行/验收 session（告警载荷，可得范围内）
+    attempt: int            # 最近 attempt 号（告警 payload）
+    session_id: str         # 执行/验收 session（告警 payload，可得范围内）
     verify_session_id: str = ""
 ```
 
@@ -124,7 +124,7 @@ Watchdog 不依赖具体的 `Orchestrator`，而是按需接收独立参数—�
 检测规则是事件库订阅者：每条规则一个类，各自订阅所需事件、命中条件时经 ``watchdog/fault.py`` 编码发 ``fault.<rule>`` 告警事件。
 
 ```
-WatchdogCore.__init__(config, bus, pool, db_path=None)   # 组合根：构造四条规则；db_path 给定时挂节点时钟账本
+WatchdogCore.__init__(config, bus, pool, db_path=None)   # 组合根：构造四条规则；db_path 给定时挂节点时钟记录
   SubagentTimeoutRule   订阅 SUBAGENT_{START,PROGRESS,STOP}（规则 1）
   FileStallRule         订阅 SUBAGENT_{START,STOP}（规则 2）
   KeywordRule           订阅 SUBAGENT_STOP（规则 3）
@@ -132,10 +132,10 @@ WatchdogCore.__init__(config, bus, pool, db_path=None)   # 组合根：构造四
 
 WatchdogCore.start()  ← orchestrator.start() 调用
   if not config.enabled: return
-  各规则向 bus.observe 注册回调，加载节点时钟账本存留行（开段冻结，见 §3.6），起周期巡检任务
+  各规则向 bus.observe 注册回调，加载节点时钟记录存留行（开段冻结，见 §3.6），起周期巡检任务
   配置热更新靠每次回调现读 config
 
-WatchdogCore.stop()   ← orchestrator.shutdown() 调用：停巡检任务、关账本连接
+WatchdogCore.stop()   ← orchestrator.shutdown() 调用：停巡检任务、关记录连接
 
 巡检循环（每 15s 一拍）
   for rule in rules: await rule.sweep(now)   # 不依赖事件的到期检查 + 节点开段落账
@@ -186,13 +186,13 @@ _check_timeout(rec, now)
 
 ### 3.6 规则 4：节点累计超时（fault.node_timeout）
 
-检测「本代节点从开始执行到验收结束」的累计耗时超过时限。节点是 graph 编排概念，watchdog 不 import graph——节点身份完全经事件载荷透传（泛化为「执行单元」事实）。
+检测「本代节点从开始执行到验收结束」的累计耗时超过时限。节点是 graph 编排概念，watchdog 不 import graph——节点身份完全经事件 payload 透传（泛化为「执行单元」事实）。
 
 **事实源：run 键事件进总线分发面（§3.7）**。规则订阅四类驱动事件（字符串事件类型）：
 
 | 事件 | 用途 |
 |------|------|
-| `node_history`（载荷含 node_id/gen/attempt/status/session/timeout_seconds） | 计时段迁移：`running` 起步/续跑，`stopped/passed/failed/skipped` 冻结；同节点出现更大 gen 时冻结旧代（回滚重新计时） |
+| `node_history`（payload 含 node_id/gen/attempt/status/session/timeout_seconds） | 计时段迁移：`running` 起步/续跑，`stopped/passed/failed/skipped` 冻结；同节点出现更大 gen 时冻结旧代（回滚重新计时） |
 | `graph_paused` | 该 run 全部节点时钟冻结（暂停不计时） |
 | `graph_completed` / `graph_failed` | 该 run 全部节点时钟冻结（终态不再报） |
 
@@ -203,7 +203,7 @@ _check_timeout(rec, now)
 - 同代同调用只报一次（fired 标记持久化，重启不重报）；
 - 告警后时钟冻结（ breach 已表达，后续累计无消费方）。
 
-**时限配置（工作流 YAML 顶层 `timeouts` 段，graph 引擎解析后随 `node_history` 载荷透传 `timeout_seconds`）**：
+**时限配置（工作流 YAML 顶层 `timeouts` 段，graph 引擎解析后随 `node_history` payload 透传 `timeout_seconds`）**：
 
 ```yaml
 timeouts:
@@ -212,7 +212,7 @@ timeouts:
     fix-findings: 5400
 ```
 
-**告警载荷**（run 键、领域事实）：`run_id / node_id / gen / attempt / session_id / verify_session_id / started_at / elapsed_seconds / threshold_seconds`。
+**告警 payload**（run 键、领域事实）：`run_id / node_id / gen / attempt / session_id / verify_session_id / started_at / elapsed_seconds / threshold_seconds`。
 
 **持久化**：`watchdog_node_clocks` 表住守护进程库 events.db（建表归 run 记录库统一迁移阶梯管理），读写面 `watchdog/ledger.py`。每次状态迁移与巡检拍落账；**服务重启保留已用时间**——启动加载存留行，`running_since` 非空的行视为崩溃残留、按冻结收段（开段最多损失一个巡检周期，宕机时长不计入，对齐暂停语义）；run 删除时随 run_events 一并级联清理。
 
@@ -276,7 +276,7 @@ watchdog 设计预留了多规则扩展。以"subagent 返回空结果"为例：
 
 ### 5.2 周期巡检（已实施）
 
-「即使 progress 不来也能实时告警」由 `WatchdogCore` 的单一巡检任务承担（15s 一拍、逐规则 `sweep(now)`）：生命周期集中管理（start 起、shutdown 停），规则侧只实现无副作用的 `sweep`，不自持 task。子代理超时规则与节点累计超时规则都靠它兜底静默卡死场景；事件回调内的检查仍是机会性快路径。
+「即使 progress 不来也能实时告警」由 `WatchdogCore` 的单一巡检任务承担（15s 一拍、逐规则 `sweep(now)`）：生命周期集中管理（start 起、shutdown 停），规则侧只实现无副作用的 `sweep`，不自持 task。子代理超时规则与节点累计超时规则都靠它作后备覆盖静默卡死场景；事件回调内的检查仍是机会性快路径。
 
 ## 6. fault.* 事件迁移（已实施）
 

@@ -377,7 +377,7 @@ async def compat_subagent(
     assert child_scope in child_session_map
 
     # 子代理自身的调用不进父作用域的组仲裁：节点作用域上没有子代理调用建出的组检查点行，
-    # 父作用域的组台账里也没有子代理的工具调用号
+    # 父作用域的组记录里也没有子代理的工具调用号
     repo = plane.repository(run_id)
     child_tool_ids = {
         b["tool_use_id"] for b in trace.barriers if b["agent_id"] or b["parent_tool_use_id"]

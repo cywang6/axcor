@@ -16,10 +16,10 @@
 
 跨工作区、检查点、会话替换的多步操作都经此记账：意图先行（携带精确
 旧头、两层代次与操作号），git 提交成功后立即落实际新头（先于一切落账），
-全部落账完成才收口。操作号全链路透传并内嵌进提交信息；恢复时按实测头
+全部落账完成才收尾。操作号全链路透传并内嵌进提交信息；恢复时按实测头
 四分支判定——未生效可重试或放弃、已写只补账、判据核验通过补记新头、
 其余一律停止并报告分叉，绝不自动回退。git 的读写都在出口模块完成，本
-模块只做记账与判定；账本为单写者设计（协调器是唯一执行手），不加锁。
+模块只做记账与判定；操作账为单写者设计（协调器是唯一执行手），不加锁。
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ class OplogError(RuntimeError):
 
 
 class OperationPhase(StrEnum):
-    """操作阶段：意图 → 已写 → 已收口，另含未生效即放弃的终态。"""
+    """操作阶段：意图 → 已写 → 已收尾，另含未生效即放弃的终态。"""
 
     PREPARED = "prepared"
     GIT_WRITTEN = "git_written"
@@ -121,7 +121,7 @@ class SagaOplog:
     """三阶段操作日志：JSON 文件持久化，重启后加载继续恢复判定。"""
 
     def __init__(self, tree_dir: Path) -> None:
-        """绑定仓树目录并加载既有操作账；文件缺席视为空账本。"""
+        """绑定仓树目录并加载既有操作账；文件缺失视为空记录集。"""
         self._path = Path(tree_dir) / OPLOG_FILENAME
         self._operations: dict[str, SagaOperation] = {}
         self._load()
@@ -199,10 +199,10 @@ class SagaOplog:
         )
 
     async def commit(self, client_op_id: str, *, result: object = None) -> SagaOperation:
-        """落账完成后收口：结果随行保存，同操作号重复请求原样返回。"""
+        """落账完成后收尾：结果随行保存，同操作号重复请求原样返回。"""
         operation = self._require_operation(client_op_id)
         if operation.phase is not OperationPhase.GIT_WRITTEN:
-            raise OplogError(f"未记新头不可收口：{client_op_id}（{operation.phase.value}）")
+            raise OplogError(f"未记新头不可收尾：{client_op_id}（{operation.phase.value}）")
         return self._replace_operation(
             operation,
             phase=OperationPhase.COMMITTED,
@@ -223,7 +223,7 @@ class SagaOplog:
         return self._operations.get(client_op_id)
 
     async def pending_operations(self) -> list[SagaOperation]:
-        """列出未收口操作（意图或已写阶段），建账序。"""
+        """列出未收尾操作（意图或已写阶段），建账序。"""
         return [
             operation
             for operation in self._operations.values()
@@ -241,7 +241,7 @@ class SagaOplog:
         operation = self._require_operation(client_op_id)
         self._require_text(current_head, "current_head")
         if operation.phase not in (OperationPhase.PREPARED, OperationPhase.GIT_WRITTEN):
-            raise OplogError(f"操作已收口，无需恢复：{client_op_id}")
+            raise OplogError(f"操作已收尾，无需恢复：{client_op_id}")
         if operation.phase is OperationPhase.GIT_WRITTEN:
             if current_head == operation.actual_new_head:
                 return RecoveryDecision(

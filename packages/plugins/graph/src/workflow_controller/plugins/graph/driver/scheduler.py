@@ -369,7 +369,7 @@ def plan_batch_lineage(
     """回退回执的谱系失效计划：reset 集取失效清单并集（非 DAG 后代闭包）。
 
     任一已合并目标代次已偏离（他者回滚先行）返回 None，调用方按回执
-    实际失效清单以新鲜代收口。
+    实际失效清单以新鲜代收尾。
     """
     nodes = state.snapshot()["nodes"]
     reset_nodes = set(invalidated_nodes) & set(nodes)
@@ -393,7 +393,7 @@ def plan_batch_lineage_cleanup(
     invalidated_nodes: set[str],
     new_gen: int,
 ) -> BatchSlicePlan:
-    """过期谱系失效的收口计划：不做代次核验，显式目标并入失效集。"""
+    """过期谱系失效的收尾计划：不做代次核验，显式目标并入失效集。"""
     nodes = state.snapshot()["nodes"]
     reset_nodes = (set(invalidated_nodes) | set(explicit_targets)) & set(nodes)
     parent_gens: dict[str, int] = {}

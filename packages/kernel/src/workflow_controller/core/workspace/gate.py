@@ -17,7 +17,7 @@
 协调器对父工作区做路径扫描、合并与检查点提交前，该作用域必须静止：会话
 停在工具调用上与同步工具排空由运行时结构性保证，本模块负责其后的后台
 写进程有界排空与状态机推进。父代理阻塞在子代理结果上时延迟不可用——
-排空失败立即按故障收口，绝不形成「父等结果、结果等集成、集成等排空」
+排空失败立即按故障收尾，绝不形成「父等结果、结果等集成、集成等排空」
 的等待环。
 """
 
@@ -47,7 +47,7 @@ class ScopeGateError(RuntimeError):
 
 
 class GateState(StrEnum):
-    """闸门状态：静止失败为瞬态，故障收口后复位回运行。"""
+    """闸门状态：静止失败为瞬态，故障收尾后复位回运行。"""
 
     RUNNING = "running"
     QUIESCING = "quiescing"
@@ -56,14 +56,14 @@ class GateState(StrEnum):
 
 
 class QuiesceOutcome(StrEnum):
-    """排空结果：决定继续闸门内操作、延迟重试还是故障收口。"""
+    """排空结果：决定继续闸门内操作、延迟重试还是故障收尾。"""
 
     QUIESCED = "quiesced"
     DEFERRED = "deferred"
     FAILED_FAST = "failed_fast"
 
 
-# 闸门合法迁移：静止中可回运行（延迟分支），静止失败经收口后复位
+# 闸门合法迁移：静止中可回运行（延迟分支），静止失败经收尾后复位
 _ALLOWED_TRANSITIONS: dict[GateState, frozenset[GateState]] = {
     GateState.RUNNING: frozenset({GateState.QUIESCING}),
     GateState.QUIESCING: frozenset({GateState.QUIESCED, GateState.GATE_FAILED, GateState.RUNNING}),
@@ -105,12 +105,12 @@ class ScopeGate:
         parent_blocked_on_result: bool,
         allow_deferral: bool = True,
     ) -> QuiesceOutcome:
-        """排空后台写并静止；父阻塞或无延迟余地时失败立即收口。
+        """排空后台写并静止；父阻塞或无延迟余地时失败立即收尾。
 
         drain_background_writers 由调用方注入，负责等待后台写进程到达可
         暂停点；超窗或抛错都视为不可静止。父未阻塞且允许延迟时先解冻回
         运行，由调用方延迟到可达边界后重试；边界重试（allow_deferral=False）
-        仍不可静止即收口。
+        仍不可静止即收尾。
         """
         if self._state is GateState.RUNNING:
             self.begin_quiescing()
@@ -128,12 +128,12 @@ class ScopeGate:
         return QuiesceOutcome.DEFERRED
 
     def fail(self, reason: str) -> None:
-        """标记不可静止或静止被破坏：携带原因供故障收口使用。"""
+        """标记不可静止或静止被破坏：携带原因供故障收尾使用。"""
         self._transition(GateState.GATE_FAILED)
         self._failure_reason = reason
 
     def resume_running(self) -> None:
-        """解冻：闸门内操作完成，或静止失败经故障收口后复位。"""
+        """解冻：闸门内操作完成，或静止失败经故障收尾后复位。"""
         self._transition(GateState.RUNNING)
 
     async def _drain_within_window(

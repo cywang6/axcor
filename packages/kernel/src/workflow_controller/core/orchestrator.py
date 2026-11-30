@@ -188,7 +188,7 @@ class Orchestrator:
         # 激活后挂靠钩子：显式归属在 _runtime_lock 临界区内落账的唯一通道
         self._post_attach_hook: Callable[[Session], Awaitable[None]] | None = None
         self.register_post_attach_hook(self._attach_on_activate)
-        # 工作区残留 TTL 清理器：崩溃残留树与过期账本行的兜底
+        # 工作区残留 TTL 清理器：崩溃残留树与过期记录行的后备
         self._residue_reaper = WorkspaceResidueReaper(
             checkpoint_db_path=lambda: self.run_store.db_path,
             list_sessions=self.pool.list_sessions,
@@ -389,7 +389,7 @@ class Orchestrator:
         self.pool.load_sessions()
         self.bus.start()
         self.bus.observe(EventType.ITERATION_START, self._register_session)
-        # 节点时钟账本恢复先于规则接入：崩溃开段按冻结收段、已用时间保留
+        # 节点时钟记录恢复先于规则接入：崩溃开段按冻结收段、已用时间保留
         await self.watchdog.restore_node_clocks()
         self.watchdog.start()
         # 残留清理后台跑一轮（池已装载 → 会话存活可判定；best-effort 不阻塞启动）
@@ -750,7 +750,7 @@ class Orchestrator:
                 mig_session_id,
             )
         # 派发屏障回调：run 平面端口注册或单会话工作区接入后才接线
-        # （两者都缺席时驱动层零变化）；子代理结果收尾回调另认结果端口
+        # （两者都不在位时驱动层零变化）；子代理结果收尾回调另认结果端口
         barrier_wired = self._dispatch_barrier_port is not None or self._session_workspaces.owns(
             mig_session_id
         )
@@ -1047,7 +1047,7 @@ class Orchestrator:
         session = self.pool.get(session_id)
         if session is None:
             raise ValueError(f"session {session_id} 不在池内，无法续跑")
-        # 续跑窗内的停止是瞬态：工作区终态收口跳过（会话将继续）
+        # 续跑窗内的停止是瞬态：工作区终态收尾跳过（会话将继续）
         self._continuing_sessions.add(session_id)
         try:
             await self.stop_session(session_id)
@@ -1183,7 +1183,7 @@ class Orchestrator:
                 await step()
             except Exception:
                 logger.exception("run-plane shutdown step failed; continuing")
-        # 0.5 启动期残留清理任务收尾（在途即取消，防关停期仍在扫盘）
+        # 0.5 启动期残留清理任务收尾（未结束即取消，防关停期仍在扫盘）
         if self._residue_reaper_task is not None:
             self._residue_reaper_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1217,7 +1217,7 @@ class Orchestrator:
             self._reviewer = None
         if self._hook_server:
             await self._hook_server.stop_server()
-        # watchdog 巡检任务与账本连接收尾先于总线停止（巡检回调依赖总线）
+        # watchdog 巡检任务与记录连接收尾先于总线停止（巡检回调依赖总线）
         await self.watchdog.stop()
         await self.bus.stop()
 
@@ -1264,10 +1264,10 @@ class Orchestrator:
         )
 
     async def _maybe_finalize_session_workspace(self, session_id: str) -> None:
-        """会话终局的单会话工作区收口：终态同步并回收（瞬时窗口跳过）。
+        """会话终局的单会话工作区收尾：终态同步并回收（瞬时窗口跳过）。
 
-        重启窗与超时续跑窗内的终态是瞬态（会话将继续），不在此时收口；
-        收口失败保留托管终态待查（异常留痕，不影响会话结局）。
+        重启窗与超时续跑窗内的终态是瞬态（会话将继续），不在此时收尾；
+        收尾失败保留托管终态待查（异常留痕，不影响会话结局）。
         """
         if session_id in self._restarting_sessions or session_id in self._continuing_sessions:
             return
@@ -1283,7 +1283,7 @@ class Orchestrator:
         try:
             await self._session_workspaces.finalize_session(session_id)
         except Exception:
-            logger.exception("会话 %s 工作区终态收口失败，托管终态保留待查", session_id)
+            logger.exception("会话 %s 工作区终态收尾失败，托管终态保留待查", session_id)
 
     async def _session_workspace_enabled(self, session: Session) -> bool:
         """单会话工作区模式判定：开关在且非 run 成员（隐式归属除外）。"""
@@ -2424,7 +2424,7 @@ class Orchestrator:
         self._loop_tasks = {}
         # session 平面重启窗（stop→重激活）：窗口内终态为瞬态，收尾判定据此短路
         self._restarting_sessions = set()
-        # 超时续跑窗（stop→resume）：窗口内终态同样为瞬态，工作区不收口
+        # 超时续跑窗（stop→resume）：窗口内终态同样为瞬态，工作区不收尾
         self._continuing_sessions = set()
         self._runtime_lock = asyncio.Lock()
         self._single_loop = None
@@ -2449,7 +2449,7 @@ class Orchestrator:
     def _init_plane_integrations(self) -> None:
         """平面集成组件初始化：watchdog/subagent/overlay/文件变更（__init__ 专用）。"""
         # watchdog（subagent 异常检测通用能力，规则以事件库订阅者接入）；
-        # 账本锚守护进程库 events.db（节点累计时钟的重启保留面）
+        # 记录锚定于守护进程库 events.db（节点累计时钟的重启保留面）
         self.watchdog = WatchdogCore(
             self.config.watchdog,
             self.bus,

@@ -16,7 +16,7 @@
 
 现场用真实 git 构造「同基线兄弟 + 下游 + 活动写者」的集成线，断言
 回退后的线恰为保留者终态（逐字节）、失效集按基线谱系划分、根代次
-传播与旧根代次请求拒绝、拒绝路径对根头/根工作树/代次/账本零改动。
+传播与旧根代次请求拒绝、拒绝路径对根头/根工作树/代次/记录零改动。
 """
 
 from __future__ import annotations
@@ -135,7 +135,7 @@ class _LineageSite:
 
 
 async def _zero_change_facts(site: _LineageSite) -> tuple:
-    """根头、根工作树与账本快照（零改动断言用）。"""
+    """根头、根工作树与记录快照（零改动断言用）。"""
     head = await site.manager.current_integration_head()
     tree = {
         str(p.relative_to(site.root)): p.read_bytes()
@@ -255,7 +255,7 @@ async def test_retraction_rejections_leave_zero_change(tmp_path: Path) -> None:
         (site.root / "design" / "loose.md").unlink()
     _ = polluted
 
-    # 拒绝后零改动：根头、根工作树、账本与代次与回退前一致
+    # 拒绝后零改动：根头、根工作树、记录与代次与回退前一致
     head_after, tree_after, ledger_after = await _zero_change_facts(site)
     assert head_after == facts[0]
     assert tree_after == facts[1]
@@ -496,7 +496,7 @@ async def test_retraction_with_empty_integration_target(tmp_path: Path) -> None:
 
 
 async def test_retraction_of_only_empty_target_keeps_line_untouched(tmp_path: Path) -> None:
-    """目标集全部为空集成：线与根检出不动、根代次不推进，在途下游照常集成。"""
+    """目标集全部为空集成：线与根检出不动、根代次不推进，运行中的下游照常集成。"""
     site = _LineageSite(tmp_path)
     await site.build_empty_integration_scene()
     head_before = await site.manager.current_integration_head()
@@ -519,7 +519,7 @@ async def test_retraction_of_only_empty_target_keeps_line_untouched(tmp_path: Pa
         assert record.scope_epoch == 1
     for name in ("a.md", "c.md"):
         assert (site.root / "design" / name).exists()
-    # 基线仍属当前根代次的在途写者：回退后集成不被旧代次拒绝
+    # 基线仍属当前根代次的活动写者：回退后集成不被旧代次拒绝
     await site.integrate("node-down")
     assert (site.root / "design" / "down.md").read_text(encoding="utf-8") == "from-down\n"
 

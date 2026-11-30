@@ -204,7 +204,7 @@ async def test_sdk_pre_tool_dispatch_deny_blocks() -> None:
 
 
 async def test_sdk_pre_tool_passes_workspace_declaration() -> None:
-    """task 输入的 workspace 声明随屏障载荷透传（reader 快照声明）。"""
+    """task 输入的 workspace 声明随屏障 payload 透传（reader 快照声明）。"""
     seen: list[dict[str, Any]] = []
 
     def dispatch(sid: str, data: dict[str, Any]) -> BarrierProceed:
@@ -257,7 +257,7 @@ async def test_sdk_pre_tool_side_effect_barrier_routes() -> None:
 
 @pytest.mark.parametrize("tool_name", ["Bash", "Task"])
 async def test_sdk_pre_tool_passes_subagent_origin_fields(tool_name: str) -> None:
-    """子代理自身的调用：屏障载荷带父工具调用号与子代理标识；主线程的调用两者为空、行为不变。"""
+    """子代理自身的调用：屏障 payload 带父工具调用号与子代理标识；主线程的调用两者为空、行为不变。"""
     seen: list[tuple[str, str]] = []
 
     async def barrier(sid: str, data: dict[str, Any]) -> BarrierProceed:
@@ -349,7 +349,7 @@ def test_sdk_hook_matchers_follow_barrier_wiring() -> None:
 
 
 async def test_sdk_subagent_stop_awaits_result_hook_before_tracker() -> None:
-    """子代理停止钩子：先等结果交付前的回调，再通知在途跟踪；回调异常不外抛。"""
+    """子代理停止钩子：先等结果交付前的回调，再通知进行中的跟踪；回调异常不外抛。"""
     calls: list[str] = []
 
     async def before_result(sid: str, data: dict[str, Any]) -> None:

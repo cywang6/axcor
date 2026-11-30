@@ -162,12 +162,12 @@ class SessionWorkspaceTree(WorkspaceTreeRuntime):
 
 @dataclass
 class _SessionTreeEntry:
-    """一个已接入会话的树登记项：树、原目录与收口状态。"""
+    """一个已接入会话的树登记项：树、原目录与收尾状态。"""
 
     tree: SessionWorkspaceTree
     session_id: str
     original_dir: Path
-    # active 运行中｜restoring 回滚链执行中｜finalizing 终态收口中
+    # active 运行中｜restoring 回滚链执行中｜finalizing 终态收尾中
     # synced 已同步并回收｜retained 冲突/失败保留托管终态
     state: str = "active"
     final_sync: TerminalSyncReport | None = None
@@ -313,7 +313,7 @@ class SessionWorkspaceHost:
         """接入（或复用）会话的托管工作区，并把 cwd 指向主写者工作区。
 
         建区失败即抛错（fail-fast 不降级）并尽力回收半成品树；崩溃/重
-        开后的既有树经深度恢复重建账本后复用同一工作区。
+        开后的既有树经深度恢复重建记录后复用同一工作区。
         """
         async with self._prepare_lock:
             return await self._prepare_session_locked(session)
@@ -328,7 +328,7 @@ class SessionWorkspaceHost:
                 self._drop_entry(existing)
             else:
                 if existing.state == "retained":
-                    existing.state = "active"  # 会话续用保留树，收口将重试同步
+                    existing.state = "active"  # 会话续用保留树，收尾将重试同步
                 await self._point_session_cwd(session, existing)
                 return existing
         traceback = session.config.traceback
@@ -351,7 +351,7 @@ class SessionWorkspaceHost:
             writer = await tree.manager.get_scope(tree.main_writer_scope_id)
             if writer is None:
                 if tree.main_writer_workspace_dir.exists():
-                    # 崩溃窗残留的半成品建区（工作区已建、账本行未落）：清理后重建
+                    # 崩溃窗残留的半成品建区（工作区已建、记录行未落）：清理后重建
                     await tree.repository.prune_scope_residue(
                         tree.main_writer_workspace_dir,
                         tree.main_writer_scope_id,
@@ -384,7 +384,7 @@ class SessionWorkspaceHost:
         return not any(row.trigger is CheckpointTrigger.SCOPE_START for row in rows)
 
     async def _prepare_main_writer(self, entry: _SessionTreeEntry, session: Any) -> None:
-        """建主写者作用域：会话账本先落账，再建区并落 scope_start 检查点。"""
+        """建主写者作用域：会话记录先落账，再建区并落 scope_start 检查点。"""
         tree = entry.tree
         orchestration_ref = await self._persist_ledger_ref(session)
         prepared = await tree.manager.prepare_scope_workspace(
@@ -402,7 +402,7 @@ class SessionWorkspaceHost:
         )
         scope = await tree.manager.get_scope(prepared.scope_id)
         if scope is None:
-            raise SessionWorkspaceError(f"建区后作用域账本缺行：{prepared.scope_id}")
+            raise SessionWorkspaceError(f"建区后作用域记录缺行：{prepared.scope_id}")
         await tree.record_lifecycle_checkpoint(
             scope=scope,
             trigger=CheckpointTrigger.SCOPE_START,
@@ -426,7 +426,7 @@ class SessionWorkspaceHost:
             await self._persist_session(session)
 
     async def _persist_ledger_ref(self, session: Any) -> str:
-        """会话账本版本先持久化，再取其不透明引用（检查点前置顺序）。"""
+        """会话记录版本先持久化，再取其不透明引用（检查点前置顺序）。"""
         await self._persist_session(session)
         return f"session-ledger:{session.id}"
 
@@ -451,9 +451,9 @@ class SessionWorkspaceHost:
         if entry is None:
             return BarrierProceed()  # 无树：照旧放行（与 run 平面同语义）
         if entry.state in ("finalizing", "restoring"):
-            return BarrierDeny(reason=f"会话工作区正在收口/回滚，拒绝本次副作用：{session_id}")
+            return BarrierDeny(reason=f"会话工作区正在收尾/回滚，拒绝本次副作用：{session_id}")
         if entry.state != "active":
-            return BarrierProceed()  # 已收口树的迟到回执路径：照旧放行
+            return BarrierProceed()  # 已收尾树的迟到回执路径：照旧放行
         tree = entry.tree
         caps = dispatch_capabilities_for(runtime)
         strict = tree.strict_barrier
@@ -490,7 +490,7 @@ class SessionWorkspaceHost:
         parent_tool_use_id: str,
         agent_id: str,
     ) -> BarrierOutcome:
-        """屏障核心动作链：子代理自身的副作用直接放行 → 账本先落 → 组仲裁 → 回 cwd/放行。"""
+        """屏障核心动作链：子代理自身的副作用直接放行 → 记录先落 → 组仲裁 → 回 cwd/放行。"""
         tree = entry.tree
         if await tree.passes_without_arbitration(
             kind=kind, parent_tool_use_id=parent_tool_use_id, agent_id=agent_id
@@ -536,10 +536,10 @@ class SessionWorkspaceHost:
 
     @staticmethod
     def _barrier_anchor(data: dict[str, Any], preallocated_scope_id: str) -> DispatchAnchor:
-        """由屏障载荷构造锚点草稿（组标识由组仲裁回填）。"""
+        """由屏障 payload 构造定位点草稿（组标识由组仲裁回填）。"""
         message_key = str(data.get("prompt_id") or data.get("message_id") or "")
         if not message_key:
-            raise SessionWorkspaceError("屏障载荷缺少消息标识，无法形成派发锚点")
+            raise SessionWorkspaceError("屏障 payload 缺少消息标识，无法形成派发定位点")
         return DispatchAnchor(
             parent_native_session_id=str(
                 data.get("native_session_id") or data.get("session_id") or ""
@@ -581,7 +581,7 @@ class SessionWorkspaceHost:
             await self._settle_subagent_scope(entry, str(data.get("agent_id") or ""))
 
     async def _settle_subagent_scope(self, entry: _SessionTreeEntry, agent_id: str) -> None:
-        """定位子作用域并执行收尾链；会话账本版本先于文件提交落账。"""
+        """定位子作用域并执行收尾链；会话记录版本先于文件提交落账。"""
         tree = entry.tree
         scope_id = await tree.child_scope_for_session(agent_id)
         if scope_id is None:
@@ -620,7 +620,7 @@ class SessionWorkspaceHost:
     # ── 终态同步与回收 ────────────────────────────────────────
 
     async def finalize_session(self, session_id: str) -> TerminalSyncReport | None:
-        """会话终态收口：主写者终态提交并集成到会话根，三方同步写回原目录。
+        """会话终态收尾：主写者终态提交并集成到会话根，三方同步写回原目录。
 
         同步干净即整树回收（工作区、私有仓与检查点连接）；外部变化按路
         径报告冲突并保留托管终态。幂等：非活动态返回已有结论。
@@ -652,7 +652,7 @@ class SessionWorkspaceHost:
         return report
 
     async def _finalize_active_entry(self, entry: _SessionTreeEntry) -> TerminalSyncReport:
-        """终态收口执行体：提交 → 集成 → 同步。"""
+        """终态收尾执行体：提交 → 集成 → 同步。"""
         tree = entry.tree
         sid = entry.session_id
         writer = await tree.manager.get_scope(tree.main_writer_scope_id)
@@ -693,8 +693,8 @@ class SessionWorkspaceHost:
     async def cleanup_session(self, session_id: str) -> None:
         """会话删除路径的整树回收（对已同步树为幂等空操作）。
 
-        检查点行与作用域账本行随树一并删除——会话既已删除，行不再有查询
-        面（重放/回滚/重建均以会话在场为前提），留存只会成为账面孤儿。
+        检查点行与作用域记录行随树一并删除——会话既已删除，行不再有查询
+        面（重放/回滚/重建均以会话在场为前提），留存只会成为记录孤儿。
         """
         owner = self._aliases.pop(session_id, session_id)
         entry = self._entries.pop(owner, None)
@@ -706,7 +706,7 @@ class SessionWorkspaceHost:
             await entry.tree.checkpoints.delete_for_tree(root_scope_id)
             await entry.tree.ledger.delete_for_tree()
         except Exception:
-            logger.warning("会话 %s 删除时账本行清理失败（不阻塞树回收）", session_id[:12])
+            logger.warning("会话 %s 删除时记录行清理失败（不阻塞树回收）", session_id[:12])
         entry.tree.close()
         await asyncio.to_thread(shutil.rmtree, entry.tree.tree_dir, ignore_errors=True)
 
@@ -747,7 +747,7 @@ class SessionWorkspaceHost:
             )
         anchor = checkpoint.dispatch_anchor
         if anchor is None or not anchor.dispatch_group_id:
-            raise ValueError(f"检查点缺少派发锚点：{checkpoint_id}")
+            raise ValueError(f"检查点缺少派发定位点：{checkpoint_id}")
         if checkpoint_id != (
             f"{tree.main_writer_scope_id}:before_child:{anchor.dispatch_group_id}"
         ):
@@ -831,7 +831,7 @@ def _default_locator(native_session_id: str, workspace_path: str) -> Path | None
 
 
 def _json_loads_or_none(raw: str) -> Any:
-    """组台账留存的工具参数 JSON 还原；坏行返回 None。"""
+    """组记录留存的工具参数 JSON 还原；坏行返回 None。"""
     import json
 
     try:

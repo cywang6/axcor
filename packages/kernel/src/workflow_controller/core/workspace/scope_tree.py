@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""作用域树账本：写者执行树的代次、状态与引用记录。
+"""作用域树记录：写者执行树的代次、状态与引用记录。
 
 核心只认识作用域：集成根、主写者、子代理三类节点构成一棵树。每个作用域
 携带两层代次——自身代次（废弃或重建时递增，旧代次回执一律拒绝）与建区
 时的集成线代次（集成线回退后，基于旧基线的请求拒绝）；生命周期状态、
-闸门状态与不透明编排引用随行记录。装配了账本存储时，行的每次变化随动
+闸门状态与不透明编排引用随行记录。装配了记录存储时，行的每次变化随动
 作落表：根行随建树落表，作用域行在首次转为活动时写入（建区中不落表），
 废弃换代与组检查点恢复的多行变化同一事务。闸门状态是进程内瞬态，迁移
 只在内存维护、不落表。
@@ -46,12 +46,12 @@ __all__ = [
     "ScopeTreeError",
 ]
 
-# 起始代次取 1：0 恒为非法值，便于暴露未初始化的调用方
+# 起始代次取 1：0 始终为非法值，便于暴露未初始化的调用方
 INITIAL_EPOCH = 1
 
 
 class ScopeTreeError(RuntimeError):
-    """账本拒绝：拒绝旧代次请求时携带当前代次，供调用方回传现状。"""
+    """记录拒绝：拒绝旧代次请求时携带当前代次，供调用方回传现状。"""
 
     def __init__(
         self,
@@ -86,7 +86,7 @@ class ScopeState(StrEnum):
 
 
 class ScopeGateState(StrEnum):
-    """账本登记的闸门状态三值子集：静止失败为闸门机内部瞬态，不落账本。"""
+    """记录登记的闸门状态三值子集：静止失败为闸门机内部瞬态，不落记录。"""
 
     RUNNING = "running"
     QUIESCING = "quiescing"
@@ -95,7 +95,7 @@ class ScopeGateState(StrEnum):
 
 @dataclass(frozen=True)
 class ScopeRecord:
-    """作用域账本行：字段与账本表列一一对应（树根标识与建区序号由存储维护）。"""
+    """作用域记录行：字段与记录表列一一对应（树根标识与建区序号由存储维护）。"""
 
     scope_id: str
     parent_scope_id: str | None
@@ -132,7 +132,7 @@ _ALLOWED_STATE_TRANSITIONS: dict[ScopeState, frozenset[ScopeState]] = {
     ScopeState.DISCARDED: frozenset(),
 }
 
-# 闸门三值合法环：静止中可回运行（延迟分支），静止失败瞬态不经过账本
+# 闸门三值合法环：静止中可回运行（延迟分支），静止失败瞬态不经过记录
 _ALLOWED_GATE_TRANSITIONS: dict[ScopeGateState, frozenset[ScopeGateState]] = {
     ScopeGateState.RUNNING: frozenset({ScopeGateState.QUIESCING}),
     ScopeGateState.QUIESCING: frozenset({ScopeGateState.QUIESCED, ScopeGateState.RUNNING}),
@@ -156,10 +156,10 @@ def _require_valid_parenting(parent: ScopeRecord, child_kind: ScopeKind) -> None
 
 
 class ScopeTree:
-    """一棵作用域树的内存账本。"""
+    """一棵作用域树的内存记录。"""
 
     def __init__(self, store: ScopeLedgerStore | None = None) -> None:
-        """空账本：建立根作用域后成树；给定存储时行随动作落表。"""
+        """空记录集：建立根作用域后成树；给定存储时行随动作落表。"""
         self._scopes: dict[str, ScopeRecord] = {}
         self._children: dict[str, list[str]] = {}
         self._root_scope_id: str | None = None
@@ -214,7 +214,7 @@ class ScopeTree:
         为根），否则对不上账、显式失败。装载不落表。
         """
         if self._root_scope_id is not None or self._scopes:
-            raise ScopeTreeError("账本非空，不能整账装载")
+            raise ScopeTreeError("记录非空，不能整账装载")
         roots = [r for r in records if r.scope_kind is ScopeKind.ROOT]
         if len(roots) != 1:
             raise ScopeTreeError(f"整账装载须恰好一个根作用域，实得 {len(roots)}")
@@ -359,7 +359,7 @@ class ScopeTree:
     ) -> list[AbandonedScope]:
         """废弃作用域及其全部后代：各自换代一次，旧代次回执随之全部失效。
 
-        账面先落表、工作区随后才移除：行已是废弃即换代事实，崩溃留下的
+        记录先落表、工作区随后才移除：行已是废弃即换代事实，崩溃留下的
         工作区由恢复按账回收。发起废弃的操作号随行落表。
         """
         target = await self.require_scope_epoch(scope_id, expected_scope_epoch)
@@ -387,7 +387,7 @@ class ScopeTree:
     async def restore_scope(
         self, scope_id: str, *, expected_scope_epoch: int
     ) -> tuple[AbandonedScope, list[AbandonedScope]]:
-        """组检查点恢复的账面步：目标换代但保持活动，后代废弃换代（同一事务）。"""
+        """组检查点恢复的记录步：目标换代但保持活动，后代废弃换代（同一事务）。"""
         target = await self.require_scope_epoch(scope_id, expected_scope_epoch)
         restored = AbandonedScope(scope_id=target.scope_id, new_scope_epoch=target.scope_epoch + 1)
         abandoned: list[AbandonedScope] = []
@@ -452,13 +452,13 @@ class ScopeTree:
             )
 
     async def set_gate_state(self, scope_id: str, gate_state: ScopeGateState) -> ScopeRecord:
-        """登记闸门状态：只接受账本三值环，静止失败瞬态不落账本。
+        """登记闸门状态：只接受记录三值环，静止失败瞬态不落记录。
 
         闸门迁移不落表（与建区中同一处理）：恢复时一律归运行，落表没有
         读取方；行里的闸门状态只是最近一次因其它字段变化落表时的值。
         """
         if not isinstance(gate_state, ScopeGateState):
-            raise ScopeTreeError("gate_state 必须是账本闸门状态枚举")
+            raise ScopeTreeError("gate_state 必须是作用域记录的闸门状态枚举")
         record = self._require(scope_id)
         if gate_state not in _ALLOWED_GATE_TRANSITIONS[record.gate_state]:
             raise ScopeTreeError(

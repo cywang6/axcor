@@ -77,7 +77,7 @@ class Truncation:
 
 @dataclass(frozen=True)
 class ConversationRestorePlan:
-    """恢复输入：锚点、作用域事实与绑定/首轮信号选择。"""
+    """恢复输入：定位点、作用域事实与绑定/首轮信号选择。"""
 
     run_id: str
     scope_id: str
@@ -124,7 +124,7 @@ def resolve_truncation(
     exclude_message_id: str = "",
     turn_key: str = "",
 ) -> Truncation:
-    """按锚点解析 message 级截断边界：工具调用 > 精确消息 > 回合首条助手消息。
+    """按定位点解析 message 级截断边界：工具调用 > 精确消息 > 回合首条助手消息。
 
     边界消息未持久化（含仅有部分 part 落库的形态之外的全缺失）时回退
     上一完整 message 边界——保留全部已落库前缀（其末尾即上一完整边界）。
@@ -142,7 +142,7 @@ def resolve_truncation(
     if boundary is None and exclude_message_id:
         boundary = first_match(lambda p: p.message_id == exclude_message_id)
     if boundary is None and turn_key:
-        # 回合粒度兜底：回合内首条助手消息（保留同回合的用户消息）
+        # 回合粒度回退：回合内首条助手消息（保留同回合的用户消息）
         boundary = first_match(lambda p: p.turn_key == turn_key and p.role == "assistant")
     if boundary is None:
         return Truncation(tuple(range(len(parts))), None, True)

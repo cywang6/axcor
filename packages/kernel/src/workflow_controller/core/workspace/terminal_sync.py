@@ -69,7 +69,7 @@ class TerminalSyncReport:
 
 
 def _blob_sha(data: bytes) -> str:
-    """按 git blob 对象口径计算内容哈希（与 seed 树条目可直接比对）。"""
+    """按 git blob 对象语义计算内容哈希（与 seed 树条目可直接比对）。"""
     hasher = hashlib.sha1()
     hasher.update(f"blob {len(data)}\0".encode("ascii"))
     hasher.update(data)

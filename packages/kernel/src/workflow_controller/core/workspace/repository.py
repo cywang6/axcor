@@ -234,7 +234,7 @@ class WorkspaceRepository:
         """建 reader 子代理的 detached worktree 只读快照：无分支、不建基线提交。
 
         严格模式下 reader 的写入不构成保证：本仓不做只读挂载强制，按
-        审计约定处理（越界写由 file_provenance 审计与对账发现）。
+        审计约定处理（越界写由 file_provenance 审计与核对发现）。
         """
         if not scope_key or "/" in scope_key:
             raise WorkspaceRepositoryError(f"非法 scope_key：{scope_key!r}")

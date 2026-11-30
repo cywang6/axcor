@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""作用域账本表 scopes 的持久化读写面。
+"""作用域记录表 scopes 的持久化读写面。
 
 scopes 表住项目库 events.db，建表归 run 记录库的统一迁移管理，本模块只提
 供读写面、不自行建表。一个存储实例绑定一棵树（根作用域标识）：树的全部
 作用域行以根作用域标识锚定，主键是（根作用域标识, 作用域标识）——Graph
 平面的作用域键不含 run 标识，同一库内多个 run 的同名节点靠树根区分。
-行与账本行（ScopeRecord）字段一一对应，枚举列按词面还原。建区序号在行
+行与记录行（ScopeRecord）字段一一对应，枚举列按词面还原。建区序号在行
 首次落表时分配、此后不变：时间戳的精度不足以定序，读出按序号排序，重建
 后的遍历序才与重建前一致。
 """
@@ -64,7 +64,7 @@ SCOPES_DDL = """
     )
 """
 
-# 行与账本行一一对应的列（根作用域标识与建区序号由存储维护，不占账本行字段）
+# 行与记录行一一对应的列（根作用域标识与建区序号由存储维护，不占记录行字段）
 # 建区序号：树内最大值加一；首次落表时写入，同键覆盖时不变
 _NEXT_SEQ_SQL = (
     "(SELECT COALESCE(MAX(seq), 0) + 1 FROM scopes WHERE root_scope_id = :root_scope_id)"
@@ -95,7 +95,7 @@ _UPSERT_SQL = (
 
 
 def _row_to_record(row: sqlite3.Row) -> ScopeRecord:
-    """行 → 账本行：枚举列按词面还原。"""
+    """行 → 记录行：枚举列按词面还原。"""
     return ScopeRecord(
         scope_id=row["scope_id"],
         parent_scope_id=row["parent_scope_id"],
@@ -114,7 +114,7 @@ def _row_to_record(row: sqlite3.Row) -> ScopeRecord:
 
 
 def _named(record: ScopeRecord) -> dict[str, object]:
-    """账本行 → 落库命名参数（键与列名一致，枚举落词面）。"""
+    """记录行 → 落库命名参数（键与列名一致，枚举落词面）。"""
     return {
         "scope_id": record.scope_id,
         "parent_scope_id": record.parent_scope_id,
@@ -133,7 +133,7 @@ def _named(record: ScopeRecord) -> dict[str, object]:
 
 
 class ScopeLedgerStore:
-    """一棵树的作用域账本读写面（按树绑定；建表归 run 记录库统一迁移）。"""
+    """一棵树的作用域记录读写面（按树绑定；建表归 run 记录库统一迁移）。"""
 
     def __init__(self, db_path: Path, *, root_scope_id: str) -> None:
         """只记库路径与树根：连接与表核查随首次访问发生。"""
@@ -152,16 +152,16 @@ class ScopeLedgerStore:
     # ── 异步面（事件循环侧调用）──
 
     async def upsert(self, records: Sequence[ScopeRecord]) -> None:
-        """把若干账本行写入表：同键覆盖，多行同一事务，不留半批。"""
+        """把若干记录行写入表：同键覆盖，多行同一事务，不留半批。"""
         if records:
             await asyncio.to_thread(self._upsert_locked, records)
 
     async def list_for_tree(self) -> list[ScopeRecord]:
-        """本树全部账本行，按建区序号排序（根最先建立，恒在前）。"""
+        """本树全部记录行，按建区序号排序（根最先建立，恒在前）。"""
         return await asyncio.to_thread(self._list_for_tree_locked)
 
     async def delete_for_tree(self) -> int:
-        """删本树全部账本行（全新建树前清残留、树回收），返回删除行数。"""
+        """删本树全部记录行（全新建树前清残留、树回收），返回删除行数。"""
         return await asyncio.to_thread(self._delete_for_tree_locked)
 
     # ── 同步面（锁内）──
@@ -198,7 +198,7 @@ class ScopeLedgerStore:
             return cursor.rowcount
 
     def _connect(self) -> sqlite3.Connection:
-        """懒开复用连接；首次访问核对账本表已在库（本模块不建表）。"""
+        """懒开复用连接；首次访问核对记录表已在库（本模块不建表）。"""
         if self._conn is None:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(
@@ -215,7 +215,7 @@ class ScopeLedgerStore:
             if present is None:
                 conn.close()
                 raise RuntimeError(
-                    f"{self.db_path}：scopes 表未建——作用域账本须经 run 记录库的统一迁移建表后使用"
+                    f"{self.db_path}：scopes 表未建——作用域记录须经 run 记录库的统一迁移建表后使用"
                 )
             self._conn = conn
         return self._conn

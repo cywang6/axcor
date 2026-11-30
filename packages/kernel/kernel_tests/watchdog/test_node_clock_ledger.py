@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""节点累计时钟账本与 run 记录库 v6 迁移测试。"""
+"""节点累计时钟记录与 run 记录库 v6 迁移测试。"""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def db_path(tmp_path: Path) -> Path:
 
 @pytest.fixture
 async def ledger(db_path: Path):
-    """先经 run 记录库统一迁移铺表，再开账本。"""
+    """先经 run 记录库统一迁移铺表，再开记录。"""
     await RunStore(db_path).list_runs()
     store = NodeClockLedger(db_path)
     yield store
@@ -111,7 +111,7 @@ class TestSchemaMigration:
 
     async def test_ledger_requires_migrated_table(self, tmp_path: Path) -> None:
         bare = NodeClockLedger(tmp_path / "empty" / "events.db")  # 未经统一迁移
-        assert await bare.load_all() == []  # 读路径容忍缺席（boot 早于 run 记账库初始化）
+        assert await bare.load_all() == []  # 读路径容忍缺失（boot 早于 run 记账库初始化）
         with pytest.raises(RuntimeError, match="watchdog_node_clocks"):
             await bare.save(_clock(), "t")
         bare.close()

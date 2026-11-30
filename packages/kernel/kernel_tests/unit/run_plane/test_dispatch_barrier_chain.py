@@ -15,7 +15,7 @@
 """派发屏障链测试：hook → 宿主端口 → 协调器队列 → 核心动作 → 回 cwd/放行。
 
 以 fake hook 直接调用协调器屏障入口模拟 runtime 回调；真实 git 与真实
-run 平面装配（探针驱动）。能力矩阵门与有界等待收口同在此固化。
+run 平面装配（探针驱动）。能力矩阵门与有界等待收尾同在此固化。
 子代理完成走同一条队列：结果交付前并入父作用域、释放子工作区，
 冲突与超窗按故障事件留痕。
 
@@ -48,7 +48,7 @@ from workflow_controller.plugin.workspace import (
 
 from .test_workspace_bridge import BridgeHarness, ProbeDriver
 
-# 探针计划收口开关（run_id → 是否允许 Finish）
+# 探针计划收尾开关（run_id → 是否允许 Finish）
 _READY: dict[str, bool] = {}
 
 
@@ -83,7 +83,7 @@ def _prepare_then_hold(
     scope_keys: tuple[str, ...] = ("node-a",),
     abandon_previous: bool = True,
 ) -> Any:
-    """「逐键建区 → 回执后按 READY 收口」的计划。
+    """「逐键建区 → 回执后按 READY 收尾」的计划。
 
     多键且 abandon_previous 时先废弃前一作用域再建下一个，即节点重试路径：
     旧作用域以已废弃态留账，新作用域换键重建，两者的属主相同。
@@ -126,7 +126,7 @@ def _make_work_root(tmp_path: Path) -> Path:
 
 
 async def _finish_run(h: BridgeHarness) -> None:
-    """置位收口开关并注入一轮定时器通知触发 Finish，等待 run 终态。"""
+    """置位收尾开关并注入一轮定时器通知触发 Finish，等待 run 终态。"""
     _READY[h.run_id] = True
     h.coord.notify_run(h.run_id, TimerFired(timer_id="test-finish"))
     deadline = asyncio.get_running_loop().time() + 30.0
@@ -893,7 +893,7 @@ async def test_subagent_side_effect_barrier_stays_out_of_parent_group(
         child_rows = await checkpoints.list_for_scope("node-a-c1")
         checkpoints.close()
         assert child_rows == []
-        # 子代理的调用没有记进父作用域的组台账：组仍是「单 task、无其他副作用」
+        # 子代理的调用没有记进父作用域的组记录：组仍是「单 task、无其他副作用」
         await h.coord.validate_dispatch_replay(h.run_id, group_before[0][0])
 
         # 父会话在同一消息内的下一次副作用仍入原组：不另建组，组恢复点不动

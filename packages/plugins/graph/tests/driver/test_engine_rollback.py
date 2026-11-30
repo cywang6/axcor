@@ -15,7 +15,7 @@
 """未合并节点回滚异步状态机测试：op 登记立即返回、确认链推进与拒绝路径。
 
 回滚链每一步以合成通知推进（废弃回执 → 失效计划 + 恢复确认 → 重排建区
-回执 → 节点重跑 + 操作完成），宿主执行面缺席、驱动不感知。
+回执 → 节点重跑 + 操作完成），宿主执行面不在位、驱动不感知。
 """
 
 from __future__ import annotations
@@ -203,7 +203,7 @@ def test_stale_gen_fails_operation(tmp_path: Path) -> None:
 
 
 def test_abandon_action_failure_fails_operation(tmp_path: Path) -> None:
-    """链内废弃动作失败（按动作号精确对账）：操作置失败。"""
+    """链内废弃动作失败（按动作号精确核对）：操作置失败。"""
     driver = _started_driver(tmp_path)
     driver.handle_op("rollback_node", _op_args())
     actions = decide(driver)
@@ -250,8 +250,8 @@ def test_prepare_failure_fails_rebuilding_operation(tmp_path: Path) -> None:
 
 
 def test_rebuilding_terminal_state_completes_unmerged_chain(tmp_path: Path) -> None:
-    """终态化收口（对齐批量链边界）：目标被失败传播置 skipped 且无新工作区时
-    操作按终态收口记入操作记录，不悬挂。"""
+    """终态化收尾（对齐批量链边界）：目标被失败传播置 skipped 且无新工作区时
+    操作按终态收尾记入操作记录，不悬挂。"""
     driver = _started_driver(tmp_path)
     driver.handle_op("rollback_node", _op_args())
     decide(driver)
@@ -269,7 +269,7 @@ def test_rebuilding_terminal_state_completes_unmerged_chain(tmp_path: Path) -> N
 
 
 def test_rebuilding_workspace_ready_leaves_finalize_record_empty(tmp_path: Path) -> None:
-    """工作区就绪收口：终态化记录为空，两种完成路径可区分。"""
+    """工作区就绪收尾：终态化记录为空，两种完成路径可区分。"""
     driver = _started_driver(tmp_path)
     driver.handle_op("rollback_node", _op_args())
     decide(driver)

@@ -28,7 +28,7 @@
   不自持 task；事件回调内的检查是机会性快路径。
 - 告警事件经 fault.py 编码进事件库（events/run_events 表持久化 + SSE 透传），
   前端按 fault. 前缀过滤。
-- 节点是编排概念：节点身份经驱动事件载荷透传，本模块不 import 编排插件。
+- 节点是编排概念：节点身份经驱动事件 payload 透传，本模块不 import 编排插件。
 """
 
 from __future__ import annotations
@@ -83,7 +83,7 @@ def _node_id_of_context(context: str | None) -> str:
 
 
 def _coerce_int(raw: Any) -> int | None:
-    """载荷值 → int；缺失或非法返回 None。"""
+    """payload 值 → int；缺失或非法返回 None。"""
     if raw is None:
         return None
     try:
@@ -388,7 +388,7 @@ class NodeTimeoutRule(DetectionRule):
 
     事实源是驱动 run 键事件（协调器同流总线分发）：node_history 迁移计时
     段（running 起步/续跑、终态与 stopped 冻结、更大 gen 冻结旧代），
-    graph_paused / graph 终态冻结该 run 全部时钟。时限随 node_history 载荷
+    graph_paused / graph 终态冻结该 run 全部时钟。时限随 node_history payload
     透传（工作流 YAML timeouts 段解析值），无时限的节点不建账。
     """
 
@@ -413,12 +413,12 @@ class NodeTimeoutRule(DetectionRule):
             self._bus.observe(event_type, self.on_graph_terminal)
 
     def close_ledger(self) -> None:
-        """释放账本连接（组合根关停入口）。"""
+        """释放记录连接（组合根关停入口）。"""
         if self._ledger is not None:
             self._ledger.close()
 
     async def restore(self) -> None:
-        """启动恢复：读回账本存留行；开段（崩溃残留）按冻结收段。"""
+        """启动恢复：读回记录存留行；开段（崩溃残留）按冻结收段。"""
         if self._ledger is None:
             return
         for clock in await self._ledger.load_all():
@@ -426,7 +426,7 @@ class NodeTimeoutRule(DetectionRule):
             self._clocks[(clock.run_id, clock.node_id, clock.gen)] = clock
 
     async def on_node_history(self, event: Event) -> None:
-        """节点档案事件：计时段迁移 + 会话/时限/attempt 载荷刷新。"""
+        """节点档案事件：计时段迁移 + 会话/时限/attempt payload 刷新。"""
         if not self._config.enabled:
             return
         run_id = event.run_id or ""
@@ -564,7 +564,7 @@ class NodeTimeoutRule(DetectionRule):
         gen: int,
         now: datetime,
     ) -> None:
-        """更大 gen 出现：旧代时钟一律冻结（回滚换代的兜底收口）。"""
+        """更大 gen 出现：旧代时钟一律冻结（回滚换代的回退收尾）。"""
         for clock in list(self._clocks.values()):
             if (
                 clock.run_id == run_id
@@ -585,7 +585,7 @@ class NodeTimeoutRule(DetectionRule):
         await self._persist(clock)
 
     async def _persist(self, clock: NodeClock) -> None:
-        """账本落行（无账本配置时跳过——重启保留已用时间不生效）。"""
+        """记录落行（无记录配置时跳过——重启保留已用时间不生效）。"""
         if self._ledger is None:
             return
         try:
@@ -630,11 +630,11 @@ class WatchdogCore:
         log.info("watchdog installed (subagent_timeout=%ds)", self._config.subagent_timeout_seconds)
 
     async def restore_node_clocks(self) -> None:
-        """节点时钟账本恢复（start 之前调用：加载存留行并冻结崩溃开段）。"""
+        """节点时钟记录恢复（start 之前调用：加载存留行并冻结崩溃开段）。"""
         await self._node_rule.restore()
 
     async def stop(self) -> None:
-        """停周期巡检并释放账本连接。由 orchestrator.shutdown() 调用。"""
+        """停周期巡检并释放记录连接。由 orchestrator.shutdown() 调用。"""
         task, self._sweep_task = self._sweep_task, None
         if task is not None:
             task.cancel()

@@ -315,7 +315,7 @@ class GraphPlugin(Plugin):
                 del self._drivers[stale]
 
     def reload_definition(self, run: Any, driver: Any, source: Path) -> dict[str, Any]:
-        """重读工作流源并翻译为换装载荷：读文件在本层，换装决策在驱动侧。
+        """重读工作流源并翻译为换装 payload：读文件在本层，换装决策在驱动侧。
 
         翻译沿用驱动快照里的原始入参变量与工作目录注入，等价于按当前
         文件内容重走一遍创建期翻译；已合并子图的重建预案一并备好。

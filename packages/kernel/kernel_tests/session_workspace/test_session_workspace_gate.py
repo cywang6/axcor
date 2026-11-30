@@ -51,7 +51,7 @@ def base_config(tmp_path: Path) -> AppConfig:
 
 
 async def _make_session(orch: Orchestrator, *, traceback: SessionTracebackConfig | None):
-    """池内建一个会话并返回（隐式归属随创建铸造）。"""
+    """池内建一个会话并返回（隐式归属随创建生成）。"""
     config = SessionConfig(name="s1", cwd=".", traceback=traceback)
     return await orch.pool.create(config)
 
@@ -152,7 +152,7 @@ async def test_driver_shaped_barrier_and_result_hooks_reach_run_port(tmp_path, b
             ("side_effect", "Write", "writer"),
             ("side_effect", "Bash", "writer"),
         ]
-        # 子代理来源随载荷到达端口：主会话的调用两个字段都为空
+        # 子代理来源随 payload 到达端口：主会话的调用两个字段都为空
         assert origins == [("", ""), ("", ""), ("toolu-parent", "agent-1")]
         assert agent_ids == ["agent-1"]
     finally:

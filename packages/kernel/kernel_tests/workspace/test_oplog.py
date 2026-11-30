@@ -216,7 +216,7 @@ async def test_recovery_after_commit_before_written_verifies_criteria(tmp_path: 
 
 
 async def test_recovery_head_advanced_reports_fork_without_reset(tmp_path: Path) -> None:
-    """已记新头后头又前进：停止并报告分叉，账面绝不被改写回退。"""
+    """已记新头后头又前进：停止并报告分叉，记录绝不被改写回退。"""
     oplog = SagaOplog(tmp_path)
     await _begun(oplog, "op-1")
     await oplog.record_new_head("op-1", "h1")
