@@ -302,6 +302,7 @@ class GraphPlugin(Plugin):
         driver.prepare_recovery(
             running=run.status == "running",
             reopened_at=(run.reopened_at.isoformat() if run.reopened_at else None),
+            paused=run.status == "paused",
         )
         self._register_driver(run.run_id, driver)
         return driver

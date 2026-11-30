@@ -18,9 +18,10 @@
 真实 git 与 bash 进程，fake session 宿主）固化 RSI 适配器消费的协议序列：
 目标节点超时（fault.node_timeout 落 run 事件面）→ 暂停（在途执行停止）→
 导出证据 → 模拟修复应用（改工作流源文件 + 原地重载定义，Run 不换）→
-异步回滚（先 resume 再轮询 operation_id）→ 目标新代重跑（新基线含上游
-已集成成果）→ 下游继续 → 整图完成；同键回滚幂等、旧代迟到超时不触发
-新动作、作用域/检查点/集成线账本一致。
+异步回滚（暂停期轮询 operation 至完成、核对回执，再 resume）→ 目标新代
+重跑（新基线含上游已集成成果）→ 下游继续 → 整图完成；同键回滚幂等、
+旧代迟到超时不触发新动作、作用域/检查点/集成线记录一致、运行中事件
+携带检查点引用。
 
 跨仓部分（RSI worker/诊断/修复 agent、接入仓 adapter、控制台路由）不在
 本仓施工；真实 fix-findings 环境的验收留待跨仓联调，本测试是其后骨架。
@@ -143,7 +144,7 @@ async def _fire_node_timeout(rule: NodeTimeoutRule, api: RunAPI, run_id: str) ->
 
 
 async def _wait_operation_succeeded(api: RunAPI, run_id: str, operation_id: str) -> dict[str, Any]:
-    """轮询异步回滚操作至成功（先 resume 后轮询的消费侧形状）。"""
+    """轮询异步回滚操作至成功（暂停期推进的链：先轮询至完成、再 resume）。"""
     deadline = time.monotonic() + 30.0
     while True:
         status = await api.get_run_operation(run_id, operation_id)
@@ -154,6 +155,24 @@ async def _wait_operation_succeeded(api: RunAPI, run_id: str, operation_id: str)
         if time.monotonic() > deadline:
             pytest.fail(f"回滚操作未在限期内完成（当前 {status['phase']}）")
         await asyncio.sleep(0.05)
+
+
+async def _rebuild_ready(api: RunAPI, run_id: str, operation_id: str) -> bool:
+    """暂停态完成的回滚在新工作区就绪后回写完成形态。"""
+    status = await api.get_run_operation(run_id, operation_id)
+    return status["rebuild"] == "ready"
+
+
+async def _running_events(api: RunAPI, run_id: str, node_id: str) -> list[dict[str, Any]]:
+    """节点 running 事件的数据（按落面顺序，每次尝试一条）。"""
+    rows = (await api.fetch_events(run_id))[0]
+    return [
+        row["data"]
+        for row in rows
+        if row["event_type"] == "node_history"
+        and row["data"].get("node_id") == node_id
+        and row["data"].get("status") == "running"
+    ]
 
 
 async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path) -> None:
@@ -184,6 +203,14 @@ async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path)
     assert payload["started_at"]
     assert payload["elapsed_seconds"] >= _TIMEOUT_S
     assert payload["threshold_seconds"] == _TIMEOUT_S
+
+    # 运行中事件携带本次尝试的 scope_start 检查点引用（外部控制方据此定位
+    # 「尝试开始前」的现场，引用可直接作回滚请求的 checkpoint_id）
+    first_running = (await _running_events(api, run_id, "target"))[0]
+    assert first_running["attempt"] == 1
+    assert first_running["checkpoint"]["kind"] == "git"
+    assert first_running["checkpoint"]["ref"].endswith(":scope_start:e1")
+    assert len(first_running["checkpoint"]["commit"]) == 40  # 私有仓里的文件态提交
 
     # b. 暂停：run 状态 paused、在途执行停止（杀进程负值退码事件先于图暂停落面）
     await env.coord.pause_run(run_id)
@@ -223,7 +250,7 @@ async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path)
         row["event_type"] == "definition_reloaded" for row in (await api.fetch_events(run_id))[0]
     )
 
-    # e. 异步回滚：请求（目标 scope_start 检查点）→ 先 resume 再轮询
+    # e. 异步回滚：请求（目标 scope_start 检查点）→ 暂停期轮询至完成 → 核对回执 → resume
     op = await api.request_run_rollback(
         run_id,
         node_id="target",
@@ -234,9 +261,24 @@ async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path)
     )
     assert op["operation_id"] == "rsi-repair-1"
     assert op["phase"] == "pending"
-    await env.coord.resume_run(run_id)
     final_op = await _wait_operation_succeeded(api, run_id, "rsi-repair-1")
+    # 回执核对：实际重置集 = 请求集、还原方式与完成形态（暂停态以落账完成结束）
     assert final_op["new_gen"] == 1
+    assert final_op["reset"] == sorted({"target", "downstream"})  # 请求 target，DAG 后代随动
+    assert final_op["restored"] == {"target": {"mode": "rebuild_on_head", "to": None}}
+    assert final_op["rebuild"] == "deferred"
+    assert final_op["discarded"] == {}
+    # 回滚全程 Run 保持暂停、目标不出生：先 resume 再等回滚会让 Run 带旧现场运行
+    run = await env.store.get(run_id)
+    assert run.status == "paused"
+    assert env.driver_of(run_id).state.snapshot()["status"] == "paused"
+    assert not old_workspace.exists()
+    assert env.node_info(run_id, "target")["status"] == "pending"
+    assert env.node_info(run_id, "target")["gen"] == 1
+    await env.coord.resume_run(run_id)
+    await _wait_until(
+        lambda: _rebuild_ready(api, run_id, "rsi-repair-1"), 15.0, "新工作区就绪后未回写回执"
+    )
 
     # 幂等重放：同 client_op_id 返回原结果；旧作用域的新请求被拒
     replay = await api.request_run_rollback(
@@ -313,13 +355,21 @@ async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path)
     assert env.node_info(run_id, "target")["gen"] == 1
     for node_id in ("upstream", "target", "downstream"):
         assert env.node_info(run_id, node_id)["status"] == "passed"
-    assert (work_root / "upstream.txt").read_text(encoding="utf-8") == "one\n"
-    assert (work_root / "target.txt").read_text(encoding="utf-8") == "fixed\none\n"
-    assert (work_root / "downstream-proof.txt").read_text(encoding="utf-8") == "fixed\none\n"
+    # 新代重跑的 running 事件携带新作用域的检查点引用（换代后引用不同），
+    # 且工作区就绪后回执回写 ready 与重建基线
+    running = await _running_events(api, run_id, "target")
+    assert len(running) == 2
+    assert running[1]["gen"] == 1
+    assert running[1]["checkpoint"]["ref"] != first_running["checkpoint"]["ref"]
     blob = await env.coord.load_driver_snapshot(run_id)
     record = blob["state"]["operations"]["rsi-repair-1"]
     assert record["phase"] == "succeeded"
     assert record["new_gen"] == 1
+    assert record["rebuild"] == "ready"  # 工作区就绪后回写
+    assert len(record["restored"]["target"]["to"]) == 40  # 新工作区的建区集成基线
+    assert (work_root / "upstream.txt").read_text(encoding="utf-8") == "one\n"
+    assert (work_root / "target.txt").read_text(encoding="utf-8") == "fixed\none\n"
+    assert (work_root / "downstream-proof.txt").read_text(encoding="utf-8") == "fixed\none\n"
 
     # 旧代迟到超时不触发新动作：回滚换代后旧 gen 迟到 running 事件 + 巡检
     # 不再产生新告警（同代只报一次、新代按时完成不告警）
@@ -348,3 +398,96 @@ async def test_rsi_repair_loop_timeout_to_rollback_to_completion(tmp_path: Path)
         if row["event_type"] == "fault.node_timeout"
     ]
     assert len(faults) == 1
+
+
+async def test_reloaded_dependent_waits_for_rollback_accounting(tmp_path: Path) -> None:
+    """换图新增的依赖节点在回滚落账前不得起步：先 resume 的话它会在缺产物的现场通过。
+
+    p 已集成后暂停 → 重载新增依赖 p 的节点 n → 回滚 p（暂停期完成）→ resume：
+    p 以新代重跑通过后 n 才起步，n 读到的是重跑后的产物。
+    """
+    env = GraphRunPlaneEnv(tmp_path)
+    yaml_path = env.tmp / "wf-reload-dependent.yaml"
+    p_node = {
+        "id": "p",
+        "task_type": "bash",
+        "command": "echo one > p.txt",
+        "acceptance": {"enabled": True, "type": "script", "script": "true"},
+    }
+    keeper = {
+        "id": "keeper",
+        "task_type": "bash",
+        "command": "sleep 300",
+        "depends_on": ["p"],
+    }
+
+    def _write(nodes: list[dict]) -> None:
+        yaml_path.write_text(
+            yaml.safe_dump(
+                {
+                    "workflow": "reload-dependent",
+                    "max_parallel": 2,
+                    "work_dir": ".",
+                    "traceback": {"enabled": True},
+                    "nodes": nodes,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    _write([p_node, keeper])
+    api = RunAPI(env.coord, RunEventsCursor(env.so.event_router.default_store))
+    run_id = await env.start_graph_run(yaml_path=yaml_path)
+    await _wait_until(lambda: _p_integrated(env, run_id), 30.0, "p 未在限期内集成通过")
+    await env.coord.pause_run(run_id)
+
+    # 换图：新增依赖 p 的节点 n（产物自证：n.txt 必须含 p 的产出）
+    _write(
+        [
+            p_node,
+            keeper,
+            {
+                "id": "n",
+                "task_type": "bash",
+                "command": "cat p.txt > n.txt",
+                "depends_on": ["p"],
+                "acceptance": {"enabled": True, "type": "script", "script": "grep -q one n.txt"},
+            },
+        ]
+    )
+    assert (await api.reload_run_definition(run_id))["added_nodes"] == ["n"]
+    assert (await env.store.get(run_id)).status == "paused"
+
+    p_scope = next(row for row in await api.list_run_scopes(run_id) if row["owner_ref"] == "p")
+    op = await api.request_run_rollback(
+        run_id,
+        node_id="p",
+        client_op_id="reload-dependent-1",
+        expected_epoch=p_scope["scope_epoch"],
+        expected_root_epoch=1,
+    )
+    assert op["kind"] == "rollback_integrated"
+    done = await _wait_operation_succeeded(api, run_id, "reload-dependent-1")
+    assert done["restored"] == {"p": {"mode": "retract_line", "to": done["line_retracted_to"]}}
+    assert {"p", "keeper"} <= set(done["reset"])
+    # 暂停期：p 已回退到新代 pending，n 尚未起步（否则会在没有 p.txt 的现场跑完并通过）
+    assert env.node_info(run_id, "p")["status"] == "pending"
+    assert env.node_info(run_id, "n")["status"] == "pending"
+    assert env.node_info(run_id, "n")["attempts"] == 0
+
+    await env.coord.resume_run(run_id)
+    await _wait_until(lambda: _n_passed(env, run_id), 60.0, "n 未在 p 重跑通过后起步并通过")
+    assert env.node_info(run_id, "p")["gen"] == 1
+    assert (env.tmp / "wd" / "n.txt").read_text(encoding="utf-8") == "one\n"
+    await env.coord.stop_run(run_id)
+
+
+async def _p_integrated(env: GraphRunPlaneEnv, run_id: str) -> bool:
+    """p 已集成且保活节点已建区（暂停不落在建区窗口）。"""
+    return env.node_info(run_id, "p")["status"] == "passed" and bool(
+        env.node_info(run_id, "keeper").get("workspace_path")
+    )
+
+
+async def _n_passed(env: GraphRunPlaneEnv, run_id: str) -> bool:
+    return env.node_info(run_id, "n")["status"] == "passed"

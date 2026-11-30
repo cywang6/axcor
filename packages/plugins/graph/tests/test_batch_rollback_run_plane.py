@@ -30,6 +30,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 
+from workflow_controller.plugin.run_driver import OpRequest
+
 from .run_plane_helpers import GraphRunPlaneEnv, await_run_status
 
 if TYPE_CHECKING:
@@ -175,6 +177,29 @@ async def _request_batch_rollback(
     if reason:
         args["reason"] = reason
     return await env.coord.request_driver_op(run_id, "rollback_nodes", args)
+
+
+async def _register_two_chains_same_round(
+    env: GraphRunPlaneEnv,
+    run_id: str,
+    first: dict,
+    second: dict,
+    *,
+    second_op: str = "rollback_nodes",
+) -> tuple[dict, dict]:
+    """两条回滚链按序落进同一批 op 登记（暂停期维护 decide 按登记序同轮推进）。
+
+    并发交错的时序前提是「两条链都过了登记态复核、动作都已在进行中」：暂停
+    期链登记即推进，先后两次登记会让先到者先完成，后到者直接在复核被
+    拒——必须同批登记才能构造出交错。直接入队不经查账 await，保证登记
+    顺序确定。
+    """
+    loop = asyncio.get_running_loop()
+    replies: list[asyncio.Future] = [loop.create_future(), loop.create_future()]
+    for reply, op, args in zip(replies, ("rollback_node", second_op), (first, second), strict=True):
+        env.coord.notify_run(run_id, OpRequest(op=op, args=args, reply=reply))
+    first_result, second_result = await asyncio.gather(*replies)
+    return first_result, second_result
 
 
 def _assert_mixed_final_ledger(env: GraphRunPlaneEnv, run_id: str, record: dict) -> None:
@@ -535,22 +560,25 @@ async def test_concurrent_rollback_stales_lineage_plan_fails_with_cleanup(
     await _wait_until(lambda: _staleness_scene_ready(env, run_id), 30.0, "阶段一交错现场未就绪")
 
     await env.coord.pause_run(run_id)
-    # 他者回滚（单目标链）先登记先推进；批量回滚（已合并目标 a）后登记
-    other = await env.coord.request_driver_op(
+    # 他者回滚（单目标链）与批量回滚（已合并目标 a）同批登记，同轮维护
+    # decide 按登记序推进：他者的废弃先执行先落账（推进 a 的代次），批量
+    # 链的回退回执随后命中过期谱系计划
+    await _register_two_chains_same_round(
+        env,
         run_id,
-        "rollback_node",
         {"node_id": "c", "client_op_id": "other-1", "expected_epoch": 1},
+        {
+            "targets": [{"node_id": "a", "expected_epoch": 1}],
+            "client_op_id": "batch-1",
+            "expected_root_epoch": 1,
+        },
     )
-    assert other["phase"] == "pending"
-    await _request_batch_rollback(
-        env, run_id, [{"node_id": "a", "expected_epoch": 1}], "batch-1", expected_root_epoch=1
-    )
-    await env.coord.resume_run(run_id)
-
+    # 交错在暂停期内完成：批量链按回执实际失效清单以新鲜代落账后置败，Run 仍暂停
     record = await _wait_op_phase(env, run_id, "batch-1", "failed")
     assert "陈旧" in (record.get("error") or "")
-    # 他者链照常完成；物理后果反映到编排：失效清单节点以新鲜代收口
     await _wait_op_phase(env, run_id, "other-1", "succeeded")
+    assert (await env.store.get(run_id)).status == "paused"
+    await env.coord.resume_run(run_id)
 
     # 回退只发生一次（根代次恰好 +1）；代次单调：a 0→1（他者）→2（收口）
     scopes = await _run_scopes(env, run_id)
@@ -617,22 +645,27 @@ async def test_concurrent_rollback_skips_advanced_slice_target(tmp_path: Path) -
     await _wait_until(lambda: _slice_skip_scene_ready(env, run_id), 30.0, "阶段二交错现场未就绪")
 
     await env.coord.pause_run(run_id)
-    await env.coord.request_driver_op(
-        run_id,
-        "rollback_node",
-        {"node_id": "c", "client_op_id": "other-1", "expected_epoch": 1},
-    )
-    await _request_batch_rollback(
+    # 他者链（c）与批量链（a 已合并 + u 未合并）同批登记：他者的废弃先落账
+    # 推进 u 的代次（不动 u 的作用域），批量链对 u 的废弃照常成功、切片跳过
+    await _register_two_chains_same_round(
         env,
         run_id,
-        [{"node_id": "a", "expected_epoch": 1}, {"node_id": "u", "expected_epoch": 1}],
-        "batch-1",
-        expected_root_epoch=1,
+        {"node_id": "c", "client_op_id": "other-1", "expected_epoch": 1},
+        {
+            "targets": [
+                {"node_id": "a", "expected_epoch": 1},
+                {"node_id": "u", "expected_epoch": 1},
+            ],
+            "client_op_id": "batch-1",
+            "expected_root_epoch": 1,
+        },
     )
-    await env.coord.resume_run(run_id)
-
     record = await _wait_op_phase(env, run_id, "batch-1", "succeeded")
     await _wait_op_phase(env, run_id, "other-1", "succeeded")
+    # 两条链都在暂停期完成（批量链以落账完成、工作区待 resume）
+    assert record["rebuild"] == "deferred"
+    assert (await env.store.get(run_id)).status == "paused"
+    await env.coord.resume_run(run_id)
 
     # 切片跳过记档：u 的编排失效由他者计划覆盖（覆盖不丢），本链不重复重置
     assert record["slices"]["u"]["status"] == "skipped"
@@ -700,25 +733,28 @@ async def test_late_abandon_receipt_after_failure_still_falls_slice(
     await _wait_until(lambda: _late_receipt_scene_ready(env, run_id), 30.0, "迟到回执现场未就绪")
 
     await env.coord.pause_run(run_id)
-    # 他者链（单目标 c）先登记先发废弃：抢先废弃 c 的作用域，批量链对 c
-    # 的废弃按代次失败、对 e 的废弃照常成功且回执晚于操作置败
-    await env.coord.request_driver_op(
-        run_id,
-        "rollback_node",
-        {"node_id": "c", "client_op_id": "other-1", "expected_epoch": 1},
-    )
-    await _request_batch_rollback(
+    # 他者链（单目标 c）与批量链（c、e）同批登记：同轮发废弃，他者的废弃
+    # 先执行抢到 c 的作用域，批量链对 c 的废弃按代次失败、对 e 的废弃照常
+    # 成功且回执晚于操作置败
+    await _register_two_chains_same_round(
         env,
         run_id,
-        [{"node_id": "c", "expected_epoch": 1}, {"node_id": "e", "expected_epoch": 1}],
-        "late-1",
+        {"node_id": "c", "client_op_id": "other-1", "expected_epoch": 1},
+        {
+            "targets": [
+                {"node_id": "c", "expected_epoch": 1},
+                {"node_id": "e", "expected_epoch": 1},
+            ],
+            "client_op_id": "late-1",
+        },
     )
-    await env.coord.resume_run(run_id)
-
     record = await _wait_op_phase(env, run_id, "late-1", "failed")
     assert "废弃动作失败" in (record.get("error") or "")
     assert "c" in (record.get("error") or "")
     await _wait_op_phase(env, run_id, "other-1", "succeeded")
+    # 置败后 Run 仍暂停，不带半个现场运行
+    assert (await env.store.get(run_id)).status == "paused"
+    await env.coord.resume_run(run_id)
 
     # 迟到回执照常落账：失败操作内 e 的切片在场且代次已推进（他者链与切片
     # 各一次，失效覆盖不丢）；终态不被回执改写
@@ -819,8 +855,9 @@ async def test_crash_at_pending_phase_recovers_idempotently(tmp_path: Path) -> N
 
 
 async def test_crash_at_retracting_phase_recovers_idempotently(tmp_path: Path) -> None:
-    """回退中崩溃：集成线回退动作在途崩溃（核心侧三阶段 saga 补账或重试），
-    重发稳定动作号后回退不产生第二次、代次与账面恰一次。"""
+    """回退中崩溃：暂停期集成线回退动作进行中崩溃（核心侧三阶段 saga 补账
+    或重试），重启恢复到暂停态后维护 decide 重发稳定动作号——回退不产生
+    第二次、代次与记录恰一次，resume 前链已完成。"""
     env = GraphRunPlaneEnv(tmp_path)
     yaml_path = _mixed_batch_workflow(env.tmp)
     run_id = await env.start_graph_run(yaml_path=yaml_path)
@@ -837,14 +874,27 @@ async def test_crash_at_retracting_phase_recovers_idempotently(tmp_path: Path) -
         "crash-retracting",
         expected_root_epoch=1,
     )
-    await env.coord.resume_run(run_id)
     # 回退动作在途（真实 git 重放进行中）时取消任务
     await _crash_at_operation_phase(env, run_id, "crash-retracting", "retracting")
     # 等被取消任务触发的孤儿子进程（git 引用推进）落定，恢复按盘上事实对账
     await asyncio.sleep(0.5)
 
     rebooted = await _reboot_and_recover(tmp_path)
-    await _crash_recovery_assertions(rebooted, run_id, "crash-retracting")
+    # 恢复后仍是暂停态：崩溃前登记的链由暂停轮维护 decide 续推至完成，不依赖 resume
+    run = await rebooted.store.get(run_id)
+    assert run.status == "paused"
+    record = await _wait_op_phase(rebooted, run_id, "crash-retracting", "succeeded")
+    assert record["rebuild"] == "deferred"
+    assert (await rebooted.store.get(run_id)).status == "paused"
+    # 根代次恰 +1：回退只发生一次（崩溃前的孤儿 git 推进经 saga 核对补账，不二次回退）
+    scopes = await _run_scopes(rebooted, run_id)
+    assert scopes[f"{run_id}-root"]["root_epoch"] == 2
+    await rebooted.coord.resume_run(run_id)
+    run = await await_run_status(rebooted, run_id, {"completed"}, timeout_s=90.0)
+    assert run.status == "completed"
+    final = await _op_record(rebooted, run_id, "crash-retracting")
+    assert final is not None and final["rebuild"] == "ready"
+    _assert_mixed_final_ledger(rebooted, run_id, final)
 
 
 async def test_crash_at_abandoning_phase_recovers_idempotently(tmp_path: Path) -> None:

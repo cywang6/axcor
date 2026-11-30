@@ -481,3 +481,20 @@ async def await_graph_status(
         if time.monotonic() > deadline:
             pytest.fail(f"run {run_id} 图状态未达 {targets}（当前 {status}）")
         await asyncio.sleep(0.02)
+
+
+async def await_operation_succeeded(
+    env: GraphRunPlaneEnv, run_id: str, operation_id: str, timeout_s: float = 30.0
+) -> dict[str, Any]:
+    """轮询驱动操作账直至回滚操作成功，返回记录（暂停期推进的链不等 resume 即完成）。"""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        record = env.driver_of(run_id).state.operation(operation_id)
+        if record is not None and record.get("phase") == "succeeded":
+            return record
+        if record is not None and record.get("phase") == "failed":
+            pytest.fail(f"回滚操作失败：{record.get('error')}")
+        if time.monotonic() > deadline:
+            phase = record.get("phase") if record is not None else None
+            pytest.fail(f"回滚操作未在限期内完成（当前 {phase}）")
+        await asyncio.sleep(0.02)

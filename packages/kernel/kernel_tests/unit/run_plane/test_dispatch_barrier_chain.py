@@ -392,8 +392,14 @@ async def test_compat_mode_proceeds_with_late_barrier(tmp_path: Path) -> None:
         await _finish_run(h)
 
 
-async def test_barrier_wait_window_closes_with_fault(tmp_path: Path) -> None:
-    """有界等待：超窗按 fault.scope_quiesce_failed 收口，hook 不挂死。"""
+async def test_barrier_wait_window_closes_with_fault(
+    tmp_path: Path, full_capability_runtime: str
+) -> None:
+    """有界等待：超窗按 fault.scope_quiesce_failed 结束，hook 不挂死。
+
+    用能力全备的假 runtime：真实 runtime（如 claude_sdk 缺 ②）会让能力
+    判定先于等待窗口返回另一条拒绝，机器快时窗口输掉竞争。
+    """
     slow = SlowSnapshotDriver(_hold_plan("slow"), delay_s=1.0)
     h = await _setup_run(tmp_path, driver=slow, tree_overrides={"background_drain_timeout_s": 0.05})
     try:
@@ -402,7 +408,7 @@ async def test_barrier_wait_window_closes_with_fault(tmp_path: Path) -> None:
             "ses-exec",
             "dispatch",
             {"tool_name": "Task", "tool_use_id": "t1", "prompt_id": "m1"},
-            runtime="claude_sdk",
+            runtime=full_capability_runtime,
         )
         assert time.monotonic() - started < 0.9
         assert isinstance(outcome, BarrierDeny)

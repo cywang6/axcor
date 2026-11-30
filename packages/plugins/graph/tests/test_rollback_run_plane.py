@@ -14,9 +14,10 @@
 
 """未合并节点回滚的 run 平面全链路（真实 git）。
 
-暂停中的 run 受理回滚 op，恢复后异步链推进：废弃目标作用域（scope
-epoch+1）→ 失效计划落账 → 重排建区（基线 = 当前集成头，redo on
-latest）→ 节点重跑；失效集外作用域与文件零变化、旧作用域/旧代次请求拒绝。
+暂停中的 run 受理回滚 op，链在暂停期推进并以落账完成结束（Run 保持
+暂停）：废弃目标作用域（scope epoch+1）或回退集成线 → 失效计划落账 →
+resume 后重排建区（基线 = 当前集成头，redo on latest）→ 节点重跑；失效
+集外作用域与文件零变化、旧作用域/旧代次请求拒绝、回执携带实际重置集。
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from .run_plane_helpers import GraphRunPlaneEnv, await_run_status
+from .run_plane_helpers import GraphRunPlaneEnv, await_operation_succeeded, await_run_status
 
 
 def _rollback_workflow(tmp: Path) -> Path:
@@ -77,7 +78,7 @@ async def _wait_until(predicate, timeout_s: float, message: str) -> None:
 
 
 async def test_unmerged_rollback_rebuilds_on_latest_integration_head(tmp_path: Path) -> None:
-    """全链路：暂停受理回滚 → 恢复推进异步链 → 新 attempt 基线含兄弟已集成成果。"""
+    """全链路：暂停期回滚落账完成 → resume 重建 → 新 attempt 基线含兄弟已集成成果。"""
     env = GraphRunPlaneEnv(tmp_path)
     yaml_path = _rollback_workflow(env.tmp)
     run_id = await env.start_graph_run(yaml_path=yaml_path)
@@ -103,25 +104,29 @@ async def test_unmerged_rollback_rebuilds_on_latest_integration_head(tmp_path: P
     )
     pre_n1_checkpoints = await env.coord.list_run_checkpoints(run_id, scope_id=n1_scope["scope_id"])
 
-    # 暂停期受理回滚 op：只登记立即返回 operation_id（链待恢复后推进）
+    # 暂停期受理回滚 op：登记立即返回 operation_id，链在暂停期推进（不等 resume）
     result = await env.coord.request_driver_op(
         run_id,
         "rollback_node",
         {"node_id": "n2", "client_op_id": "rsi-1", "expected_epoch": 1},
     )
     assert result["operation_id"] == "rsi-1"
-    status = await env.coord.request_driver_op(run_id, "get_operation", {"operation_id": "rsi-1"})
-    assert status["phase"] == "pending"
+    status = await await_operation_succeeded(env, run_id, "rsi-1")
+    # 回执：实际重置集、还原方式与完成形态（暂停态以落账完成结束，工作区待 resume）
+    assert status["reset"] == ["n2"]
+    assert status["restored"] == {"n2": {"mode": "rebuild_on_head", "to": None}}
+    assert status["rebuild"] == "deferred"
+    assert status["new_gen"] == 1
+    # Run 与图全程保持暂停，目标不出生、旧工作区已废弃
+    assert (await env.store.get(run_id)).status == "paused"
+    assert env.driver_of(run_id).state.snapshot()["status"] == "paused"
+    assert not n2_old_workspace.exists()
+    assert env.node_info(run_id, "n2")["status"] == "pending"
+    assert env.node_info(run_id, "n2")["gen"] == 1
 
-    await env.coord.resume_run(run_id)
-    await _wait_until(
-        lambda: _operation_succeeded(env, run_id),
-        30.0,
-        "回滚操作未在限期内完成",
-    )
-
-    # 旧作用域/旧代次请求拒绝：重建后映射指向新作用域
-    with pytest.raises(ValueError, match="作用域不符"):
+    # 暂停期：目标映射已清、新工作区未建——旧作用域的新请求按「无在册作用域」拒绝；
+    # 同键重放返回原操作与当前状态
+    with pytest.raises(ValueError, match="无在册作用域"):
         await env.coord.request_driver_op(
             run_id,
             "rollback_node",
@@ -132,14 +137,41 @@ async def test_unmerged_rollback_rebuilds_on_latest_integration_head(tmp_path: P
                 "scope_id": n2_scope_id,
             },
         )
-    # 幂等重放：同键请求返回原操作与当前状态
     replay = await env.coord.request_driver_op(
         run_id,
         "rollback_node",
         {"node_id": "n2", "client_op_id": "rsi-1", "expected_epoch": 1},
     )
-    assert replay["operation_id"] == "rsi-1"
     assert replay["phase"] == "succeeded"
+    assert replay["rebuild"] == "deferred"
+
+    await env.coord.resume_run(run_id)
+    # resume 后节点起步建区：工作区就绪回写完成形态与重建基线
+    await _wait_until(
+        lambda: _operation_succeeded(env, run_id),
+        30.0,
+        "回滚操作未在限期内完成",
+    )
+    await _wait_until(lambda: _rebuild_ready(env, run_id), 30.0, "新工作区就绪后未回写回执")
+    replay = await env.coord.request_driver_op(
+        run_id,
+        "rollback_node",
+        {"node_id": "n2", "client_op_id": "rsi-1", "expected_epoch": 1},
+    )
+    assert replay["rebuild"] == "ready"
+    assert len(replay["restored"]["n2"]["to"]) == 40  # 新工作区的建区集成基线（真实 git 提交）
+    # 重建后映射指向新作用域：旧作用域/旧代次请求拒绝
+    with pytest.raises(ValueError, match="作用域不符"):
+        await env.coord.request_driver_op(
+            run_id,
+            "rollback_node",
+            {
+                "node_id": "n2",
+                "client_op_id": "rsi-3",
+                "expected_epoch": 1,
+                "scope_id": n2_scope_id,
+            },
+        )
 
     # 账本断言：旧作用域废弃换代、集成线与失效集外作用域零变化
     scopes = {s["scope_id"]: s for s in await env.coord.list_run_scopes(run_id)}
@@ -194,6 +226,12 @@ async def _operation_succeeded(env, run_id: str) -> bool:
     blob = await env.coord.load_driver_snapshot(run_id)
     record = (blob.get("state", {}).get("operations") or {}).get("rsi-1")
     return bool(record) and record.get("phase") == "succeeded"
+
+
+async def _rebuild_ready(env, run_id: str) -> bool:
+    """暂停态完成的回滚在新工作区就绪后回写完成形态。"""
+    record = env.driver_of(run_id).state.operation("rsi-1")
+    return bool(record) and record.get("rebuild") == "ready"
 
 
 def _integrated_rollback_workflow(tmp: Path) -> Path:
@@ -264,7 +302,7 @@ async def test_integrated_rollback_retracts_line_and_reruns_only_lineage_set(
     n2_scope_id = next(s["scope_id"] for s in scopes.values() if s["owner_ref"] == "n2")
     n2_before = dict(scopes[n2_scope_id])
 
-    # 既定顺序：暂停受理回滚 op（登记即返回），恢复后异步链推进
+    # 暂停期受理回滚 op：集成线回退与失效落账在暂停期完成，Run 保持暂停
     await env.coord.pause_run(run_id)
     result = await env.coord.request_driver_op(
         run_id,
@@ -277,12 +315,22 @@ async def test_integrated_rollback_retracts_line_and_reruns_only_lineage_set(
         },
     )
     assert result["kind"] == "rollback_integrated"
+    done = await await_operation_succeeded(env, run_id, "rsi-i1", timeout_s=60.0)
+    assert done["kind"] == "rollback_integrated"
+    assert done["restored"] == {"n1": {"mode": "retract_line", "to": done["line_retracted_to"]}}
+    assert done["preserved"] == ["n2"]
+    assert done["rebuild"] == "deferred"
+    assert done["reset"] == sorted(done["reset"])
+    assert {"n1", "n3"} <= set(done["reset"])  # 目标与谱系下游（基线含 n1 集成）
+    assert (await env.store.get(run_id)).status == "paused"
+    assert env.driver_of(run_id).state.snapshot()["status"] == "paused"
+    # 集成线已回退、失效作用域已废弃：全部发生在 resume 之前
+    scopes = {s["scope_id"]: s for s in await env.coord.list_run_scopes(run_id)}
+    assert scopes[f"{run_id}-root"]["root_epoch"] == 2
+    assert scopes[n1_scope_id]["state"] == "discarded"
     await env.coord.resume_run(run_id)
 
-    await _wait_until(
-        lambda: _snapshot_op(env, run_id, "rsi-i1", "succeeded"), 60.0, "已合并回滚操作未完成"
-    )
-    # 账本：根代次 +1；目标与下游换代废弃；保留者（n2）零变化
+    # 作用域记录：目标与下游换代废弃；保留者（n2）零变化
     scopes = {s["scope_id"]: s for s in await env.coord.list_run_scopes(run_id)}
     assert scopes[f"{run_id}-root"]["root_epoch"] == 2
     assert scopes[n1_scope_id]["state"] == "discarded"
@@ -352,3 +400,72 @@ async def _snapshot_op(env, run_id: str, operation_id: str, phase: str) -> bool:
     blob = await env.coord.load_driver_snapshot(run_id)
     record = (blob.get("state", {}).get("operations") or {}).get(operation_id)
     return bool(record) and record.get("phase") == phase
+
+
+async def test_paused_rollback_of_agent_target_never_resumes_old_session(tmp_path: Path) -> None:
+    """agent 成员目标的暂停期回滚：旧会话在暂停期被停掉，resume 后节点换新会话重跑。
+
+    先 resume 再等回滚会把旧会话续跑回旧工作区，随后工作区在它运行期间被
+    移除；回滚在暂停期完成后，resume 只会出生新代次的新会话。
+    """
+    env = GraphRunPlaneEnv(tmp_path, auto_release=False)
+    yaml_path = env.tmp / "wf-agent-rollback.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "workflow": "agent-rollback",
+                "work_dir": ".",
+                "traceback": {"enabled": True},
+                "nodes": [
+                    {
+                        "id": "a",
+                        "task_type": "agent",
+                        "acceptance": {
+                            "enabled": True,
+                            "type": "script",
+                            "script": "test -f a.txt",
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_id = await env.start_graph_run(yaml_path=yaml_path)
+
+    async def _member_spawned() -> bool:
+        return bool(env.node_info(run_id, "a")["workflow_controller_session_id"])
+
+    await _wait_until(_member_spawned, 30.0, "成员未出生")
+    before = env.node_info(run_id, "a")
+    old_sid = before["workflow_controller_session_id"]
+    old_workspace = Path(before["workspace_path"])
+    (old_workspace / "a.txt").write_text("from-old", encoding="utf-8")
+
+    await env.coord.pause_run(run_id)
+    assert env.so.sessions[old_sid].state.value == "idle"  # 可续跑的暂停断点
+    await env.coord.request_driver_op(
+        run_id, "rollback_node", {"node_id": "a", "client_op_id": "agent-1", "expected_epoch": 1}
+    )
+    done = await await_operation_succeeded(env, run_id, "agent-1")
+    assert done["reset"] == ["a"]
+    # 暂停期：旧会话已停（不再是可以续跑的暂停断点）、旧工作区已移除、目标回 pending
+    assert env.so.sessions[old_sid].state.value == "stopped"
+    assert not old_workspace.exists()
+    after = env.node_info(run_id, "a")
+    assert after["status"] == "pending" and after["gen"] == 1
+    assert after["workflow_controller_session_id"] is None
+
+    await env.coord.resume_run(run_id)
+
+    async def _new_member_spawned() -> bool:
+        return env.node_info(run_id, "a")["workflow_controller_session_id"] not in (None, old_sid)
+
+    await _wait_until(_new_member_spawned, 30.0, "resume 后节点未换新会话重跑")
+    assert env.so.sessions[old_sid].state.value != "running"  # 旧会话从未被续跑
+    env.so.release_all()
+
+    async def _new_member_settled() -> bool:
+        return env.node_info(run_id, "a")["status"] != "pending"
+
+    await _wait_until(_new_member_settled, 60.0, "新会话未完成")

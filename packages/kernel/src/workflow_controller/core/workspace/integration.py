@@ -309,8 +309,10 @@ class IntegrationCoordinator:
     ) -> str:
         """在对象库内构造回退后的新线：reset 到目标后按序重放保留者 diff。
 
-        只产生提交对象、不动任何引用——失败（重放冲突，构造上不应发生）
-        时旧线完好；无保留者时新线即目标提交本身。
+        只产生提交对象、不动任何引用——任一重放步冲突即抛错，旧线完好。
+        冲突并非构造上不可能：保留者建区基线早于回退点时，其原集成之所
+        以干净可能依赖某个现已被失效的写者，去掉它之后碰撞就暴露出来。
+        无保留者时新线即目标提交本身。
         """
         new_head = target_commit
         for step in replay:
@@ -325,8 +327,9 @@ class IntegrationCoordinator:
             )
             if merged_tree is None:
                 raise IntegrationCoordinatorError(
-                    f"保留者重放出现合并冲突（构造上不应发生）：{step.scope_id}"
-                    f" 冲突路径 {conflict_paths}"
+                    f"保留者重放出现合并冲突：{step.scope_id} 冲突路径 {conflict_paths}"
+                    "（保留者建区基线早于回退点时可能发生；"
+                    "可将其一并纳入回滚目标，或改为从头运行）"
                 )
             message = f"integrate {step.scope_id}\n\n{operation_marker(client_op_id)}"
             new_head = (

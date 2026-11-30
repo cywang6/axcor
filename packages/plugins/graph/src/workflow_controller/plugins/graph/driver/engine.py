@@ -103,7 +103,7 @@ from workflow_controller.plugins.graph.driver.state import MAX_FAILURE_REASON_CH
 from workflow_controller.plugins.graph.template import render
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from workflow_controller.plugins.graph.driver.dag import DAG
     from workflow_controller.plugins.graph.translator import GraphProgram
@@ -420,6 +420,9 @@ class GraphDriver:
         # 早到结局缓冲：秒回 session 的结局可能先于出生回执到达（宿主出生
         # 任务在回执前已让位），回执到达时重放
         self._early_outcomes: dict[str, list[Any]] = {}
+        # 暂停期维护 decide 收到但不属于回滚链的回执：滞留到 resume 后的
+        # 首个 decide 一并处理（对齐成员事件滞留 FIFO 的既有语义）
+        self._paused_held: list[RunNotification] = []
         self._agents_prep_failures = 0
         # 定时器 id 自增序号：一次挂表一个 id，过期触发不与新挂表串台
         self._timer_seq = 0
@@ -569,18 +572,30 @@ class GraphDriver:
         return by_phase
 
     def decide(self, world: RunWorld, notifications: Sequence[RunNotification]) -> list[RunAction]:
-        """消费通知、产出动作：先复位组恢复，再消费通知、调度就绪、评估终局。"""
+        """消费通知、产出动作：先复位组恢复，再消费通知、调度就绪、评估终局。
+
+        暂停期的维护 decide 只推进节点回滚链与落账回执：不调度、不复位
+        成员、不评估终局，图状态保持暂停。
+        """
         prior_state = self._state.snapshot()
         actions: list[RunAction] = []
         # 整轮批式提交：轮内全部字段变更合并为轮末一次 checkpoint
         with self._state.batch():
+            if self._group_paused and not self._resume_pending:
+                for note in notifications:
+                    self._consume_paused(note, world, actions)
+                self._advance_restore_ops(actions)
+                self._complete_paused_rebuilding_ops()
+                return self._persist_before_actions(prior_state, actions)
             if self._resume_pending:
                 # 组恢复的复位需要 world 对账成员存活与运行态，落在 decide 内做
                 self._resume_pending = False
                 self._apply_group_resume(world, actions)
             if not self._stopping and not self._group_paused:
                 self._stop_duplicate_members(world, actions)
-            for note in notifications:
+            # 暂停期滞留的回执先于本轮通知处理（保序：滞留者更早到达）
+            held, self._paused_held = self._paused_held, []
+            for note in (*held, *notifications):
                 self._consume(note, world, actions)
             if self._stopping:
                 self._finalize_stop(actions)
@@ -607,13 +622,20 @@ class GraphDriver:
         *,
         running: bool,
         reopened_at: str | None = None,
+        paused: bool = False,
     ) -> None:
-        """显式重开检查整图；普通崩溃仅恢复被中断的 running 节点。"""
+        """显式重开检查整图；普通崩溃仅恢复被中断的 running 节点。
+
+        paused 为真表示持久化状态处于暂停档：恢复驱动的暂停语境，暂停轮的
+        维护 decide 据此走只推进回滚链的分支，不调度、不复位成员。
+        """
         self._demote_abandoning_restore_ops()
         self._demote_restoring_subagent_ops()
         self._demote_retracting_restore_ops()
         # 在途绑定确认是否送达未知：恢复后重发（宿主侧幂等）
         self._binding_confirmed.clear()
+        self._paused_held.clear()
+        self._group_paused = paused
         if not running:
             return
         if reopened_at and reopened_at != self._applied_reopen_at:
@@ -762,23 +784,26 @@ class GraphDriver:
         op: str,
         args: Mapping[str, Any],
     ) -> tuple[dict[str, Any], bool, list[RunAction]]:
-        """应答通道操作：投影对账走 world 面；重载定义换装后补快照与事件。"""
+        """应答通道操作：投影核对走 world 面；换装与回滚登记改变驱动状态。
+
+        返回的 changed 标记驱动状态已变（换装定义、登记回滚操作），宿主
+        据此补落快照；暂停轮还以它为维护 decide 的触发源。
+        """
         if op == "reconcile_projection":
             return self.reconcile_projection(world)
         result = self.handle_op(op, args)
-        if op != "reload_definition":
-            return result, False, []
-        event = EmitEvent(
-            event_type="definition_reloaded",
-            data={
-                "workflow": result.get("workflow"),
-                "added_nodes": list(result.get("added_nodes") or []),
-                "yaml_path": str(self._yaml_path),
-            },
-        )
-        return result, True, [event]
-
-        # stop/inject：结局流与核心成员操作面收尾，此处无需反应
+        if op == "reload_definition":
+            event = EmitEvent(
+                event_type="definition_reloaded",
+                data={
+                    "workflow": result.get("workflow"),
+                    "added_nodes": list(result.get("added_nodes") or []),
+                    "yaml_path": str(self._yaml_path),
+                },
+            )
+            return result, True, [event]
+        changed = op in ("rollback_node", "rollback_nodes", "rollback_subagent")
+        return result, changed, []
 
     # ── 组控反应 ────────────────────────────────────────────────
 
@@ -921,6 +946,31 @@ class GraphDriver:
             self._on_workspace_failed(note, actions)
         elif isinstance(note, SessionControlApplied):
             self._on_member_control(note, world, actions)
+
+    def _consume_paused(
+        self, note: RunNotification, world: RunWorld, actions: list[RunAction]
+    ) -> None:
+        """暂停期回执路由：回滚链回执由链消费，非链的同类回执滞留到 resume 后处理。
+
+        成员事件照常消费（对齐既有暂停中 decide 的语义）；只有工作区回执
+        在暂停期可能属于重试路径，提前处理会让欠账清理与 resume 后的复位
+        交错，滞留到 resume 后按原序处理。
+        """
+        if isinstance(note, ScopeAbandoned):
+            if self._apply_batch_abandoned_note(note, actions) or self._apply_restore_after_abandon(
+                note, actions
+            ):
+                return
+        elif isinstance(note, IntegrationLineRetracted):
+            if self._on_integration_retracted(note, actions):
+                return
+        elif isinstance(note, WorkspaceActionFailed):
+            if self._fail_restore_op_on_action_failure(note):
+                return
+        else:
+            self._consume(note, world, actions)
+            return
+        self._paused_held.append(note)
 
     # ── 调度 ────────────────────────────────────────────────────
 
@@ -1378,8 +1428,13 @@ class GraphDriver:
         act.workspace_scope_id = note.scope_id
         act.workspace_scope_epoch = note.scope_epoch
         self._state.set_node_workspace(
-            act.node_id, note.scope_id, note.scope_epoch, note.workspace_path
+            act.node_id,
+            note.scope_id,
+            note.scope_epoch,
+            note.workspace_path,
+            scope_commit=note.base_commit,
         )
+        self._record_rebuild_ready(act.node_id, note.integration_base_commit)
         node = self._dag_node(act.node_id)
         if node is None:
             self._drop_activity(act)
@@ -1750,10 +1805,39 @@ class GraphDriver:
             self._state.set_graph_status("paused")
             self._emit_graph_event(actions, "graph_paused")
 
+    def _nodes_claimed_by_rollback(self) -> set[str]:
+        """进行中的回滚链尚未落账的显式未合并目标：其作用域由链废弃，调度不得抢跑。
+
+        链的回退/废弃动作进行中时目标若被调度，重试路径的欠账清理会抢先废
+        弃同一作用域，链自己的废弃按代次失败；目标须等切片落账（映射已
+        清、状态 pending）后再由常规调度起步。
+        """
+        claimed: set[str] = set()
+        for record in self._state.operations().values():
+            phase = record.get("phase")
+            if record.get("kind") == "rollback_node" and phase == _OP_ABANDONING:
+                claimed.add(str(record.get("node_id")))
+            elif record.get("kind") == "rollback_nodes" and phase in (
+                _OP_RETRACTING,
+                _OP_ABANDONING,
+            ):
+                accounted = set(record.get("slices") or {}) | set(record.get("absorbed") or [])
+                claimed.update(
+                    str(t.get("node_id"))
+                    for t in record.get("targets") or []
+                    if not t.get("merged") and str(t.get("node_id")) not in accounted
+                )
+        return claimed
+
     def _schedule(self, world: RunWorld) -> list[RunAction]:
         """就绪节点调度：agents 软链先备，节点容量门内逐个起步。"""
         actions: list[RunAction] = []
-        ready = scheduler.select_ready_nodes(self._dag, self._state)
+        claimed = self._nodes_claimed_by_rollback()
+        ready = [
+            n
+            for n in scheduler.select_ready_nodes(self._dag, self._state)
+            if n["id"] not in claimed
+        ]
         if not ready:
             return actions
         # 工作区隔离开启时软链必须先进基线（首个建区动作触发基线导入，
@@ -2610,11 +2694,29 @@ class GraphDriver:
         return self._operation_view(record)
 
     @staticmethod
-    def _operation_view(record: Mapping[str, Any]) -> dict[str, Any]:
-        """操作记录的对外形状（受理应答与状态查询共用）。"""
-        if record.get("kind") == "rollback_nodes":
-            return GraphDriver._batch_operation_view(record)
+    def _receipt_view(record: Mapping[str, Any]) -> dict[str, Any]:
+        """回执可核对字段（三类节点回滚链共用）：实际重置集、被丢弃的旧子图、逐目标还原方式。"""
+        discarded = {gen: list(ids) for gen, ids in sorted((record.get("discarded") or {}).items())}
         return {
+            "reset": sorted(record.get("reset") or record.get("covered") or []),
+            "discarded": discarded,
+            "restored": {
+                node: dict(entry) for node, entry in sorted((record.get("restored") or {}).items())
+            },
+            "line_retracted_to": record.get("line_retracted_to") or None,
+            "preserved": list(record.get("preserved") or []),
+            "rebuild": record.get("rebuild") or None,
+        }
+
+    @classmethod
+    def _operation_view(cls, record: Mapping[str, Any]) -> dict[str, Any]:
+        """操作记录的对外形状（受理应答与状态查询共用）。
+
+        节点回滚链附带回执可核对字段；子代理回滚链不涉及节点重置，不带。
+        """
+        if record.get("kind") == "rollback_nodes":
+            return cls._batch_operation_view(record)
+        view: dict[str, Any] = {
             "operation_id": record["operation_id"],
             "client_op_id": record["client_op_id"],
             "kind": record.get("kind", ""),
@@ -2630,6 +2732,9 @@ class GraphDriver:
             "created_at": record.get("created_at"),
             "updated_at": record.get("updated_at"),
         }
+        if record.get("kind") != "rollback_subagent":
+            view.update(cls._receipt_view(record))
+        return view
 
     def _advance_restore_ops(self, actions: list[RunAction]) -> None:
         """推进回滚操作链：登记态请求经在册性核验后发出废弃动作。
@@ -2795,7 +2900,7 @@ class GraphDriver:
 
         目标新工作区不在此建：失效节点重排进新 attempt 走常规调度，建区
         自然取当前集成头为基线（redo on latest integration head），新工作
-        区就绪回执即操作完成。
+        区就绪回执即操作完成；暂停态以落账完成结束（工作区待 resume）。
         """
         snapshot = self._state.snapshot()
         stop_sids = [
@@ -2820,6 +2925,7 @@ class GraphDriver:
             node_id=plan.target,
             rollback_to=plan.target,
             reason=plan.reason,
+            reset=sorted(plan.reset_nodes),
         )
         actions.append(
             RestoreCommitted(
@@ -2828,14 +2934,12 @@ class GraphDriver:
                 context=f"node={plan.target}",
             )
         )
-        record["phase"] = _OP_REBUILDING
         record["new_gen"] = plan.new_gen
-        record["updated_at"] = datetime.now(tz=UTC).isoformat()
-        self._state.upsert_operation(record)
-        self._set_graph_status(
-            actions,
-            scheduler.derive_status_after_rollback(self._state.snapshot()),
-        )
+        record["reset"] = sorted(plan.reset_nodes)
+        record["discarded"] = {**plan.discard_subgraphs}
+        record["restored"] = {plan.target: {"mode": "rebuild_on_head", "to": None}}
+        self._settle_after_accounting(record)
+        self._set_graph_status(actions, self._status_after_rollback())
 
     def _complete_rebuilding_operations(self, node_id: str) -> None:
         """重建等待中的回滚操作在目标新工作区就绪时收口。"""
@@ -2843,6 +2947,7 @@ class GraphDriver:
             if record.get("phase") != _OP_REBUILDING or record.get("node_id") != node_id:
                 continue
             record["phase"] = _OP_SUCCEEDED
+            record["rebuild"] = "ready"
             record["updated_at"] = datetime.now(tz=UTC).isoformat()
             self._state.upsert_operation(record)
             logger.info(
@@ -2851,17 +2956,37 @@ class GraphDriver:
                 record.get("new_gen"),
             )
 
+    def _record_rebuild_ready(self, node_id: str, base_commit: str) -> None:
+        """目标新工作区就绪：回写重建基线，暂停态完成的操作在此补记 ready。"""
+        nodes = self._state.snapshot()["nodes"]
+        for record in self._state.operations().values():
+            changed = False
+            restored = (record.get("restored") or {}).get(node_id)
+            if restored is not None and not restored.get("to"):
+                restored["to"] = base_commit
+                changed = True
+            if record.get("rebuild") == "deferred":
+                targets = [str(t["node_id"]) for t in record.get("targets") or []] or [
+                    str(record.get("node_id"))
+                ]
+                live = [nid for nid in targets if nid in nodes]
+                if live and all(self._state.node_workspace(nid) is not None for nid in live):
+                    record["rebuild"] = "ready"
+                    changed = True
+            if changed:
+                self._state.upsert_operation(record)
+
     def _on_integration_retracted(
         self, note: IntegrationLineRetracted, actions: list[RunAction]
-    ) -> None:
+    ) -> bool:
         """集成线回退回执：失效集落账重排、保留者不动，链进重建相。
 
         批量链回执先路由（context 前缀区分）；失效节点按核心谱系划分解
         析（作用域 → 节点映射），reset 集即失效节点集合而非 DAG 后代闭
-        包——谱系不含目标的写者保持 passed 不重跑。
+        包——谱系不含目标的写者保持 passed 不重跑。返回是否被链消费。
         """
         if self._apply_batch_retract_note(note, actions):
-            return
+            return True
         for record in self._state.operations().values():
             if record.get("kind") != "rollback_integrated" or record.get("phase") != _OP_RETRACTING:
                 continue
@@ -2871,7 +2996,7 @@ class GraphDriver:
             expected_root_epoch = int(record.get("expected_root_epoch", 0))
             if note.new_root_epoch not in (expected_root_epoch, expected_root_epoch + 1):
                 self._fail_operation(record, f"集成线回退回执根代次异常：{note.new_root_epoch}")
-                return
+                return True
             invalidated_scopes = {scope_id for scope_id, _epoch in note.invalidated}
             invalidated_nodes = {
                 node_id
@@ -2881,7 +3006,7 @@ class GraphDriver:
             }
             if record["node_id"] not in invalidated_nodes:
                 self._fail_operation(record, "回退回执的失效集不含目标作用域（谱系对不上账）")
-                return
+                return True
             plan = scheduler.plan_integrated_restore(
                 self._state,
                 self._dag,
@@ -2895,9 +3020,10 @@ class GraphDriver:
             )
             if plan is None:
                 self._fail_operation(record, "回滚计划陈旧：目标代次已变化")
-                return
+                return True
             self._apply_integrated_restore_plan(record, plan, note, actions)
-            return
+            return True
+        return False
 
     def _apply_integrated_restore_plan(
         self,
@@ -2933,6 +3059,7 @@ class GraphDriver:
             node_id=plan.target,
             rollback_to=plan.target,
             reason=plan.reason,
+            reset=sorted(plan.reset_nodes),
             invalidated=[scope for scope, _epoch in note.invalidated],
             preserved=list(note.preserved),
             new_root_epoch=note.new_root_epoch,
@@ -2944,14 +3071,58 @@ class GraphDriver:
                 context=f"node={plan.target}",
             )
         )
-        record["phase"] = _OP_REBUILDING
         record["new_gen"] = plan.new_gen
         record["new_root_epoch"] = note.new_root_epoch
+        record["reset"] = sorted(plan.reset_nodes)
+        record["discarded"] = {**plan.discard_subgraphs}
+        record["restored"] = {plan.target: {"mode": "retract_line", "to": note.target_commit}}
+        record["line_retracted_to"] = note.target_commit
+        record["preserved"] = self._nodes_of_scopes(note.preserved)
+        self._settle_after_accounting(record)
+        self._set_graph_status(actions, self._status_after_rollback())
+
+    def _settle_after_accounting(self, record: dict[str, Any]) -> None:
+        """编排落账后的相位：运行中进重建相等新工作区；暂停态以落账完成结束。
+
+        暂停期不调度、不建工作区，等新工作区会与 resume 互相等待；落账
+        完成即满足「回滚完成」的定义，工作区在 resume 后节点起步时建立。
+        """
+        if self._group_paused and not self._resume_pending:
+            record["phase"] = _OP_SUCCEEDED
+            record["rebuild"] = "deferred"
+            logger.info(
+                "rollback op %s accounted while paused at gen %s (workspace deferred to resume)",
+                record["operation_id"],
+                record.get("new_gen"),
+            )
+        else:
+            record["phase"] = _OP_REBUILDING
         record["updated_at"] = datetime.now(tz=UTC).isoformat()
         self._state.upsert_operation(record)
-        self._set_graph_status(
-            actions,
-            scheduler.derive_status_after_rollback(self._state.snapshot()),
+
+    def _complete_paused_rebuilding_ops(self) -> None:
+        """暂停期把已落账、仍在等新工作区的节点回滚链按落账完成结束。"""
+        for record in self._state.operations().values():
+            if record.get("phase") != _OP_REBUILDING:
+                continue
+            if record.get("kind") not in ("rollback_node", "rollback_integrated", "rollback_nodes"):
+                continue
+            record["rebuild"] = "deferred"
+            self._settle_after_accounting(record)
+
+    def _status_after_rollback(self) -> str:
+        """回滚落账后的图状态：暂停期保持暂停（有失败节点保持失败）。"""
+        if self._group_paused and not self._resume_pending:
+            return "failed" if self._state.has_failed() else "paused"
+        return scheduler.derive_status_after_rollback(self._state.snapshot())
+
+    def _nodes_of_scopes(self, scope_ids: Iterable[str]) -> list[str]:
+        """作用域标识对应的节点（回执面向外部控制方，按节点呈现）。"""
+        wanted = set(scope_ids)
+        return sorted(
+            node_id
+            for node_id in self._state.snapshot()["nodes"]
+            if (mapping := self._state.node_workspace(node_id)) and mapping[0] in wanted
         )
 
     # ── 批量节点回滚异步状态机 ──────────────────────────────────
@@ -3055,6 +3226,9 @@ class GraphDriver:
             root_epoch = 0
         kept_targets, merged_from = self._merge_batch_targets(validated)
         now = datetime.now(tz=UTC).isoformat()
+        # 归并目标的还原方式按归并前的桶记：已合并后代并入未合并祖先时
+        # 集成成果保留在集成线、节点随祖先重跑（不回退线）
+        merged_bucket = {t["node_id"]: t["merged"] for t in validated}
         record: dict[str, Any] = {
             "operation_id": client_op_id,
             "client_op_id": client_op_id,
@@ -3071,6 +3245,17 @@ class GraphDriver:
             "error": "",
             "new_gen": 0,
             "new_root_epoch": 0,
+            "reset": [],
+            "discarded": {},
+            "restored": {
+                node_id: {
+                    "mode": "kept_on_line" if merged_bucket[node_id] else "rebuild_on_head",
+                    "to": None,
+                }
+                for node_id in merged_from
+            },
+            "line_retracted_to": None,
+            "preserved": [],
             # 执行簿记：随驱动快照持久化，恢复后不重复落账
             "retract_op_id": "",
             "lineage_done": False,
@@ -3153,9 +3338,9 @@ class GraphDriver:
                 return True
         return int(stored.get("expected_root_epoch") or 0) != request_root_epoch
 
-    @staticmethod
-    def _batch_operation_view(record: Mapping[str, Any]) -> dict[str, Any]:
-        """批量回滚操作记录的对外形状（targets 为归并后目标集）。"""
+    @classmethod
+    def _batch_operation_view(cls, record: Mapping[str, Any]) -> dict[str, Any]:
+        """批量回滚操作记录的对外形状（targets 为归并后目标集，附回执可核对字段）。"""
         targets = record.get("targets") or []
         first_target = targets[0] if targets else {}
         return {
@@ -3175,6 +3360,7 @@ class GraphDriver:
             "reason": record.get("reason", ""),
             "created_at": record.get("created_at"),
             "updated_at": record.get("updated_at"),
+            **cls._receipt_view(record),
         }
 
     @staticmethod
@@ -3298,9 +3484,7 @@ class GraphDriver:
                 context=f"batch={record['operation_id']}",
             )
         )
-        record["phase"] = _OP_REBUILDING
-        record["updated_at"] = datetime.now(tz=UTC).isoformat()
-        self._state.upsert_operation(record)
+        self._settle_after_accounting(record)
 
     def _check_batch_rebuilding(self, record: dict[str, Any]) -> None:
         """重建收口：全部显式目标新工作区就绪或编排终态化（skipped/failed）。"""
@@ -3318,6 +3502,7 @@ class GraphDriver:
                 finalized[node_id] = status
         record["terminal_finalized"] = finalized
         record["phase"] = _OP_SUCCEEDED
+        record["rebuild"] = "terminalized" if finalized else "ready"
         record["updated_at"] = datetime.now(tz=UTC).isoformat()
         self._state.upsert_operation(record)
         logger.info(
@@ -3347,6 +3532,7 @@ class GraphDriver:
         info = self._state.snapshot()["nodes"].get(node_id)
         if info is None:
             record["phase"] = _OP_SUCCEEDED  # 已随子图废弃，编排归属另有承接
+            record["rebuild"] = "terminalized"
             record["updated_at"] = datetime.now(tz=UTC).isoformat()
             self._state.upsert_operation(record)
             return
@@ -3358,6 +3544,7 @@ class GraphDriver:
             return
         record["terminal_finalized"] = {node_id: status}
         record["phase"] = _OP_SUCCEEDED
+        record["rebuild"] = "terminalized"
         record["updated_at"] = datetime.now(tz=UTC).isoformat()
         self._state.upsert_operation(record)
         logger.info(
@@ -3392,10 +3579,11 @@ class GraphDriver:
         for nid in clear_mapping_nodes:
             self._state.clear_node_workspace(nid)
         record["covered"] = sorted(set(record.get("covered") or []) | plan.reset_nodes)
-        self._set_graph_status(
-            actions,
-            scheduler.derive_status_after_rollback(self._state.snapshot()),
-        )
+        record["discarded"] = {
+            **(record.get("discarded") or {}),
+            **{gen: list(ids) for gen, ids in plan.discard_subgraphs.items()},
+        }
+        self._set_graph_status(actions, self._status_after_rollback())
 
     def _apply_batch_retract_note(
         self, note: IntegrationLineRetracted, actions: list[RunAction]
@@ -3444,6 +3632,22 @@ class GraphDriver:
                 merged_from[node_id] = "集成线回退"
         record["absorbed"] = absorbed
         record["merged_from"] = merged_from
+        # 回执：已合并目标的还原方式是集成线回退；被连带失效的显式未合并目标
+        # 的旧作用域已由回退废弃，resume 后自回退后的头重建；归并时保留集成
+        # 成果的已合并后代若被谱系连带失效，其集成同样被撤下
+        restored = dict(record.get("restored") or {})
+        for node_id, entry in restored.items():
+            if entry.get("mode") == "kept_on_line" and node_id in invalidated_nodes:
+                restored[node_id] = {"mode": "retract_line", "to": note.target_commit}
+        for target in targets:
+            node_id = str(target.get("node_id"))
+            if target.get("merged"):
+                restored[node_id] = {"mode": "retract_line", "to": note.target_commit}
+            elif node_id in absorbed and node_id not in restored:
+                restored[node_id] = {"mode": "rebuild_on_head", "to": None}
+        record["restored"] = restored
+        record["line_retracted_to"] = note.target_commit
+        record["preserved"] = self._nodes_of_scopes(note.preserved)
         # 预分配共享新回滚代（后续切片复用，单调性核验在切片落账前）
         preallocated = self._state.max_gen() + 1
         record["preallocated_gen"] = preallocated
@@ -3492,6 +3696,10 @@ class GraphDriver:
             "nodes_rollback",
             targets=[str(t.get("node_id")) for t in targets],
             merged_from=merged_from,
+            reset=sorted(record.get("covered") or []),
+            discarded={gen: list(ids) for gen, ids in (record.get("discarded") or {}).items()},
+            restored=restored,
+            line_retracted_to=note.target_commit,
             invalidated=invalidated_scope_list,
             preserved=list(note.preserved),
             new_root_epoch=note.new_root_epoch,
@@ -3580,12 +3788,17 @@ class GraphDriver:
             slices[node_id] = {"status": "shared", "gen": candidate}
         self._fall_batch_slice(record, plan, actions, clear_mapping_nodes={node_id})
         slices[node_id]["gen"] = plan.new_gen
+        record["restored"] = {
+            **(record.get("restored") or {}),
+            node_id: {"mode": "rebuild_on_head", "to": None},
+        }
         self._emit_graph_event(
             actions,
             "node_rollback",
             node_id=node_id,
             rollback_to=node_id,
             reason=record.get("reason") or "批量回滚",
+            reset=sorted(plan.reset_nodes),
             new_gen=plan.new_gen,
         )
         record["updated_at"] = datetime.now(tz=UTC).isoformat()
@@ -3593,11 +3806,15 @@ class GraphDriver:
         self._finish_batch_accounting(record, actions)
         return True
 
-    def _fail_restore_op_on_action_failure(self, note: WorkspaceActionFailed) -> None:
-        """回滚链上的动作失败置操作失败：按链内动作号/节点精确对账。"""
+    def _fail_restore_op_on_action_failure(self, note: WorkspaceActionFailed) -> bool:
+        """回滚链上的动作失败置操作失败：按链内动作号/节点精确核对。
+
+        返回是否有链认领该失败（暂停期据此决定消费还是滞留回执）。
+        """
         node_id = ""
         if note.context and note.context.startswith("node="):
             node_id = note.context.removeprefix("node=").split("/", 1)[0]
+        matched = False
         for record in self._state.operations().values():
             phase = record.get("phase")
             if (
@@ -3612,6 +3829,7 @@ class GraphDriver:
                     if op_id == note.client_op_id
                 )
                 self._fail_operation(record, f"废弃动作失败（{target_node}）: {note.error}")
+                matched = True
             elif (
                 record.get("kind") == "rollback_nodes"
                 and phase == _OP_RETRACTING
@@ -3619,6 +3837,7 @@ class GraphDriver:
                 and note.client_op_id == record.get("retract_op_id")
             ):
                 self._fail_operation(record, f"集成线回退失败: {note.error}")
+                matched = True
             elif (
                 record.get("kind") == "rollback_nodes"
                 and phase == _OP_REBUILDING
@@ -3627,6 +3846,7 @@ class GraphDriver:
                 and node_id in (str(t.get("node_id")) for t in record.get("targets") or [])
             ):
                 self._fail_operation(record, f"重建工作区失败: {note.error}")
+                matched = True
             elif (
                 phase == _OP_ABANDONING
                 and record.get("kind") == "rollback_node"
@@ -3634,6 +3854,7 @@ class GraphDriver:
                 and note.client_op_id == record.get("abandon_op_id")
             ):
                 self._fail_operation(record, f"废弃动作失败: {note.error}")
+                matched = True
             elif (
                 phase == _OP_REBUILDING
                 and record.get("kind") != "rollback_nodes"
@@ -3641,12 +3862,14 @@ class GraphDriver:
                 and record.get("node_id") == node_id
             ):
                 self._fail_operation(record, f"重建工作区失败: {note.error}")
+                matched = True
             elif (
                 phase == _OP_RESTORING
                 and note.action == "RestoreScope"
                 and note.client_op_id == record.get("restore_op_id")
             ):
                 self._fail_operation(record, f"组检查点恢复失败: {note.error}")
+                matched = True
             elif (
                 record.get("kind") == "rollback_integrated"
                 and phase == _OP_RETRACTING
@@ -3654,12 +3877,15 @@ class GraphDriver:
                 and note.client_op_id == record.get("retract_op_id")
             ):
                 self._fail_operation(record, f"集成线回退失败: {note.error}")
+                matched = True
             elif (
                 phase == _OP_BINDING
                 and note.action == "RestoreCommitted"
                 and note.client_op_id == record.get("operation_id")
             ):
                 self._fail_operation(record, f"恢复会话绑定失败: {note.error}")
+                matched = True
+        return matched
 
     # ── 子代理回滚异步确认链 ────────────────────────────────────
 
@@ -4257,7 +4483,12 @@ class GraphDriver:
         failure_reason: str | None = None,
         verify: dict[str, Any] | None = None,
     ) -> None:
-        """节点尝试档案事件动作（run_events 回放面）。"""
+        """节点尝试档案事件动作（run_events 回放面）。
+
+        运行中事件携带本代 scope_start 检查点引用（traceback 开启且已建区）：
+        外部控制方据此定位「本次尝试开始前」的现场，引用可直接作回滚请求
+        的 checkpoint_id。
+        """
         info = self._state.snapshot()["nodes"].get(node_id, {})
         payload = {
             "graph_id": self._graph_id,
@@ -4274,6 +4505,8 @@ class GraphDriver:
             "verify_reason": (verify or {}).get("verify_reason"),
             "gen": info.get("gen", 0),
         }
+        if status == "running" and (checkpoint := self._state.node_scope_start_checkpoint(node_id)):
+            payload["checkpoint"] = checkpoint
         # 节点累计超时时限（配置了才透传；watchdog 据此建账）
         timeout_seconds = self._node_timeout(node_id)
         if timeout_seconds is not None:

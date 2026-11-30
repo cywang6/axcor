@@ -485,7 +485,8 @@ class WorkspaceManager:
             raise WorkspaceManagerError("撤回目标集含重复作用域（非法输入）")
         canonical = sorted([target.scope_id, target.base_commit] for target in targets)
         existing = await self._oplog.get(client_op_id)
-        if existing is not None:
+        if existing is not None and existing.phase is not OperationPhase.ABANDONED:
+            # 已放弃的意图未生效：同号同参重开为新尝试，不按缓存回执
             return self._retract_cached_or_reject(
                 existing,
                 canonical_targets=canonical,
@@ -536,12 +537,18 @@ class WorkspaceManager:
                     "preserved": [step.scope_id for step in plan.preserved],
                 },
             )
-            new_head = await self._coordinator.retract_line_to(
-                target_commit=retract_commit,
-                replay=plan.preserved,
-                merge_pathspecs=self._manifest.git_diff_restriction_specs(),
-                client_op_id=client_op_id,
-            )
+            try:
+                new_head = await self._coordinator.retract_line_to(
+                    target_commit=retract_commit,
+                    replay=plan.preserved,
+                    merge_pathspecs=self._manifest.git_diff_restriction_specs(),
+                    client_op_id=client_op_id,
+                )
+            except Exception:
+                # 新线只在对象库内构造、引用未动：意图当场放弃，同操作号可重试；
+                # 留着 prepared 意图会让重试被「未完成」挡到下次深度恢复
+                await self._oplog.abandon(client_op_id)
+                raise
             await self._oplog.record_new_head(client_op_id, new_head)
             await self._coordinator.advance_root_checkout(new_head)
             # 根代次只随线动：线未动（目标集全为空集成）时不推进，

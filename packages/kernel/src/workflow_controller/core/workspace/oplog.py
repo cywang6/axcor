@@ -154,6 +154,15 @@ class SagaOplog:
             )
             if not parameters_match:
                 raise OplogError(f"操作号重复登记且参数不一致：{client_op_id}")
+            if existing.phase is OperationPhase.ABANDONED:
+                # 放弃过的意图按定义未生效：同号同参重开为新尝试
+                return self._replace_operation(
+                    existing,
+                    phase=OperationPhase.PREPARED,
+                    actual_new_head=None,
+                    result=None,
+                    created_at=_now_iso(),
+                )
             return existing
         now = _now_iso()
         operation = SagaOperation(

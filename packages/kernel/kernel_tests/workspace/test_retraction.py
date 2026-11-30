@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from workflow_controller.core.workspace.actions import ScopeIntegrated
+from workflow_controller.core.workspace.integration import IntegrationCoordinatorError
 from workflow_controller.core.workspace.manager import RetractTarget, WorkspaceManagerError
 from workflow_controller.core.workspace.repository import ROOT_INTEGRATION_REF
 from workflow_controller.core.workspace.scope_tree import ScopeState, ScopeTreeError
@@ -599,3 +600,53 @@ async def test_retraction_rejects_scope_with_unparsed_line_changes(tmp_path: Pat
                 expected_root_epoch=1,
                 client_op_id=client_op_id,
             )
+
+
+async def test_retraction_replay_conflict_rejects_with_zero_change_and_frees_intent(
+    tmp_path: Path,
+) -> None:
+    """保留者建区基线早于回退点：重放冲突按零改动拒绝、意图当场放弃、同号可重试。
+
+    z 把某行 foo→baz；a（回滚目标）基线含 z，把该行改回 foo；b（保留者）
+    基线早于 z，把该行 foo→qux——b 集成时三方基为 foo、线上为 foo，干净；
+    回滚 a 后重放 b，三方基 foo、线上 baz、b 为 qux，冲突。把 b 一并纳入
+    目标即可成功（回退点前移、b 随之失效不再重放）。
+    """
+    site = _LineageSite(tmp_path)
+    (site.root / "design" / "f.md").write_text("foo\n", encoding="utf-8")
+    await site.orchestrator.bootstrap_root()
+    ws_b = await site.prepare("node-b")
+    ws_z = await site.prepare("node-z")
+    (ws_z / "design" / "f.md").write_text("baz\n", encoding="utf-8")
+    await site.integrate("node-z")
+    ws_a = await site.prepare("node-a")  # 基线含 z 的集成
+    (ws_a / "design" / "f.md").write_text("foo\n", encoding="utf-8")
+    await site.integrate("node-a")
+    (ws_b / "design" / "f.md").write_text("qux\n", encoding="utf-8")
+    await site.integrate("node-b")
+    assert (site.root / "design" / "f.md").read_text(encoding="utf-8") == "qux\n"
+
+    head_before, tree_before, ledger_before = await _zero_change_facts(site)
+    with pytest.raises(IntegrationCoordinatorError, match="保留者重放出现合并冲突：node-b") as ei:
+        await site.retract_a(client_op_id="retract-conflict")
+    assert "构造上不应发生" not in str(ei.value)
+    assert "design/f.md" in str(ei.value)
+    # 零改动：线头、根工作树、作用域记录与根代次全部不变；意图已放弃、同号可重试
+    assert await _zero_change_facts(site) == (head_before, tree_before, ledger_before)
+    pending = await site.manager._oplog.pending_operations()
+    assert pending == []
+    with pytest.raises(IntegrationCoordinatorError, match="合并冲突"):
+        await site.retract_a(client_op_id="retract-conflict")
+
+    # 出路：把冲突的保留者一并纳入目标——回退点前移到 b 的基线，b 失效不重放
+    result = await site.manager.retract_integration_line(
+        targets=(
+            RetractTarget(scope_id="node-a", base_commit=site.bases["node-a"]),
+            RetractTarget(scope_id="node-b", base_commit=site.bases["node-b"]),
+        ),
+        expected_root_epoch=1,
+        client_op_id="retract-both",
+    )
+    assert {scope for scope, _epoch in result.invalidated} == {"node-a", "node-b"}
+    assert result.preserved == ("node-z",)
+    assert (site.root / "design" / "f.md").read_text(encoding="utf-8") == "baz\n"

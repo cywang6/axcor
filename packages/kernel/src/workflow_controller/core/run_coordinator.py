@@ -211,6 +211,22 @@ _FINAL_PROJECTION_TIMEOUT_S = (
     10.0  # 收尾投影档：与代办快照同界（宽于投影短超时、紧于 decide 守护），不因卡死驱动拖住任务退出
 )
 _DECIDE_POOL_PER_FORMAT = 2  # 每 format 分片的 decide 线程池 worker 数
+# 暂停轮维护 decide 交给驱动的回滚链回执：其余通知（成员事件、建区/集成等
+# 生命周期回执）滞留 FIFO 到 resume 后一并进 decide
+_ROLLBACK_RECEIPTS = (ScopeAbandoned, IntegrationLineRetracted, WorkspaceActionFailed)
+# 暂停轮直接派发的动作：回滚链动作与会话停止、事件、持久化；建区、出生等
+# 其余动作挂起到 resume 后补放
+_PAUSED_ROUND_ACTIONS = (
+    AbandonScope,
+    RestoreScope,
+    RetractIntegrationLine,
+    RestoreCommitted,
+    AwaitSessions,
+    DiscardSession,
+    CancelTimer,
+    EmitEvent,
+    PersistDriverState,
+)
 _FROZEN_ENTRY_MARKER = (
     ".workflow-controller-entry"  # 冻结面入口清单文件名（内容 = 入口程序文件名一行）
 )
@@ -422,6 +438,12 @@ class RunRuntime:
     driver_calls: set[Future[Any]] = field(
         default_factory=set
     )  # 在途池提交（线程退出即完成；关停代办路径的单写者依据）
+    # 暂停轮维护 decide 待跑：进入暂停态（含重启恢复到暂停态）时置位，
+    # 让崩溃前登记的回滚链在恢复后继续推进，跑过一轮即清
+    rollback_maintenance_due: bool = False
+    # 驱动已确认暂停语境（PAUSED 控制已送达，或重启恢复时工厂已按持久化状态恢复）：
+    # 维护 decide 只在确认后运行，否则驱动会按运行态调度
+    pause_acknowledged: bool = False
 
 
 class _GroupControlEngine:
@@ -2211,12 +2233,17 @@ class RunCoordinator:
                 terminal_pending = bool(carried) or any(
                     isinstance(n, ControlNotification) and n.is_terminal() for n in rt.notifications
                 )
+                prev_state = state
                 state = next_loop_state(
                     state,
                     user_paused=self._user_paused(rt),
                     terminal=terminal_pending,
                 )
                 if state is LoopState.PAUSED:
+                    if prev_state is not LoopState.PAUSED:
+                        # 进入暂停态：崩溃前登记的回滚链（恢复已退回登记态）
+                        # 与暂停前未完成的链都由首个暂停轮的维护 decide 推进
+                        rt.rollback_maintenance_due = True
                     # 暂停期排空控制通知与应答请求；成员事件滞留 FIFO，恢复后一并
                     # 进 decide。应答通道不属 decide 冻结面——投影等只读请求被一并
                     # 冻结会把 /state 饿到超时，降级读到快照形状而非投影形状
@@ -2254,11 +2281,15 @@ class RunCoordinator:
                     self._runtimes.pop(rt.run_id, None)
 
     async def _resync_pause_from_ledger(self, rt: RunRuntime) -> None:
-        """拉起时按存储的暂停记录恢复状态（组控已同步过则让位不覆盖）。"""
+        """拉起时按存储的暂停记录恢复状态（组控已同步过则让位不覆盖）。
+
+        恢复到暂停档时驱动已由工厂按持久化状态恢复暂停语境，维护 decide 可直接运行。
+        """
         ledger = await self._run_store.get(rt.run_id)
         if not rt.pause_synced:
             rt.paused = ledger.status == RunStatus.PAUSED
             rt.pause_reason = ledger.pause_reason
+            rt.pause_acknowledged = rt.paused
 
     async def _finish_terminal_round(self, rt: RunRuntime) -> LoopState:
         """终态收尾轮：最终快照/投影落盘后交 DRAINING（迁移表送 EXITED）。"""
@@ -2268,19 +2299,63 @@ class RunCoordinator:
         return LoopState.DRAINING
 
     async def _run_paused_round(self, rt: RunRuntime) -> list[ControlNotification]:
-        """暂停轮：排空控制/应答/宿主服务请求、落快照；返回待携带入主路径收尾的终态控制。"""
+        """暂停轮：排空控制/应答/宿主服务请求、维护 decide、落快照；返回待携带入主路径收尾的终态控制。
+
+        维护 decide 让节点回滚链在暂停期推进（登记态发动作、回执落账），
+        Run 保持暂停直到外部 resume。触发源有三：应答通道里有操作改变了
+        驱动状态（如登记回滚）、回滚链回执到达、进入暂停态（含重启恢复到
+        暂停态时崩溃前登记的链）。只在驱动已确认暂停语境后运行（置档与
+        PAUSED 控制送达之间有窗口，未确认时驱动会按运行态调度）；维护期
+        间被 resume 则不再跑，交给主路径的完整 decide。
+        """
         ctrls, ops, barriers, results = self._drain_controls(rt)
         for c in ctrls:
             await self._call_control(rt, c)
-        await self._serve_ops(rt, ops)
+            if c.kind is ControlKind.PAUSED:
+                rt.pause_acknowledged = True
+            elif c.kind is ControlKind.RESUMED:
+                rt.pause_acknowledged = False
+        changed = await self._serve_ops(rt, ops)
         await self._serve_dispatch_barriers(rt, barriers)
         await self._serve_subagent_results(rt, results)
+        due = rt.rollback_maintenance_due or changed
+        if not due:
+            due = any(isinstance(n, _ROLLBACK_RECEIPTS) for n in rt.notifications)
+        rt.rollback_maintenance_due = due
+        if due and rt.pause_acknowledged and self._user_paused(rt):
+            rt.rollback_maintenance_due = False
+            await self._run_paused_maintenance(rt, self._drain_rollback_receipts(rt))
         await self._persist_snapshot(rt)
         carried = [c for c in ctrls if c.is_terminal()]
         if not carried:
             await rt.wake.wait()
             rt.wake.clear()
         return carried
+
+    async def _run_paused_maintenance(
+        self, rt: RunRuntime, receipts: list[RunNotification]
+    ) -> None:
+        """暂停轮的维护 decide：回滚链动作与事件直接派发，其余动作挂起到 resume。"""
+        actions = await self._decide(rt, receipts)
+        for act in actions:
+            if isinstance(act, _PAUSED_ROUND_ACTIONS):
+                await self._dispatch(rt, act)
+            else:
+                self._admission.defer(rt, act)
+
+    @staticmethod
+    def _drain_rollback_receipts(rt: RunRuntime) -> list[RunNotification]:
+        """取走回滚链回执（保序），其余通知保序滞留 FIFO。"""
+        receipts: list[RunNotification] = []
+        rest: deque[RunNotification] = deque()
+        while rt.notifications:
+            note = rt.notifications.popleft()
+            if isinstance(note, _ROLLBACK_RECEIPTS):
+                receipts.append(note)
+            else:
+                rest.append(note)
+        rt.notifications.extend(rest)
+        return receipts
 
     async def _drain_round_notifications(
         self, rt: RunRuntime
@@ -2373,21 +2448,25 @@ class RunCoordinator:
                 continue  # 出生类不在控制反应里派发（冻结窗语义由派发点把关）
             await self._dispatch(rt, act)
 
-    async def _serve_ops(self, rt: RunRuntime, ops: list[OpRequest]) -> None:
+    async def _serve_ops(self, rt: RunRuntime, ops: list[OpRequest]) -> bool:
         """消费 OpRequest：run 任务内调驱动方法并回填 Future（异常转应答错误）。
 
         操作异常只回错误应答、不中毒 run——操作是外部请求（如未知 op 名），
         不构成驱动失效；中毒语义留给 decide/snapshot 这类决策面失败。
+        返回是否有操作改变了驱动状态（暂停轮据此触发维护 decide）。
         """
+        changed = False
         for op in ops:
             try:
-                result = await self._execute_op(rt, op)
+                result, op_changed = await self._execute_op(rt, op)
             except _DriverError:
                 self._settle_op_reply(op, RuntimeError(f"驱动 {rt.format} 不可用"))
             except Exception as e:
                 self._settle_op_reply(op, e)
             else:
                 self._settle_op_reply(op, result)
+                changed = changed or op_changed
+        return changed
 
     async def _serve_dispatch_barriers(
         self, rt: RunRuntime, requests: list[DispatchBarrierRequest]
@@ -2622,13 +2701,16 @@ class RunCoordinator:
                 context=req.context,
             )
 
-    async def _execute_op(self, rt: RunRuntime, op: OpRequest) -> Any:
-        """单个操作的执行体：projection / world op / 普通 op 三分支。"""
+    async def _execute_op(self, rt: RunRuntime, op: OpRequest) -> tuple[Any, bool]:
+        """单个操作的执行体：projection / world op / 普通 op 三分支。
+
+        返回 (应答, 是否改变了驱动状态)；无 world 面的驱动按未改变计。
+        """
         if op.op == "__projection__":
-            return await self._call_driver_soft(rt, "projection")
+            return await self._call_driver_soft(rt, "projection"), False
         world_handler = getattr(rt.driver, "handle_world_op", None)
         if not callable(world_handler):
-            return await self._call_driver_soft(rt, "handle_op", op.op, dict(op.args))
+            return await self._call_driver_soft(rt, "handle_op", op.op, dict(op.args)), False
         result, changed, events = await self._call_driver_soft(
             rt,
             "handle_world_op",
@@ -2639,7 +2721,7 @@ class RunCoordinator:
         if changed:
             await self._persist_snapshot(rt)
         await self._dispatch_op_events(rt, events)
-        return result
+        return result, changed
 
     async def _dispatch_op_events(self, rt: RunRuntime, events: list[RunAction]) -> None:
         """应答通道只派发事件与定时器回收，不借读路径出生成员。"""
