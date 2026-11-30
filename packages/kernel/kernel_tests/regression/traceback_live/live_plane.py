@@ -392,7 +392,9 @@ def trace_host_hooks(
     barrier = orchestrator._handle_dispatch_barrier
     settle = orchestrator._handle_subagent_result
 
-    async def traced_barrier(session_id: str, data: dict[str, Any], *, kind: str) -> Any:
+    async def traced_barrier(
+        session_id: str, data: dict[str, Any], *, runtime: str, kind: str
+    ) -> Any:
         """记下屏障到场的时刻、工具调用号与子代理来源标识后转交原入口。"""
         trace.barriers.append(
             {
@@ -404,7 +406,7 @@ def trace_host_hooks(
                 "parent_tool_use_id": data.get("parent_tool_use_id") or "",
             }
         )
-        return await barrier(session_id, data, kind=kind)
+        return await barrier(session_id, data, runtime=runtime, kind=kind)
 
     async def traced_settle(session_id: str, data: dict[str, Any]) -> None:
         """记下收尾的开始与结束时刻，中间可注入等待。"""

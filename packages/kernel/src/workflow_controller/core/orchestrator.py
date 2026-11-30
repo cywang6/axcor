@@ -679,19 +679,16 @@ class Orchestrator:
         session_id: str,
         data: dict[str, Any],
         *,
+        runtime: str,
         kind: str,
     ) -> BarrierOutcome:
         """屏障回调入口：单会话树优先（宿主自任确认方），否则转 run 平面端口。
 
-        kind 只收关键字：驱动按 ``(session_id, data)`` 位置调用，类别由接线处绑定。
+        kind 与 runtime 只收关键字：驱动按 ``(session_id, data)`` 位置调用，两者由
+        接线处绑定；runtime 是接线时按会话配置解析好的生效 runtime，能力矩阵按它查。
         """
-        from workflow_controller.driver.factory import resolve_runtime
-
         session = self.pool.get(session_id)
-        runtime = ""
-        if session is not None:
-            runtime = resolve_runtime(session.config.runtime or self.config.runtime)
-        # 子代理来源随载荷透传：宿主据此决定是否进父作用域的组仲裁
+        # 子代理来源随 payload 透传：宿主据此决定是否进父作用域的组仲裁
         origin = {
             "parent_tool_use_id": str(data.get("parent_tool_use_id") or ""),
             "agent_id": str(data.get("agent_id") or ""),
@@ -738,11 +735,12 @@ class Orchestrator:
         session = self.pool.get(mig_session_id)
         from workflow_controller.driver.factory import resolve_runtime
 
+        # 会话生效的 runtime 在接线时解析一次，屏障回调随之绑定（能力矩阵按它查）
+        barrier_runtime = ""
+        if session is not None:
+            barrier_runtime = resolve_runtime(session.config.runtime or self.config.runtime)
         runtime_hook_config_valid: Callable[[], bool] | None = None
-        session_uses_codex_hooks = (
-            session is not None
-            and resolve_runtime(session.config.runtime or self.config.runtime) == "codex_cli"
-        )
+        session_uses_codex_hooks = session is not None and barrier_runtime == "codex_cli"
         hook_active = self.config.hook_server.enabled and self.hook_server_active
         if session is not None and session_uses_codex_hooks and hook_active:
             project_dir = Path(session.config.cwd or self.config.project_dir).resolve()
@@ -759,8 +757,12 @@ class Orchestrator:
         before_side_effect_tool = None
         before_subagent_dispatch = None
         if barrier_wired:
-            before_side_effect_tool = partial(self._handle_dispatch_barrier, kind="side_effect")
-            before_subagent_dispatch = partial(self._handle_dispatch_barrier, kind="dispatch")
+            before_side_effect_tool = partial(
+                self._handle_dispatch_barrier, runtime=barrier_runtime, kind="side_effect"
+            )
+            before_subagent_dispatch = partial(
+                self._handle_dispatch_barrier, runtime=barrier_runtime, kind="dispatch"
+            )
         before_subagent_result = (
             self._handle_subagent_result
             if barrier_wired or self._subagent_result_port is not None
