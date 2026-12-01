@@ -70,7 +70,11 @@ _COLUMNS = (
 
 
 class NodeClockLedger:
-    """节点累计时钟记录的读写面（建表归 run 记录库统一迁移）。"""
+    """节点累计时钟记录的读写面（建表归 run 记录库统一迁移）。
+
+    落账来自多个 worker 线程（巡检任务与总线观察者队列各自 to_thread），
+    同步面统一持可重入锁串行；close 后读写面拒绝再入，不复活连接。
+    """
 
     def __init__(self, db_path: Path) -> None:
         """只记路径不落盘：连接与表核查随首次访问发生。"""
@@ -78,10 +82,12 @@ class NodeClockLedger:
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._schema_checked = False
+        self._closed = False
 
     def close(self) -> None:
-        """释放复用连接（测试与关停释放文件级占用）。"""
+        """释放复用连接（测试与关停释放文件级占用）；此后读写面拒绝再入。"""
         with self._lock:
+            self._closed = True
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
@@ -90,87 +96,98 @@ class NodeClockLedger:
 
     async def load_all(self) -> list[NodeClock]:
         """全量读回时钟行（启动恢复用）。"""
-        return await asyncio.to_thread(self._load_all_locked)
+        return await asyncio.to_thread(self._load_all)
 
     async def save(self, clock: NodeClock, updated_at: str) -> None:
         """落一行时钟（按主键幂等覆盖）。"""
-        await asyncio.to_thread(self._save_locked, clock, updated_at)
+        await asyncio.to_thread(self._save, clock, updated_at)
 
-    # ── 同步面（锁内）──
+    # ── 同步面（worker 线程执行，锁内串行）──
 
     def _table_present(self) -> bool:
         """记录表是否已在库（建表归 run 记录库统一迁移，非本模块职责）。"""
-        conn = self._ensure_conn()
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        present = "watchdog_node_clocks" in tables
-        self._schema_checked = present
-        return present
+        with self._lock:
+            conn = self._ensure_conn()
+            tables = {
+                r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            present = "watchdog_node_clocks" in tables
+            self._schema_checked = present
+            return present
 
     def _ensure_conn(self) -> sqlite3.Connection:
-        if self._conn is None:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            self._conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA busy_timeout=5000")
-        return self._conn
+        with self._lock:
+            if self._conn is None:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                self._conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
+                self._conn.row_factory = sqlite3.Row
+                self._conn.execute("PRAGMA busy_timeout=5000")
+            return self._conn
 
     def _connect(self) -> sqlite3.Connection:
         """写路径连接：表缺失即失败（写入方必经 run 记账库初始化的库）。"""
-        if not self._schema_checked and not self._table_present():
-            raise RuntimeError(
-                f"{self.db_path}：watchdog_node_clocks 表缺失——须经 run 记录库统一迁移铺设"
-            )
-        return self._ensure_conn()
+        with self._lock:
+            if not self._schema_checked and not self._table_present():
+                raise RuntimeError(
+                    f"{self.db_path}：watchdog_node_clocks 表缺失——须经 run 记录库统一迁移铺设"
+                )
+            return self._ensure_conn()
 
-    def _load_all_locked(self) -> list[NodeClock]:
+    def _load_all(self) -> list[NodeClock]:
         """全量读回；表缺失（run 记账库尚未初始化）视为无存留行。"""
         from datetime import datetime
 
         from workflow_controller.watchdog.state import NodeClock
 
-        conn = self._ensure_conn()
-        if not self._table_present():
-            return []
-        clocks: list[NodeClock] = []
-        for row in conn.execute(f"SELECT {_COLUMNS} FROM watchdog_node_clocks"):
-            running_since = row["running_since"]
-            clocks.append(
-                NodeClock(
-                    run_id=row["run_id"],
-                    node_id=row["node_id"],
-                    gen=int(row["gen"]),
-                    threshold_seconds=int(row["threshold_seconds"]),
-                    started_at=datetime.fromisoformat(row["started_at"]),
-                    accumulated_seconds=float(row["accumulated_seconds"] or 0.0),
-                    running_since=(
-                        datetime.fromisoformat(running_since) if running_since else None
-                    ),
-                    fired=bool(row["fired"]),
-                    attempt=int(row["attempt"] or 0),
-                    session_id=row["session_id"] or "",
-                    verify_session_id=row["verify_session_id"] or "",
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("节点时钟记录已关闭")
+            conn = self._ensure_conn()
+            if not self._table_present():
+                return []
+            clocks: list[NodeClock] = []
+            for row in conn.execute(f"SELECT {_COLUMNS} FROM watchdog_node_clocks"):
+                running_since = row["running_since"]
+                clocks.append(
+                    NodeClock(
+                        run_id=row["run_id"],
+                        node_id=row["node_id"],
+                        gen=int(row["gen"]),
+                        threshold_seconds=int(row["threshold_seconds"]),
+                        started_at=datetime.fromisoformat(row["started_at"]),
+                        accumulated_seconds=float(row["accumulated_seconds"] or 0.0),
+                        running_since=(
+                            datetime.fromisoformat(running_since) if running_since else None
+                        ),
+                        fired=bool(row["fired"]),
+                        attempt=int(row["attempt"] or 0),
+                        session_id=row["session_id"] or "",
+                        verify_session_id=row["verify_session_id"] or "",
+                    )
                 )
-            )
-        return clocks
+            return clocks
 
-    def _save_locked(self, clock: NodeClock, updated_at: str) -> None:
-        conn = self._connect()
-        conn.execute(
-            "INSERT OR REPLACE INTO watchdog_node_clocks"
-            f" ({_COLUMNS}) VALUES ({', '.join('?' for _ in range(12))})",
-            (
-                clock.run_id,
-                clock.node_id,
-                clock.gen,
-                clock.threshold_seconds,
-                clock.accumulated_seconds,
-                (clock.running_since.isoformat() if clock.running_since is not None else None),
-                clock.started_at.isoformat(),
-                int(clock.fired),
-                clock.attempt,
-                clock.session_id,
-                clock.verify_session_id,
-                updated_at,
-            ),
-        )
-        conn.commit()
+    def _save(self, clock: NodeClock, updated_at: str) -> None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("节点时钟记录已关闭")
+            conn = self._connect()
+            conn.execute(
+                "INSERT OR REPLACE INTO watchdog_node_clocks"
+                f" ({_COLUMNS}) VALUES ({', '.join('?' for _ in range(12))})",
+                (
+                    clock.run_id,
+                    clock.node_id,
+                    clock.gen,
+                    clock.threshold_seconds,
+                    clock.accumulated_seconds,
+                    (clock.running_since.isoformat() if clock.running_since is not None else None),
+                    clock.started_at.isoformat(),
+                    int(clock.fired),
+                    clock.attempt,
+                    clock.session_id,
+                    clock.verify_session_id,
+                    updated_at,
+                ),
+            )
+            conn.commit()

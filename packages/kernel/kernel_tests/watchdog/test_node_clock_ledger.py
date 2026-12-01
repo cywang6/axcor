@@ -117,6 +117,40 @@ class TestSchemaMigration:
         bare.close()
 
 
+class TestLedgerConcurrency:
+    async def test_save_after_close_raises_without_reopening(self, ledger: NodeClockLedger) -> None:
+        """关停后落账拒绝再入：不复活连接（旧实现会重连并滞留文件句柄）。"""
+        ledger.close()
+        with pytest.raises(RuntimeError, match="已关闭"):
+            await ledger.save(_clock(), "t")
+
+    async def test_concurrent_saves_serialize_and_all_land(self, ledger: NodeClockLedger) -> None:
+        """多线程并发落账锁内串行：无异常、行全落、连接单一。"""
+        import threading
+
+        errors: list[BaseException] = []
+        conn_ids: set[int] = set()
+
+        def worker(i: int) -> None:
+            try:
+                ledger._save(_clock(node_id=f"n{i}"), "t")
+                if ledger._conn is not None:
+                    conn_ids.add(id(ledger._conn))
+            except BaseException as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        assert len(conn_ids) == 1
+        loaded = await ledger.load_all()
+        assert {c.node_id for c in loaded} == {f"n{i}" for i in range(8)}
+
+
 class TestLedgerRoundTrip:
     async def test_save_and_load_round_trip(self, ledger: NodeClockLedger) -> None:
         running_since = datetime.now(tz=UTC) - timedelta(seconds=10)

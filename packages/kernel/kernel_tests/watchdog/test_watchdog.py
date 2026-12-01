@@ -513,6 +513,60 @@ class TestNodeTimeout:
         assert 205 <= payload["elapsed_seconds"] < 400
 
 
+class TestNodeTimeoutRunLiveness:
+    async def test_ended_run_freezes_and_evicts_without_alert(self):
+        """run 已死（run 级终态不经总线）：时钟冻结逐出，不补发误导性告警。"""
+
+        async def run_ended(run_id: str) -> bool:
+            return run_id == "run_1"
+
+        rule, bus = _make_node_rule(run_ended=run_ended)
+        t0 = datetime.now(tz=UTC) - timedelta(seconds=70)
+        await bus.dispatch(_node_history_event("run_1", "n1", "running", when=t0))
+        await bus.dispatch(
+            _node_history_event("run_2", "n2", "running", when=t0, timeout_seconds=600)
+        )
+        await rule.sweep(datetime.now(tz=UTC))
+        assert not bus.emitted  # run_1 已死不报；run_2 存续且未到期不报
+        assert rule._clocks.keys() == {("run_2", "n2", 0)}
+
+    async def test_live_run_still_fires_with_probe(self):
+        """存续判定为活的 run 照常告警（探针不改变到期语义）。"""
+
+        async def run_ended(run_id: str) -> bool:
+            return False
+
+        rule, bus = _make_node_rule(run_ended=run_ended)
+        t0 = datetime.now(tz=UTC) - timedelta(seconds=70)
+        await bus.dispatch(_node_history_event("run_1", "n1", "running", when=t0))
+        await rule.sweep(datetime.now(tz=UTC))
+        assert len(bus.emitted) == 1
+
+    async def test_ended_run_open_segment_persisted_frozen(self, tmp_path):
+        """已死 run 的开段冻结落账后逐出（记录行与内存一致）。"""
+        from workflow_controller.core.runs import RunStore
+        from workflow_controller.watchdog.ledger import NodeClockLedger
+
+        db_path = tmp_path / "events.db"
+        await RunStore(db_path).list_runs()
+        ledger = NodeClockLedger(db_path)
+
+        async def run_ended(run_id: str) -> bool:
+            return True
+
+        rule, _ = _make_node_rule(ledger=ledger, run_ended=run_ended)
+        t0 = datetime.now(tz=UTC) - timedelta(seconds=70)
+        await rule.on_node_history(_node_history_event("run_1", "n1", "running", when=t0))
+        await rule.sweep(datetime.now(tz=UTC))
+        assert not rule._clocks
+
+        rows = await ledger.load_all()
+        assert len(rows) == 1
+        assert rows[0].running_since is None
+        assert rows[0].accumulated_seconds >= 70
+        ledger.close()
+
+
 # ── 查询面：fault.* 解码 ──────────────────────────────────────────────
 
 

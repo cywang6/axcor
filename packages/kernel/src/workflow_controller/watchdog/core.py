@@ -53,9 +53,14 @@ from workflow_controller.watchdog.state import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from workflow_controller.config.settings import WatchdogConfig
     from workflow_controller.event.event_bus import EventBus
     from workflow_controller.session.manager import SessionPool
+
+    # run 存续判定（异步谓词）：run 记录缺失或已终态即真；组合根注入
+    RunEndedProbe = Callable[[str], Awaitable[bool]]
 
 log = logging.getLogger(__name__)
 
@@ -388,7 +393,8 @@ class NodeTimeoutRule(DetectionRule):
 
     事实源是驱动 run 键事件（协调器同流总线分发）：node_history 迁移计时
     段（running 起步/续跑、终态与 stopped 冻结、更大 gen 冻结旧代），
-    graph_paused / graph 终态冻结该 run 全部时钟。时限随 node_history payload
+    graph_paused / graph 终态冻结该 run 全部时钟；run 级终态不经总线，
+    巡检经 run 存续判定回调兜底清据。时限随 node_history payload
     透传（工作流 YAML timeouts 段解析值），无时限的节点不建账。
     """
 
@@ -400,9 +406,11 @@ class NodeTimeoutRule(DetectionRule):
         bus: EventBus,
         pool: SessionPool,
         ledger: NodeClockLedger | None = None,
+        run_ended: RunEndedProbe | None = None,
     ) -> None:
         super().__init__(config, bus, pool)
         self._ledger = ledger
+        self._run_ended = run_ended
         # (run_id, node_id, gen) -> NodeClock
         self._clocks: dict[tuple[str, str, int], NodeClock] = {}
 
@@ -484,14 +492,39 @@ class NodeTimeoutRule(DetectionRule):
         await self._freeze_run(event.run_id or "", event.timestamp)
 
     async def sweep(self, now: datetime) -> None:
-        """周期巡检：开段落账（崩溃损失 ≤ 一拍）+ 到期检查。"""
+        """周期巡检：run 存续清据 + 开段落账（崩溃损失 ≤ 一拍）+ 到期检查。"""
         if not self._config.enabled:
             return
+        await self._evict_ended_runs(now)
         for clock in list(self._clocks.values()):
             if clock.running_since is None or clock.fired:
                 continue
             await self._check_clock(clock, now)
             await self._rollover(clock, now)
+
+    async def _evict_ended_runs(self, now: datetime) -> None:
+        """已死 run 的时钟整组冻结并逐出内存。
+
+        run 级终态（驱动崩溃收尾等）只落 run 账面、不经总线分发面，
+        巡检查存续兜底：不存续（记录缺失或终态）即不再报，内存键集
+        随 run 生死有界。
+        """
+        if self._run_ended is None:
+            return
+        for run_id in {clock.run_id for clock in self._clocks.values()}:
+            try:
+                ended = await self._run_ended(run_id)
+            except Exception:
+                log.exception("watchdog run liveness probe failed for %s", run_id)
+                continue
+            if not ended:
+                continue
+            for key in [k for k, c in self._clocks.items() if c.run_id == run_id]:
+                clock = self._clocks.pop(key)
+                if clock.running_since is not None:
+                    clock.accumulated_seconds = clock.elapsed_seconds_exact(now)
+                    clock.running_since = None
+                    await self._persist(clock)
 
     async def _check_clock(self, clock: NodeClock, now: datetime) -> None:
         """到期检查：只在开段（运行中）且未报过时告警（终态检查）。"""
@@ -608,10 +641,11 @@ class WatchdogCore:
         bus: EventBus,
         pool: SessionPool,
         db_path: Path | None = None,
+        run_ended: RunEndedProbe | None = None,
     ) -> None:
         self._config = config
         ledger = NodeClockLedger(db_path) if db_path is not None else None
-        self._node_rule = NodeTimeoutRule(config, bus, pool, ledger=ledger)
+        self._node_rule = NodeTimeoutRule(config, bus, pool, ledger=ledger, run_ended=run_ended)
         self._rules: list[DetectionRule] = [
             SubagentTimeoutRule(config, bus, pool),
             FileStallRule(config, bus, pool),

@@ -84,6 +84,7 @@ from workflow_controller.core.reviewer_runner import DriverReviewerRunner
 from workflow_controller.core.reviewer_service import ReviewerService
 from workflow_controller.core.runs import RunKind, RunNotFoundError, RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
+from workflow_controller.core.status_maps import TERMINAL_STATUSES
 from workflow_controller.core.subagent_tracker import SubagentTracker
 from workflow_controller.driver.hooks import (
     CodexHookConfigWriter,
@@ -220,6 +221,17 @@ class Orchestrator:
                 on_native_bound=self._on_native_bound,
             )
         return self._affiliation
+
+    async def _run_ended(self, run_id: str) -> bool:
+        """run 不存续判定（记录缺失或已终态）——watchdog 巡检清据用。
+
+        run_store 懒建纪律保持：首次判定才触账面（boot 不经此路）。
+        """
+        try:
+            record = await self.run_store.get(run_id)
+        except RunNotFoundError:
+            return True
+        return record.status in TERMINAL_STATUSES
 
     @property
     def reviewer(self) -> ReviewerService | None:
@@ -2366,6 +2378,7 @@ class Orchestrator:
             self.bus,
             self.pool,
             self.event_router.db_path,
+            run_ended=self._run_ended,
         )
         # In-flight sub-agent tracking + SUBAGENT_* event emission + precise
         # WAITING_RETRY wake (dc370e6 overlay 剥离相同手法抽出).
