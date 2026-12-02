@@ -62,7 +62,7 @@ opencode 的 poller 是独立 task，subagent stop 后 poller 可能还在推最
 | `src/workflow_controller/api/http/routes/watchdog_routes.py` | HTTP 端点：`GET /api/v1/sessions/{id}/watchdog/alerts` 查历史告警 |
 | `src/workflow_controller/config/settings.py` | `WatchdogConfig`（在 AppConfig 上） |
 | `src/workflow_controller/api/config_api.py` | `get_config_dict` / `update_config` 暴露 watchdog 字段 |
-| `src/workflow_controller/core/orchestrator.py` | `__init__` 构造 `self.watchdog`（记录锚定于守护进程库 events.db，注入 run 存续判定回调——run 账面读、巡检清据用），`start()` 里接入事件总线，`shutdown()` 停巡检 |
+| `src/workflow_controller/core/orchestrator.py` | `__init__` 构造 `self.watchdog`（记录锚定于守护进程库 events.db，注入 run 存续判定回调——读 run 记录、巡检清据用），`start()` 里接入事件总线，`shutdown()` 停巡检 |
 | `src/workflow_controller/core/run_coordinator.py` | 驱动 `EmitEvent` 动作派发时把 run 键事件同流总线分发（见 §3.7） |
 | `src/workflow_controller/api/http/mounting.py` | 内核路由域表与挂载（含告警查询路由） |
 
@@ -216,7 +216,7 @@ timeouts:
 
 **持久化**：`watchdog_node_clocks` 表住守护进程库 events.db（建表归 run 记录库统一迁移阶梯管理），读写面 `watchdog/ledger.py`。每次状态迁移与巡检拍落账；**服务重启保留已用时间**——启动加载存留行，`running_since` 非空的行视为崩溃残留、按冻结收段（开段最多损失一个巡检周期，宕机时长不计入，对齐暂停语义）；run 删除时随 run_events 一并级联清理。
 
-**run 存续巡检**：run 级终态不经总线分发面（驱动崩溃收尾只落 run 账面与一条错误码 run_events，不发 `graph_*` 事件），巡检拍先逐 run 查存续（`run_ended` 回调读 run 账面：记录缺失或已终态即不存续，对齐规则 1 巡检清 session 记录的手法），不存续 run 的时钟整组冻结落账并逐出内存——run 已死不补发误导性 `fault.node_timeout`（fault.* 上游映射为停止信号），内存键集随 run 生死有界（run 删除的 DB 级联清行有内存侧对应）。
+**run 存续巡检**：run 级终态不经总线分发面（驱动崩溃收尾只落 run 记录与一条错误码 run_events，不发 `graph_*` 事件），巡检拍先逐 run 查存续（`run_ended` 回调读 run 记录：缺失或已终态即不存续，对齐规则 1 巡检清 session 记录的手法），不存续 run 的时钟整组冻结落账并逐出内存——run 已死不补发误导性 `fault.node_timeout`（fault.* 上游映射为停止信号），内存键集随 run 生死有界（run 删除的 DB 级联清行有内存侧对应）。
 
 **记录读写并发纪律**：巡检任务与总线观察者队列两路都会经 `asyncio.to_thread` 落账，worker 线程并发进入读写面——同步面统一持单一可重入锁串行（连接惰建与关停互斥随之解决），`close` 后读写面拒绝再入（关停不再复活连接）。
 

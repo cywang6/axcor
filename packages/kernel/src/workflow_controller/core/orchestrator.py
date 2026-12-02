@@ -225,7 +225,7 @@ class Orchestrator:
     async def _run_ended(self, run_id: str) -> bool:
         """run 不存续判定（记录缺失或已终态）——watchdog 巡检清据用。
 
-        run_store 懒建纪律保持：首次判定才触账面（boot 不经此路）。
+        run_store 懒建纪律保持：首次判定才触发懒建（boot 不经此路）。
         """
         try:
             record = await self.run_store.get(run_id)

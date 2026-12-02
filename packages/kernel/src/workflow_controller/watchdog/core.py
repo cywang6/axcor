@@ -394,7 +394,7 @@ class NodeTimeoutRule(DetectionRule):
     事实源是驱动 run 键事件（协调器同流总线分发）：node_history 迁移计时
     段（running 起步/续跑、终态与 stopped 冻结、更大 gen 冻结旧代），
     graph_paused / graph 终态冻结该 run 全部时钟；run 级终态不经总线，
-    巡检经 run 存续判定回调兜底清据。时限随 node_history payload
+    巡检靠 run 存续判定回调清据。时限随 node_history payload
     透传（工作流 YAML timeouts 段解析值），无时限的节点不建账。
     """
 
@@ -505,8 +505,8 @@ class NodeTimeoutRule(DetectionRule):
     async def _evict_ended_runs(self, now: datetime) -> None:
         """已死 run 的时钟整组冻结并逐出内存。
 
-        run 级终态（驱动崩溃收尾等）只落 run 账面、不经总线分发面，
-        巡检查存续兜底：不存续（记录缺失或终态）即不再报，内存键集
+        run 级终态（驱动崩溃收尾等）只落 run 记录、不经总线分发面，
+        巡检先查存续：不存续（记录缺失或终态）即不再报，内存键集
         随 run 生死有界。
         """
         if self._run_ended is None:
