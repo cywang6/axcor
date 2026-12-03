@@ -155,6 +155,7 @@ def _remove_path(target: Path) -> None:
 
 def _copy_entry(source: Path, target: Path) -> None:
     """把托管终态的一条文件态写入原目录（copy2 保留权限位，链接重建）。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
     if source.is_symlink():
         if _present(target):
             _remove_path(target)
@@ -164,7 +165,6 @@ def _copy_entry(source: Path, target: Path) -> None:
         shutil.rmtree(target)
     elif _present(target):
         target.unlink()
-    target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
 
 

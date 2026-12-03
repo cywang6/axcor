@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import pytest
@@ -230,6 +231,22 @@ async def test_terminal_sync_new_symlink_in_terminal(tmp_path):
     assert "design/link.md" in report.applied
     assert (root / "design" / "link.md").is_symlink()
     assert (root / "design" / "link.md").read_text(encoding="utf-8") == "t\n"
+
+
+async def test_terminal_sync_new_symlink_with_missing_parent_dir(tmp_path):
+    """终态新增嵌套符号链接且原目录无父目录：补建父目录后按链接写回，不因缺目录崩溃。"""
+    root, repository, manager = build_workspace(tmp_path)
+    await _prepare_writer(manager)
+    writer = _writer_dir(root)
+    (writer / "vendor").mkdir(parents=True)
+    (writer / "vendor" / "lib.so").symlink_to("/usr/lib/libfoo.so")
+
+    report = await _sync(root, repository, manager._manifest)
+
+    assert not report.refused
+    assert report.applied == ("vendor/lib.so",)
+    assert (root / "vendor" / "lib.so").is_symlink()
+    assert os.readlink(root / "vendor" / "lib.so") == "/usr/lib/libfoo.so"
 
 
 async def test_terminal_sync_no_change_is_noop(tmp_path):
