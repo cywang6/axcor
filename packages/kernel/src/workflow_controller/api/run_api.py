@@ -499,6 +499,28 @@ class RunAPI:
         except RunNotFoundError as e:
             raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
 
+    # ── 单会话工作区查询与残留清理面（HTTP 路由住控制台发行包）──
+
+    async def get_session_live_view(
+        self, session_id: str, path: str | None = None
+    ) -> dict[str, Any]:
+        """单会话托管工作区的只读实时视图（目录树或单文件内容）。"""
+        try:
+            return await self._coord.get_session_live_view(session_id, path)
+        except LookupError as e:
+            raise RunApiSessionNotFoundError(str(e)) from e
+
+    async def list_session_workspace_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
+        """单会话树的检查点查询。"""
+        try:
+            return await self._coord.list_session_workspace_checkpoints(session_id)
+        except LookupError as e:
+            raise RunApiSessionNotFoundError(str(e)) from e
+
+    async def reap_workspace_residue(self) -> dict[str, Any]:
+        """显式触发一轮工作区残留清理（崩溃残留树与过期记录行）。"""
+        return await self._coord.reap_workspace_residue()
+
     async def reload_run_definition(
         self, run_id: str, program_path: str | Path | None = None
     ) -> dict[str, Any]:
