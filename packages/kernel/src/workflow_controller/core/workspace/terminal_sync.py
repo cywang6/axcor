@@ -16,8 +16,9 @@
 
 基线参照是启动时导入的 seed 快照（全量不可变）：原目录与基线一致时
 同步完整终态——seed 内文件被托管终态删除则原目录同删；基线之外的用
-户新增不触碰，与终态同路径的用户新增按冲突停止覆盖；原目录基线内文
-件被外部改过即停止覆盖、按路径报告冲突并保留托管终态（CAS 语义）。
+户新增不触碰，与终态同路径、或任一祖先目录位被非目录盘上事实占用的
+用户新增按冲突停止覆盖；原目录基线内文件被外部改过即停止覆盖、按路
+径报告冲突并保留托管终态（CAS 语义）。
 同步只应用 seed→终态的差异（merge 路径加随检查点的自建路径），不整
 目录拷贝；原目录 ``.git``、保留路径与托管目录自身不参与。
 """
@@ -132,6 +133,18 @@ def _present(target: Path) -> bool:
     return target.exists() or target.is_symlink()
 
 
+def _ancestor_occupied(path: str, original_dir: Path) -> bool:
+    """基线外新增路径的任一祖先目录位被非目录盘上事实占用（含指向目录的
+    符号链接——写回会穿透到链接目标，同样按占用论）。
+    """
+    current = original_dir
+    for part in path.split("/")[:-1]:
+        current = current / part
+        if current.is_symlink() or (current.exists() and not current.is_dir()):
+            return True
+    return False
+
+
 def _remove_path(target: Path) -> None:
     """删除原目录侧一条路径（文件/符号链接/目录均可）。"""
     if target.is_symlink() or (target.exists() and not target.is_dir()):
@@ -162,7 +175,8 @@ def _collect_conflicts(
     manifest: WorkspaceManifest,
 ) -> list[str]:
     """同步面路径的外部变化核对：基线内改过/删除/类型漂移，基线外与终态
-    同路径的用户新增（文件/目录/符号链接均算盘上事实）都算冲突。
+    同路径或祖先目录位被占用的用户新增（文件/目录/符号链接均算盘上事实）
+    都算冲突。
     """
     conflicts: list[str] = []
     for path, seed_sha in seed.items():
@@ -174,7 +188,7 @@ def _collect_conflicts(
     for path in final:
         if path in seed or not _sync_scoped(path, manifest):
             continue
-        if _present(original_dir / path):
+        if _present(original_dir / path) or _ancestor_occupied(path, original_dir):
             conflicts.append(path)
     return sorted(set(conflicts))
 
@@ -187,7 +201,7 @@ def _plan_and_apply(
     workspace_dir: Path,
     manifest: WorkspaceManifest,
 ) -> TerminalSyncReport:
-    """先全量核对（基线 CAS + 终态侧新增路径的盘上事实），干净再应用差异。"""
+    """先全量核对（基线 CAS + 终态侧新增路径及其祖先的盘上事实），干净再应用差异。"""
     conflicts = _collect_conflicts(seed, final, original_dir, manifest)
     if conflicts:
         return TerminalSyncReport(conflict_paths=tuple(conflicts))

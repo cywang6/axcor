@@ -120,6 +120,34 @@ async def test_terminal_sync_user_content_at_terminal_new_path_is_conflict(tmp_p
     assert (writer / "out.txt").read_text(encoding="utf-8") == "terminal\n"
 
 
+async def test_terminal_sync_occupied_ancestor_of_new_path_is_conflict(tmp_path):
+    """终态新增路径的祖先目录位被用户占用（文件/指向别处的符号链接）：
+    按冲突拒绝，不在应用阶段崩溃或穿透符号链接写回。
+    """
+    root, repository, manager = build_workspace(tmp_path)
+    await _prepare_writer(manager)
+    writer = _writer_dir(root)
+    (writer / "docs").mkdir(parents=True)
+    (writer / "docs" / "readme.md").write_text("terminal\n", encoding="utf-8")
+    (writer / "guides").mkdir(parents=True)
+    (writer / "guides" / "readme.md").write_text("terminal\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    # 祖先是用户文件与用户符号链接（指向原目录之外的目录）
+    (root / "docs").write_text("user\n", encoding="utf-8")
+    (root / "guides").symlink_to(elsewhere)
+
+    report = await _sync(root, repository, manager._manifest)
+
+    assert report.refused
+    assert report.conflict_paths == ("docs/readme.md", "guides/readme.md")
+    assert report.applied == () and report.removed == ()
+    assert (root / "docs").read_text(encoding="utf-8") == "user\n"
+    assert (root / "guides").is_symlink()
+    assert not (elsewhere / "readme.md").exists()
+    assert (writer / "docs" / "readme.md").read_text(encoding="utf-8") == "terminal\n"
+
+
 async def test_terminal_sync_stops_on_external_change(tmp_path):
     """外部变化：停止覆盖、按路径报告冲突、原目录保留用户版本。"""
     root, repository, manager = build_workspace(tmp_path)
