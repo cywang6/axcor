@@ -1103,13 +1103,20 @@ async def _start_run_until_scopes(
     work_root: Path,
     scope_ids: set[str],
 ) -> tuple[BridgeHarness, str]:
-    """按计划建区，等指定节点作用域建成后返回装配与 run_id（run 仍在运行）。"""
+    """按计划建区，等指定节点作用域建成且各闸门回到运行后返回装配与 run_id（run 仍在运行）。
+
+    子作用域行在父闸门静止段内落账，行可见不等于建区收尾；闸门状态是进程内
+    瞬态，重建树一律归运行，调用方的重建前后逐字段比对只有在静止段退出后
+    采样才成立。
+    """
     h = BridgeHarness(tmp_path, plan)
     run_id = await h.start(work_dir=work_root)
     deadline = asyncio.get_running_loop().time() + 30.0
     while asyncio.get_running_loop().time() < deadline:
-        scopes = {s["scope_id"] for s in await h.coord.list_run_scopes(run_id)}
-        if scope_ids <= scopes:
+        rows = await h.coord.list_run_scopes(run_id)
+        if scope_ids <= {s["scope_id"] for s in rows} and all(
+            s["gate_state"] == "running" for s in rows
+        ):
             return h, run_id
         await asyncio.sleep(0.02)
     raise AssertionError("节点作用域未在限期内建立")
