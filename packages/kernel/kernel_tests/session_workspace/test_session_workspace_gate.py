@@ -158,6 +158,8 @@ async def test_traced_session_runs_in_managed_workspace_and_syncs_on_stop(
         assert (project / "a.txt").read_text(encoding="utf-8") == "terminal\n"
         assert not (project / ".workflow-controller" / "scopes" / session.id).exists()
         assert (await orch.get_session_live_view(session.id))["state"] == "synced"
+        # 收尾后 cwd 还原原目录：关闭 traceback 再激活不会落在已回收的托管路径
+        assert Path(session.config.cwd) == project
     finally:
         await orch.shutdown()
 
@@ -173,5 +175,64 @@ async def test_untraced_session_keeps_original_cwd(tmp_path, base_config, monkey
 
         assert Path(session.config.cwd) == project
         assert not (project / ".workflow-controller").exists()
+    finally:
+        await orch.shutdown()
+
+
+async def _start_traced_terminal_session(orch: Orchestrator, project: Path) -> Session:
+    """在原目录上激活一个开启 traceback 的会话并在托管工作区落终态内容。"""
+    session = await _start_project_session(orch, project, traceback=SessionTracebackConfig())
+    (Path(session.config.cwd) / "a.txt").write_text("terminal\n", encoding="utf-8")
+    return session
+
+
+async def test_restart_failure_stranded_terminal_finalizes_workspace(
+    tmp_path, base_config, monkeypatch
+):
+    """重启窗内停止跳过收尾；重激活失败滞留终态后窗口关闭处补收尾。"""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "a.txt").write_text("base\n", encoding="utf-8")
+    orch = Orchestrator(base_config, default_project_dir=tmp_path / "gate.db")
+    monkeypatch.setattr(orch, "_new_loop", lambda _session_id: _BlockingLoop())
+    try:
+        session = await _start_traced_terminal_session(orch, project)
+
+        async def failing_reactivate(_session, *, fresh: bool = False) -> None:
+            raise RuntimeError("重激活失败注入")
+
+        monkeypatch.setattr(orch, "_activate_session", failing_reactivate)
+        with pytest.raises(RuntimeError, match="重激活失败注入"):
+            await orch.restart_session(session.id)
+
+        assert (project / "a.txt").read_text(encoding="utf-8") == "terminal\n"
+        assert not (project / ".workflow-controller" / "scopes" / session.id).exists()
+        assert (await orch.get_session_live_view(session.id))["state"] == "synced"
+    finally:
+        await orch.shutdown()
+
+
+async def test_continue_failure_stranded_terminal_finalizes_workspace(
+    tmp_path, base_config, monkeypatch
+):
+    """续跑窗内停止跳过收尾；续跑挂起失败滞留终态后窗口关闭处补收尾。"""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "a.txt").write_text("base\n", encoding="utf-8")
+    orch = Orchestrator(base_config, default_project_dir=tmp_path / "gate.db")
+    monkeypatch.setattr(orch, "_new_loop", lambda _session_id: _BlockingLoop())
+    try:
+        session = await _start_traced_terminal_session(orch, project)
+
+        async def failing_resume(_session_id: str) -> None:
+            raise RuntimeError("续跑失败注入")
+
+        monkeypatch.setattr(orch.pool, "resume", failing_resume)
+        with pytest.raises(RuntimeError, match="续跑失败注入"):
+            await orch.continue_session(session.id)
+
+        assert (project / "a.txt").read_text(encoding="utf-8") == "terminal\n"
+        assert not (project / ".workflow-controller" / "scopes" / session.id).exists()
+        assert (await orch.get_session_live_view(session.id))["state"] == "synced"
     finally:
         await orch.shutdown()

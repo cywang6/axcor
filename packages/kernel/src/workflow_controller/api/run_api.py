@@ -37,6 +37,7 @@ from workflow_controller.core.runs import (
     RunNotFoundError,
     SessionNotInRunError,
 )
+from workflow_controller.core.session_workspace import SessionWorkspaceError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -67,6 +68,10 @@ class RunApiExportFailedError(RuntimeError):
 
 class RunApiExportRefusedError(ValueError):
     """导出形态拒绝（隐式 run / pending 无事实；路由层经同步拒绝门提前 409）。"""
+
+
+class RunApiLiveViewRefusedError(ValueError):
+    """实时视图入参拒绝（路径越界、文件超限；路由层按 4xx 映射）。"""
 
 
 # 兼容别名：N818 改名前的公共异常名，存量 import/except 仍依赖；
@@ -509,6 +514,8 @@ class RunAPI:
             return await self._coord.get_session_live_view(session_id, path)
         except LookupError as e:
             raise RunApiSessionNotFoundError(str(e)) from e
+        except SessionWorkspaceError as e:
+            raise RunApiLiveViewRefusedError(str(e)) from e
 
     async def list_session_workspace_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
         """单会话树的检查点查询。"""

@@ -16,9 +16,10 @@
 
 正常路径的树回收是确定性的（终态同步干净即整树删除、会话删除即回收），
 本清理器只兜崩溃/断电窗口：守护进程死在「树已落盘、会话已消失」的组合里。
-TTL 取 7 天——同一窗口内可深度恢复续用（按 tree-config.json 重建），闲置
-更久的残留才回收。活动集不可判定时整体跳过（fail-closed，宁可下次再清也
-不误删可恢复的树）。
+扫描根取三源并集：在池会话的原目录、树位置登记行（树落盘即登记，会话
+已消失且目录无人引用的残留靠它够到）、注入的补充根。TTL 取 7 天——同一
+窗口内可深度恢复续用（按 tree-config.json 重建），闲置更久的残留才回收。
+活动集不可判定时整体跳过（fail-closed，宁可下次再清也不误删可恢复的树）。
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 from workflow_controller.core.checkpoints import CheckpointStore
 from workflow_controller.core.session_workspace import derive_original_dir
 from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
+from workflow_controller.core.workspace.tree_registry import WorkspaceTreeRegistry
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -100,8 +103,10 @@ class WorkspaceResidueReaper:
         cutoff = time.time() - self._ttl_days * 86400
         live_ids = {session.id for session in sessions}
         report = _ReapReport()
-        for root in self._candidate_scan_roots(sessions):
+        registry_roots = await asyncio.to_thread(self._registry_roots)
+        for root in self._candidate_scan_roots(sessions, registry_roots):
             report = _merge_reports(report, await self._reap_scope_root(root, live_ids, cutoff))
+        await asyncio.to_thread(self._prune_registry_rows)
         if report.removed_trees:
             logger.info(
                 "残留清理：回收崩溃残留树 %d 棵（检查点行 %d）",
@@ -110,10 +115,39 @@ class WorkspaceResidueReaper:
             )
         return report.as_dict()
 
-    def _candidate_scan_roots(self, sessions: list[Any]) -> list[Path]:
-        """候选扫描根：各会话原目录下的 scopes 目录 + 注入的补充根。"""
+    def _registry_roots(self) -> list[Path]:
+        """登记行里的已知扫描根（读失败按空处理，不影响其余扫描根）。"""
+        try:
+            return WorkspaceTreeRegistry(self._checkpoint_db_path()).scopes_roots()
+        except sqlite3.Error:
+            logger.warning("残留清理：树位置登记行读取失败，本轮只用其余扫描根", exc_info=True)
+            return []
+
+    def _prune_registry_rows(self) -> None:
+        """树目录已不在盘上的登记行清掉（回收未及注销/外部删除的孤儿行）。"""
+        try:
+            registry = WorkspaceTreeRegistry(self._checkpoint_db_path())
+            for tree_id, scopes_root in registry.entries():
+                if not (scopes_root / tree_id).is_dir():
+                    registry.unregister(tree_id)
+        except sqlite3.Error:
+            logger.warning("残留清理：树位置登记行孤儿清理失败", exc_info=True)
+
+    def _candidate_scan_roots(
+        self, sessions: list[Any], registry_roots: list[Path] | None = None
+    ) -> list[Path]:
+        """候选扫描根：登记的树位置 + 各会话原目录下的 scopes 目录 + 注入的补充根。"""
         roots: list[Path] = []
         seen: set[str] = set()
+        injected = self._scan_roots() if self._scan_roots is not None else []
+        for scopes_dir in [
+            *(registry_roots or []),
+            *(extra / ".workflow-controller" / "scopes" for extra in injected),
+        ]:
+            key = str(scopes_dir)
+            if key not in seen and scopes_dir.is_dir():
+                seen.add(key)
+                roots.append(scopes_dir)
         for session in sessions:
             cwd = session.config.cwd
             sid = session.id
@@ -125,12 +159,7 @@ class WorkspaceResidueReaper:
             if key not in seen and scopes_dir.is_dir():
                 seen.add(key)
                 roots.append(scopes_dir)
-        for extra in self._scan_roots() if self._scan_roots is not None else []:
-            key = str(extra)
-            if key not in seen:
-                seen.add(key)
-                roots.append(extra / ".workflow-controller" / "scopes")
-        return [root for root in roots if root.is_dir()]
+        return roots
 
     async def _reap_scope_root(
         self, scopes_dir: Path, live_ids: set[str], cutoff: float
@@ -154,8 +183,16 @@ class WorkspaceResidueReaper:
                 continue
             report.removed_trees += 1
             report.removed_checkpoint_rows += await self._delete_tree_rows(sid)
+            await asyncio.to_thread(self._unregister_tree_row, sid)
             logger.info("残留清理：回收会话 %s 的残留树 %s", sid[:12], tree_dir)
         return report
+
+    def _unregister_tree_row(self, tree_id: str) -> None:
+        """回收即注销登记行（行缺失为幂等空操作）。"""
+        try:
+            WorkspaceTreeRegistry(self._checkpoint_db_path()).unregister(tree_id)
+        except sqlite3.Error:
+            logger.warning("残留清理：会话 %s 树位置登记行注销失败", tree_id[:12])
 
     async def _delete_tree_rows(self, sid: str) -> int:
         """删除残留树的检查点行与作用域记录行（树根作用域锚定，best-effort）。"""

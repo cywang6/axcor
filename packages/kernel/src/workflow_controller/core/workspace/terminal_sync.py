@@ -15,11 +15,11 @@
 """终态三方同步：会话完成后把托管终态按基线参照写回原目录。
 
 基线参照是启动时导入的 seed 快照（全量不可变）：原目录与基线一致时
-同步完整终态——seed 内文件被托管终态删除则原目录同删，基线之外的用户
-新增文件不触碰；原目录基线内文件被外部改过即停止覆盖、按路径报告冲
-突并保留托管终态（CAS 语义）。同步只应用 seed→终态的差异（merge 路
-径加随检查点的自建路径），不整目录拷贝；原目录 ``.git``、保留路径与
-托管目录自身不参与。
+同步完整终态——seed 内文件被托管终态删除则原目录同删；基线之外的用
+户新增不触碰，与终态同路径的用户新增按冲突停止覆盖；原目录基线内文
+件被外部改过即停止覆盖、按路径报告冲突并保留托管终态（CAS 语义）。
+同步只应用 seed→终态的差异（merge 路径加随检查点的自建路径），不整
+目录拷贝；原目录 ``.git``、保留路径与托管目录自身不参与。
 """
 
 from __future__ import annotations
@@ -156,15 +156,25 @@ def _copy_entry(source: Path, target: Path) -> None:
 
 
 def _collect_conflicts(
-    seed: dict[str, str], original_dir: Path, manifest: WorkspaceManifest
+    seed: dict[str, str],
+    final: dict[str, str],
+    original_dir: Path,
+    manifest: WorkspaceManifest,
 ) -> list[str]:
-    """基线内同步面路径的外部变化核对：改过/删除/类型漂移都算冲突。"""
+    """同步面路径的外部变化核对：基线内改过/删除/类型漂移，基线外与终态
+    同路径的用户新增（文件/目录/符号链接均算盘上事实）都算冲突。
+    """
     conflicts: list[str] = []
     for path, seed_sha in seed.items():
         if not _sync_scoped(path, manifest):
             continue
         target = original_dir / path
         if not _present(target) or target.is_dir() or (_entry_sha(target) or "") != seed_sha:
+            conflicts.append(path)
+    for path in final:
+        if path in seed or not _sync_scoped(path, manifest):
+            continue
+        if _present(original_dir / path):
             conflicts.append(path)
     return sorted(set(conflicts))
 
@@ -177,8 +187,8 @@ def _plan_and_apply(
     workspace_dir: Path,
     manifest: WorkspaceManifest,
 ) -> TerminalSyncReport:
-    """先全量核对基线（CAS），干净再应用差异；冲突路径即报告。"""
-    conflicts = _collect_conflicts(seed, original_dir, manifest)
+    """先全量核对（基线 CAS + 终态侧新增路径的盘上事实），干净再应用差异。"""
+    conflicts = _collect_conflicts(seed, final, original_dir, manifest)
     if conflicts:
         return TerminalSyncReport(conflict_paths=tuple(conflicts))
     applied: list[str] = []

@@ -98,6 +98,28 @@ async def test_terminal_sync_applies_modify_add_and_delete(tmp_path):
     assert (root / "user-extra.txt").read_text(encoding="utf-8") == "keep me\n"
 
 
+async def test_terminal_sync_user_content_at_terminal_new_path_is_conflict(tmp_path):
+    """终态新增路径被用户独立占用（同名目录/文件）：按冲突拒绝，不静默替换。"""
+    root, repository, manager = build_workspace(tmp_path)
+    await _prepare_writer(manager)
+    writer = _writer_dir(root)
+    (writer / "out.txt").write_text("terminal\n", encoding="utf-8")
+    (writer / "design" / "new.md").write_text("fresh\n", encoding="utf-8")
+    # 原目录在基线外独立创建了同名内容：用户目录（含数据）与用户文件
+    (root / "out.txt").mkdir()
+    (root / "out.txt" / "data.bin").write_bytes(b"\x00user")
+    (root / "design" / "new.md").write_text("user own\n", encoding="utf-8")
+
+    report = await _sync(root, repository, manager._manifest)
+
+    assert report.refused
+    assert report.conflict_paths == ("design/new.md", "out.txt")
+    assert report.applied == () and report.removed == ()
+    assert (root / "out.txt" / "data.bin").read_bytes() == b"\x00user"
+    assert (root / "design" / "new.md").read_text(encoding="utf-8") == "user own\n"
+    assert (writer / "out.txt").read_text(encoding="utf-8") == "terminal\n"
+
+
 async def test_terminal_sync_stops_on_external_change(tmp_path):
     """外部变化：停止覆盖、按路径报告冲突、原目录保留用户版本。"""
     root, repository, manager = build_workspace(tmp_path)

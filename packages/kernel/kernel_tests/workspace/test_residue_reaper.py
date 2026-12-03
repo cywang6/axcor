@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from workflow_controller.core.checkpoints import CheckpointStore
 from workflow_controller.core.workspace.residue_reaper import WorkspaceResidueReaper
 from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
+from workflow_controller.core.workspace.tree_registry import WorkspaceTreeRegistry
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -218,3 +219,38 @@ async def test_pool_unavailable_skips_entirely(tmp_path: Path) -> None:
     ).reap()
     assert report["skipped"] == "pool enumeration unavailable"
     assert tree_dir.exists()
+
+
+async def test_registry_row_reaches_tree_beyond_pool_roots(tmp_path: Path) -> None:
+    """会话已消失、目录无人引用的残留树：靠登记行枚举到并回收（含行注销）。"""
+    original = tmp_path / "proj"
+    original.mkdir()
+    sid = uuid.uuid4().hex
+    tree_dir = _make_old(_plant_tree(original, sid))
+    await _plant_tree_rows(tmp_path / "events.db", sid)
+    WorkspaceTreeRegistry(tmp_path / "events.db").register(sid, tree_dir.parent)
+
+    # 池为空、无注入根：登记行是唯一的扫描根来源
+    report = await _reaper(tmp_path, sessions=[]).reap()
+
+    assert report["removed_trees"] == 1
+    assert report["removed_checkpoint_rows"] == 3
+    assert not tree_dir.exists()
+    assert WorkspaceTreeRegistry(tmp_path / "events.db").entries() == []
+
+
+async def test_registry_orphan_row_pruned_and_live_tree_row_kept(tmp_path: Path) -> None:
+    """孤儿登记行（树目录已不在盘上）当轮清掉；盘上仍在的登记行保留。"""
+    original = tmp_path / "proj"
+    original.mkdir()
+    db_path = tmp_path / "events.db"
+    registry = WorkspaceTreeRegistry(db_path)
+    kept_tree = _plant_tree(original, uuid.uuid4().hex)  # 树龄新：不回收
+    registry.register("gone-sid", tmp_path / "nowhere" / "scopes")
+    registry.register(kept_tree.name, kept_tree.parent)
+
+    report = await _reaper(tmp_path, sessions=[]).reap()
+
+    assert report["removed_trees"] == 0
+    assert kept_tree.exists()
+    assert WorkspaceTreeRegistry(db_path).entries() == [(kept_tree.name, kept_tree.parent)]

@@ -989,6 +989,8 @@ class Orchestrator:
             await self.resume_session(session_id)
         finally:
             self._continuing_sessions.discard(session_id)
+            # 窗内跳过的收尾在此复评：续跑挂起失败不再把收尾永久挂起
+            await self._finalize_stranded_session_workspace(session_id)
 
     # ── prompt overlay registry — delegates to OverlayRegistry ─────────
     # (opencode-only; SDK/CLI get empty via DriverHooks.get_overlays.)
@@ -1015,6 +1017,8 @@ class Orchestrator:
                         session.state,
                         session.state,
                     )
+            # 窗内跳过的收尾在此复评：重激活挂起失败不再把收尾永久挂起
+            await self._finalize_stranded_session_workspace(session_id)
 
     async def inject_prompt(self, session_id: str, prompt: str) -> None:
         """成员定向注入薄原语（注入 + 手工操作留痕）。"""
@@ -1273,6 +1277,17 @@ class Orchestrator:
             await self._session_workspaces.finalize_session(session_id)
         except Exception:
             logger.exception("会话 %s 工作区终态收尾失败，托管终态保留待查", session_id)
+
+    async def _finalize_stranded_session_workspace(self, session_id: str) -> None:
+        """窗口关闭后滞留终态且无运行时任务的会话补一次收尾复评。
+
+        重激活失败（stop 之后 resume/activate 抛错）时会话停在终态且不再
+        有运行时任务触发收尾；已挂起新运行时则终局由其自身收尾，跳过。
+        """
+        task = self._loop_tasks.get(session_id)
+        if task is not None and not task.done():
+            return
+        await self._maybe_finalize_session_workspace(session_id)
 
     async def _session_workspace_enabled(self, session: Session) -> bool:
         """单会话工作区模式判定：开关在且非 run 成员（隐式归属除外）。"""

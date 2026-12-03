@@ -32,6 +32,7 @@ from workflow_controller.core.session_workspace import (
     SessionWorkspaceNotFoundError,
 )
 from workflow_controller.core.workspace.scope_tree import ScopeState
+from workflow_controller.core.workspace.tree_registry import WorkspaceTreeRegistry
 
 pytestmark = pytest.mark.asyncio
 
@@ -162,6 +163,8 @@ async def test_finalize_syncs_terminal_and_prunes_tree(tmp_path):
     assert not (h.original / "run.log").exists()
     assert (h.original / "design" / "new.md").read_text(encoding="utf-8") == "fresh\n"
     assert not h.tree_dir("sess-1").exists()
+    # 收尾结论落定：cwd 还原原目录（托管目录已回收）
+    assert Path(session.config.cwd) == h.original
     view = await h.host.live_view("sess-1")
     assert view["state"] == "synced"
     assert view["final_sync"]["removed"] == ["run.log"]
@@ -187,17 +190,22 @@ async def test_finalize_conflict_retains_workspace(tmp_path):
     assert (h.original / "design" / "base.md").read_text(encoding="utf-8") == "user edit\n"
     assert h.tree_dir("sess-1").exists()  # 托管终态保留
     assert (managed / "design" / "base.md").read_text(encoding="utf-8") == "terminal\n"
+    # 冲突保留也是已落定结论：cwd 还原原目录（树保留待查，会话不再运行其中）
+    assert Path(session.config.cwd) == h.original
     view = await h.host.live_view("sess-1")
     assert view["state"] == "retained"
     assert view["final_sync"]["conflict_paths"] == ["design/base.md"]
 
-    # 会话续用保留树：重激活后回到运行态，外部变化解除即收尾成功
+    # 会话续用保留树：重激活后回到运行态（cwd 重新指向托管工作区），
+    # 外部变化解除即收尾成功
     await h.host.prepare_session(h.sessions["sess-1"])
+    assert Path(session.config.cwd) == managed
     (h.original / "design" / "base.md").write_text("base\n", encoding="utf-8")
     retry = await h.host.finalize_session("sess-1")
     assert not retry.refused
     assert (h.original / "design" / "base.md").read_text(encoding="utf-8") == "terminal\n"
     assert not h.tree_dir("sess-1").exists()
+    assert Path(session.config.cwd) == h.original
 
 
 async def test_baseline_external_addition_survives_sync(tmp_path):
@@ -212,6 +220,28 @@ async def test_baseline_external_addition_survives_sync(tmp_path):
 
     assert not report.refused
     assert (h.original / "user-extra.txt").read_text(encoding="utf-8") == "keep\n"
+
+
+async def test_tree_location_registry_lifecycle(tmp_path):
+    """树位置登记行随树生命周期：落盘即登记，确定性回收（同步/删除）即注销。"""
+    h = Harness(tmp_path)
+    await h.migrate()
+    session = h.add_session("sess-1")
+    await h.host.prepare_session(session)
+    registry = WorkspaceTreeRegistry(h.db_path)
+    assert registry.entries() == [("sess-1", h.tree_dir("sess-1").parent)]
+
+    report = await h.host.finalize_session("sess-1")
+
+    assert not report.refused
+    assert registry.entries() == []
+
+    # 删除路径同样注销：重新接入后走 cleanup_session 整树回收
+    await h.host.prepare_session(session)
+    assert registry.entries() == [("sess-1", h.tree_dir("sess-1").parent)]
+    await h.host.cleanup_session("sess-1")
+    assert not h.tree_dir("sess-1").exists()
+    assert registry.entries() == []
 
 
 async def test_crash_reopen_recovers_tree(tmp_path):
