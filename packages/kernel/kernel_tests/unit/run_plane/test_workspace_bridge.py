@@ -1097,6 +1097,11 @@ def _drop_workspace_tree(h: BridgeHarness, run_id: str) -> None:
     h.coord._workspace_trees.pop(run_id).close()
 
 
+def _rows_without_gate_state(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """去掉闸门状态的作用域行：闸门状态是进程内瞬态，树重建后一律归 running。"""
+    return [{key: value for key, value in row.items() if key != "gate_state"} for row in rows]
+
+
 async def _start_run_until_scopes(
     tmp_path: Path,
     plan: Callable[[ProbeDriver], list[RunAction] | None],
@@ -1174,16 +1179,16 @@ def _prepare_then_hold(work_root: Path) -> Callable[[ProbeDriver], list[RunActio
 
 
 async def test_list_run_scopes_rebuilds_tree_left_only_on_disk(tmp_path: Path) -> None:
-    """树只在盘上而 run 仍在运行：作用域查询重建树，返回的行与重启前逐字段一致。"""
+    """树只在盘上而 run 仍在运行：作用域查询重建树，返回的行与重启前一致（闸门状态除外）。"""
     work_root = tmp_path / "root"
     work_root.mkdir()
     h, run_id = await _start_run_until_scopes(
         tmp_path, _node_retry_plan(work_root), work_root, {"node-a", "node-a2"}
     )
     try:
-        before = await h.coord.list_run_scopes(run_id)
+        before = _rows_without_gate_state(await h.coord.list_run_scopes(run_id))
         _drop_workspace_tree(h, run_id)
-        assert await h.coord.list_run_scopes(run_id) == before
+        assert _rows_without_gate_state(await h.coord.list_run_scopes(run_id)) == before
         scopes = {s["scope_id"]: (s["owner_ref"], s["state"], s["scope_epoch"]) for s in before}
         assert scopes == {
             f"{run_id}-root": (None, "active", 1),
