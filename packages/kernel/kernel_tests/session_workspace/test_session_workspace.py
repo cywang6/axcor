@@ -173,6 +173,30 @@ async def test_finalize_syncs_terminal_and_prunes_tree(tmp_path):
     assert again == report
 
 
+async def test_reactivation_after_sync_starts_clean_checkpoint_generation(tmp_path):
+    """synced 后重激活：旧代检查点行随新树一并清掉，查询面不跨代残留。"""
+    h = Harness(tmp_path)
+    await h.migrate()
+    session = h.add_session("sess-1")
+    await h.host.prepare_session(session)
+    (h.managed_dir("sess-1") / "design" / "base.md").write_text("terminal\n", encoding="utf-8")
+
+    report = await h.host.finalize_session("sess-1")
+    assert not report.refused
+    # 收尾结论面可查：当代终局行在
+    synced_rows = [
+        r for r in await h.host.list_checkpoints("sess-1") if r["scope_id"] == "sess-1-main"
+    ]
+    assert [r["trigger"] for r in synced_rows] == ["scope_start", "terminal"]
+
+    # 重激活按新基线重建树：新树代次从头起算，旧代 terminal 行
+    # （workspace_commit 指向已回收私有仓）不得跨代残留
+    await h.host.prepare_session(h.sessions["sess-1"])
+    assert Path(session.config.cwd) == h.managed_dir("sess-1")
+    rows = [r for r in await h.host.list_checkpoints("sess-1") if r["scope_id"] == "sess-1-main"]
+    assert [r["trigger"] for r in rows] == ["scope_start"]
+
+
 async def test_finalize_conflict_retains_workspace(tmp_path):
     """外部变化：停止覆盖、冲突路径报告、托管终态保留可查。"""
     h = Harness(tmp_path)
