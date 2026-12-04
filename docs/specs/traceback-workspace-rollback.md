@@ -4,7 +4,7 @@ title: "traceback 工作区隔离与统一回滚技术规格（git worktree 写�
 status: Frozen
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-12-02
+updated: 2026-12-04
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 related_specs:
@@ -448,6 +448,19 @@ CREATE TABLE IF NOT EXISTS scopes (
 - **恢复读表并核对**：重建读出该树的全部行（含子代理作用域），再与操作日志、盘上事实核对（§11）。检查点行仍是检查点标识、派发定位、子会话映射、恢复点与 claims 的来源。
 
 `scope_epoch` 标识「这个作用域的第几代实例」，旧回执按 `(scope_id, scope_epoch)` 拒绝；`root_epoch` 只在集成线回退时递增，拒绝基于失效基线的集成与回滚请求。回滚请求的 `expected_epoch` 按操作对象取对应层。
+
+`workspace_trees` 表（单会话树位置登记，schema 经 RunStore 统一迁移管理，与上两表同库）。只登记单会话树——Graph run 的工作区树与单会话树同住 `scopes/` 目录，但不经会话宿主、从不登记：
+
+```sql
+CREATE TABLE IF NOT EXISTS workspace_trees (
+    tree_id     TEXT PRIMARY KEY,          -- 单会话树标识 = 会话标识
+    scopes_root TEXT NOT NULL              -- 树所在的 scopes 目录（<原目录>/.workflow-controller/scopes）
+);
+```
+
+- **登记先于建树**：会话宿主接入（或崩溃后复用）会话树之前先落登记行，同键刷新落点；树一旦落盘必在册，不留「树已落盘、无行可寻」的崩溃窗。
+- **回收顺序**：终态同步干净与会话删除都是整树回收，按「整目录移除 → 删该树的检查点行与作用域记录行 → 注销登记行」推进；任一步未完成即停在该步、登记行保留，残留清理按登记行重走。守护进程重启后删除崩溃前接入的会话，同样按登记行找到盘上的树即时回收，不等 TTL。
+- **残留清理只以登记行为候选**：清理器逐行判定——会话仍在池内不回收；会话已消失且树目录超 TTL 才回收；树目录已不在盘上的登记行连同其记录行一并清掉。不按目录名枚举 `scopes/` 目录：run 号不在会话集里，按目录名枚举会把存活 run 的工作区树（私有仓、操作日志、作用域记录）误当会话残留删除。
 
 ## 8. 冲突检测：默认可合并性为准，strict 档按路径集重叠
 
@@ -999,7 +1012,8 @@ D2 与 D5 是固定行为、不设配置项：无法安全建区一律 fail-fast
 49. **暂停期回滚失败保持暂停**：回滚链动作在暂停期失败时操作置 failed、Run 仍暂停、现场零改动或按最大一致前缀结束，不出现运行中的半回滚 Run。
 50. **回执可核对**：三类节点回滚链的操作视图携带 `reset`（实际重置集）、`discarded`（按 generator 分组的旧子图节点）、`restored`（逐目标还原方式）、`line_retracted_to` / `preserved`、`rebuild`；暂停态完成为 `deferred`，工作区建立后回写 `ready`；运行中事件的 `running` 事件数据带 `checkpoint` 引用且重试后变化。
 51. **换序重放冲突零改动**：保留者基线早于回退点的现场重放冲突时按零改动拒绝、错误点名冲突保留者与路径、操作意图当场放弃（同操作号可重试）、之后其他集成照常；把冲突保留者一并纳入目标即可成功。
-52. **树换代检查点卫生**：全新建树前清掉同根旧代检查点行——synced 会话重激活按新基线重建树后，`list_checkpoints` 只含当代行，上一代 `terminal` 行（`workspace_commit` 指向已回收私有仓的悬空提交）不跨代残留。
+52. **树换代检查点卫生**：旧代检查点行不跨代残留——synced 会话收尾时记录行随树一并回收，重激活按新基线重建树后 `list_checkpoints` 只含当代行；树目录已不在而记录行仍在时（如目录被外部删除、回收中断），全新建树前把同根旧代检查点行与作用域记录行一并清掉。
+53. **残留清理不触碰 Graph run 的工作区树**：与登记会话树同住一个 `scopes/` 目录的 run 树，无论树龄多久，清理一轮后目录与记录行原样；只有登记在册、会话已消失且超 TTL 的会话树被回收。
 
 ### 17.2 测试层次
 
