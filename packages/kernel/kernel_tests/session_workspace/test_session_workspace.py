@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -39,6 +40,7 @@ from workflow_controller.core.session_workspace import (
     SessionWorkspaceHost,
     SessionWorkspaceNotFoundError,
 )
+from workflow_controller.core.workspace.repository import ROOT_SEED_REF
 from workflow_controller.core.workspace.scope_tree import ScopeState
 from workflow_controller.core.workspace.tree_registry import WorkspaceTreeRegistry
 
@@ -74,13 +76,17 @@ class Harness:
         )
 
     def add_session(
-        self, session_id: str, *, traceback: SessionTracebackConfig | None = None
+        self,
+        session_id: str,
+        *,
+        cwd: Path | None = None,
+        traceback: SessionTracebackConfig | None = None,
     ) -> Any:
-        """登记一个假会话（cwd 指原目录）。"""
+        """登记一个假会话（cwd 缺省指原目录）。"""
         session = SimpleNamespace(
             id=session_id,
             config=SimpleNamespace(
-                cwd=str(self.original),
+                cwd=str(cwd or self.original),
                 traceback=traceback if traceback is not None else SessionTracebackConfig(),
             ),
         )
@@ -341,6 +347,50 @@ async def test_failed_fresh_prepare_leaves_no_tree_and_no_registry_row(tmp_path,
     assert not h.tree_dir("sess-1").exists()
     assert WorkspaceTreeRegistry(h.db_path).entries() == []
     assert not h.host.owns("sess-1")
+
+
+@pytest.mark.parametrize(
+    "initialized", [False, True], ids=["killed-before-init", "killed-during-import"]
+)
+async def test_half_built_tree_is_discarded_and_rebuilt_on_prepare(tmp_path, initialized):
+    """首次基线导入途中被杀（私有仓目录已在、根 seed 引用未落）：下次接入清理重建。"""
+    h = Harness(tmp_path)
+    await h.migrate()
+    session = h.add_session("sess-1")
+    tree_dir = h.tree_dir("sess-1")
+    repo_dir = tree_dir / "repo.git"
+    repo_dir.mkdir(parents=True)
+    (tree_dir / "tree-config.json").write_text("{}", encoding="utf-8")
+    if initialized:
+        git = shutil.which("git")
+        assert git, "测试需要 git 可执行文件"
+        subprocess.run([git, "init", "--quiet", "--bare", str(repo_dir)], check=True)
+
+    entry = await h.host.prepare_session(session)
+
+    assert Path(session.config.cwd) == h.managed_dir("sess-1")
+    assert (h.managed_dir("sess-1") / "design" / "base.md").read_text(encoding="utf-8") == "base\n"
+    assert await entry.tree.repository.resolve_ref(ROOT_SEED_REF) is not None
+
+
+async def test_finalize_restores_configured_cwd_text(tmp_path):
+    """收尾后 cwd 还原为接入时配置的原文：经符号链接路径接入的会话不被换成真实路径。"""
+    real = tmp_path / "real-project"
+    real.mkdir()
+    (real / "a.txt").write_text("base\n", encoding="utf-8")
+    link = tmp_path / "project-link"
+    link.symlink_to(real, target_is_directory=True)
+    h = Harness(tmp_path)
+    await h.migrate()
+    session = h.add_session("sess-1", cwd=link)
+
+    await h.host.prepare_session(session)
+    managed = real / ".workflow-controller" / "scopes" / "sess-1" / "root"
+    assert Path(session.config.cwd) == managed  # 树落真实路径下
+    report = await h.host.finalize_session("sess-1")
+
+    assert not report.refused
+    assert session.config.cwd == str(link)
 
 
 async def test_crash_reopen_recovers_tree(tmp_path):

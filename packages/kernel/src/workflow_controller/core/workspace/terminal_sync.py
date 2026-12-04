@@ -18,7 +18,8 @@
 同步完整终态——seed 内文件被托管终态删除则原目录同删；基线之外的用
 户新增不触碰，与终态同路径、或任一祖先目录位被非目录盘上事实占用的
 用户新增按冲突停止覆盖；原目录基线内文件被外部改过即停止覆盖、按路
-径报告冲突并保留托管终态（CAS 语义）。
+径报告冲突并保留托管终态（CAS 语义）；指向目录的符号链接按链接本体
+比对，既有文件写回后恢复其原有权限位。
 同步只应用 seed→终态的差异（merge 路径加随检查点的自建路径），不整
 目录拷贝；原目录 ``.git``、保留路径与托管目录自身不参与。
 """
@@ -29,6 +30,7 @@ import asyncio
 import hashlib
 import os
 import shutil
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -133,6 +135,23 @@ def _present(target: Path) -> bool:
     return target.exists() or target.is_symlink()
 
 
+def _is_directory(target: Path) -> bool:
+    """路径本身是否目录（不跟随符号链接：指向目录的符号链接是基线里的合法条目）。"""
+    try:
+        return stat.S_ISDIR(target.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _regular_file_mode(target: Path) -> int | None:
+    """目标是普通文件时返回其权限位（写回后恢复）；不存在或不是普通文件返回 None。"""
+    try:
+        st = target.lstat()
+    except OSError:
+        return None
+    return stat.S_IMODE(st.st_mode) if stat.S_ISREG(st.st_mode) else None
+
+
 def _ancestor_occupied(path: str, original_dir: Path) -> bool:
     """基线外新增路径的任一祖先目录位被非目录盘上事实占用（含指向目录的
     符号链接——写回会穿透到链接目标，同样按占用论）。
@@ -154,18 +173,25 @@ def _remove_path(target: Path) -> None:
 
 
 def _copy_entry(source: Path, target: Path) -> None:
-    """把托管终态的一条文件态写入原目录（copy2 保留权限位，链接重建）。"""
+    """把托管终态的一条文件态写入原目录（copy2 保留权限位，链接重建）。
+
+    目标已是普通文件时写回后恢复其原有权限位：检出的文件只带 git 跟踪的
+    可执行位、其余随 umask，照搬会把原目录里的 0600 之类放宽成默认位。
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     if source.is_symlink():
         if _present(target):
             _remove_path(target)
         os.symlink(os.readlink(source), target)
         return
+    mode = _regular_file_mode(target)
     if target.is_dir():
         shutil.rmtree(target)
     elif _present(target):
         target.unlink()
     shutil.copy2(source, target)
+    if mode is not None:
+        os.chmod(target, mode)
 
 
 def _collect_conflicts(
@@ -176,14 +202,14 @@ def _collect_conflicts(
 ) -> list[str]:
     """同步面路径的外部变化核对：基线内改过/删除/类型漂移，基线外与终态
     同路径或祖先目录位被占用的用户新增（文件/目录/符号链接均算盘上事实）
-    都算冲突。
+    都算冲突；指向目录的符号链接按链接本体比对，不算类型漂移。
     """
     conflicts: list[str] = []
     for path, seed_sha in seed.items():
         if not _sync_scoped(path, manifest):
             continue
         target = original_dir / path
-        if not _present(target) or target.is_dir() or (_entry_sha(target) or "") != seed_sha:
+        if not _present(target) or _is_directory(target) or (_entry_sha(target) or "") != seed_sha:
             conflicts.append(path)
     for path in final:
         if path in seed or not _sync_scoped(path, manifest):

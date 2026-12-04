@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from typing import TYPE_CHECKING
 
 import pytest
@@ -63,6 +64,11 @@ async def _prepare_writer(manager, *, client_op_id: str = "prepare-1") -> None:
 def _writer_dir(root: Path) -> Path:
     """首层主写者工作区固定落点。"""
     return root / ".workflow-controller" / "scopes" / "run-1" / "workspaces" / "t-main"
+
+
+def _mode(path: Path) -> int:
+    """文件的权限位（不含类型位）。"""
+    return stat.S_IMODE(path.stat().st_mode)
 
 
 async def _sync(root, repository, manifest):
@@ -258,3 +264,40 @@ async def test_terminal_sync_no_change_is_noop(tmp_path):
 
     assert not report.refused
     assert report.applied == () and report.removed == ()
+
+
+async def test_terminal_sync_dir_symlink_in_baseline_is_not_a_conflict(tmp_path):
+    """基线里指向目录的符号链接不是外部变化：原目录无人改动时照常写回。"""
+    root, repository, manager = build_workspace(tmp_path)
+    shared = tmp_path / "shared" / "assets"
+    shared.mkdir(parents=True)
+    (shared / "logo.bin").write_bytes(b"\x89PNG")
+    (root / "assets").symlink_to(os.path.relpath(shared, root), target_is_directory=True)
+    await _prepare_writer(manager)
+    writer = _writer_dir(root)
+    (writer / "design" / "base.md").write_text("terminal\n", encoding="utf-8")
+
+    report = await _sync(root, repository, manager._manifest)
+
+    assert not report.refused
+    assert report.applied == ("design/base.md",)
+    assert (root / "design" / "base.md").read_text(encoding="utf-8") == "terminal\n"
+    assert (root / "assets").is_symlink()
+
+
+async def test_terminal_sync_keeps_permission_bits_of_existing_files(tmp_path):
+    """内容变过的基线文件写回后保持原权限位；对话新建的文件带自己的权限位。"""
+    root, repository, manager = build_workspace(tmp_path)
+    os.chmod(root / "design" / "base.md", 0o600)
+    await _prepare_writer(manager)
+    writer = _writer_dir(root)
+    (writer / "design" / "base.md").write_text("terminal\n", encoding="utf-8")
+    (writer / "run.sh").write_text("echo hi\n", encoding="utf-8")
+    os.chmod(writer / "run.sh", 0o755)
+
+    report = await _sync(root, repository, manager._manifest)
+
+    assert not report.refused
+    assert sorted(report.applied) == ["design/base.md", "run.sh"]
+    assert _mode(root / "design" / "base.md") == 0o600
+    assert _mode(root / "run.sh") == 0o755

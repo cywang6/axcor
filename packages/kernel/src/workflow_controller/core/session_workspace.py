@@ -46,6 +46,7 @@ from workflow_controller.core.workspace.actions import (
     ScopeIntegrationRejected,
     ScopeWorkspaceSpec,
 )
+from workflow_controller.core.workspace.repository import ROOT_SEED_REF
 from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
 from workflow_controller.core.workspace.scope_tree import ScopeKind, ScopeState
 from workflow_controller.core.workspace.terminal_sync import (
@@ -164,6 +165,8 @@ class _SessionTreeEntry:
     tree: SessionWorkspaceTree
     session_id: str
     original_dir: Path
+    # 收尾后写回会话配置的 cwd 原文：接入时配置的写法（重开形态下为原目录）
+    restore_cwd: str
     # active 运行中｜finalizing 终态收尾中
     # synced 已同步并回收｜retained 冲突或失败，保留托管终态
     state: str = "active"
@@ -305,9 +308,15 @@ class SessionWorkspaceHost:
                 await self._point_session_cwd(session, existing)
                 return existing
         traceback = session.config.traceback
-        cwd = Path(session.config.cwd).expanduser().resolve()
+        configured_cwd = str(session.config.cwd)
+        cwd = Path(configured_cwd).expanduser().resolve()
         # cwd 已在托管树内（崩溃/重开）：反推原目录续用既有树
-        original_dir = derive_original_dir(cwd, sid) or cwd
+        original_dir = derive_original_dir(cwd, sid)
+        if original_dir is None:
+            original_dir = cwd
+            restore_cwd = configured_cwd  # 收尾后按配置原文还原，不把符号链接路径换成真实路径
+        else:
+            restore_cwd = str(original_dir)  # 重开形态：配置原文未留存
         if not original_dir.is_dir():
             raise SessionWorkspaceError(f"会话工作目录不存在：{original_dir}")
         tree = SessionWorkspaceTree(
@@ -315,7 +324,14 @@ class SessionWorkspaceHost:
             sid,
             CheckpointStore(self._checkpoint_db_path()),
         )
-        entry = _SessionTreeEntry(tree=tree, session_id=sid, original_dir=original_dir)
+        entry = _SessionTreeEntry(
+            tree=tree, session_id=sid, original_dir=original_dir, restore_cwd=restore_cwd
+        )
+        self._entries[sid] = entry
+        if await self._is_half_built(tree):
+            # 首次基线导入途中被杀的半成品：根 seed 引用未落，树里不可能有对话成果，
+            # 清理后按全新建树
+            await self._remove_tree(sid, tree.tree_dir)
         fresh = not tree.repository.repo_dir.exists()
         self._entries[sid] = entry
         # 树位置先登记再建树：残留清理只以登记行为候选，树一旦落盘必在册
@@ -356,6 +372,19 @@ class SessionWorkspaceHost:
         """主写者名下没有任何 scope_start 检查点行（建区已落账、检查点行未落）。"""
         rows = await tree.checkpoints.list_for_scope(tree.main_writer_scope_id)
         return not any(row.trigger is CheckpointTrigger.SCOPE_START for row in rows)
+
+    @staticmethod
+    async def _is_half_built(tree: SessionWorkspaceTree) -> bool:
+        """私有仓目录已在而根 seed 引用未落：只可能是首次基线导入途中被杀。
+
+        该状态下不可能有任何作用域成果（作用域工作区都在根引用之后才建）。
+        """
+        repo_dir = tree.repository.repo_dir
+        if not repo_dir.exists():
+            return False
+        if not (repo_dir / "HEAD").exists():
+            return True  # git init 之前被杀
+        return await tree.repository.resolve_ref(ROOT_SEED_REF) is None
 
     async def _prepare_main_writer(self, entry: _SessionTreeEntry, session: Any) -> None:
         """建主写者作用域：会话记录先落账，再建区并落 scope_start 检查点。"""
@@ -426,12 +455,12 @@ class SessionWorkspaceHost:
         )
 
     async def _restore_session_cwd(self, entry: _SessionTreeEntry) -> None:
-        """收尾结论落定后 cwd 还原原目录并持久化（重激活按当前开关分流）。"""
+        """收尾结论落定后 cwd 还原为接入时配置的原文并持久化（重激活按当前开关分流）。"""
         session = await self._resolve_session(entry.session_id)
         if session is None:
             return
         if Path(session.config.cwd) != entry.original_dir:
-            session.config.cwd = str(entry.original_dir)
+            session.config.cwd = entry.restore_cwd
             await self._persist_session(session)
 
     async def _persist_ledger_ref(self, session: Any) -> str:
