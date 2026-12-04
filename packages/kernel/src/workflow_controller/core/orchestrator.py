@@ -190,7 +190,6 @@ class Orchestrator:
         self._residue_reaper = WorkspaceResidueReaper(
             checkpoint_db_path=lambda: self.run_store.db_path,
             list_sessions=self.pool.list_sessions,
-            scan_roots=lambda: [self.default_project_dir],
         )
         # 启动期清理任务（后台跑一轮，不阻塞启动）
         self._residue_reaper_task: asyncio.Task[None] | None = None

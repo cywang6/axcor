@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,13 @@ import pytest
 
 import workflow_controller.core.session_workspace as session_workspace
 from workflow_controller.config.settings import SessionTracebackConfig
+from workflow_controller.core.checkpoints import (
+    BarrierQuality,
+    CheckpointStore,
+    CheckpointTrigger,
+    ScopeCheckpoint,
+    ScopeKind,
+)
 from workflow_controller.core.runs import RunStore
 from workflow_controller.core.session_workspace import (
     SessionWorkspaceError,
@@ -174,7 +182,7 @@ async def test_finalize_syncs_terminal_and_prunes_tree(tmp_path):
 
 
 async def test_reactivation_after_sync_starts_clean_checkpoint_generation(tmp_path):
-    """synced 后重激活：旧代检查点行随新树一并清掉，查询面不跨代残留。"""
+    """synced 后重激活：新树代次从头起算，查询面只见当代行，不跨代残留。"""
     h = Harness(tmp_path)
     await h.migrate()
     session = h.add_session("sess-1")
@@ -183,18 +191,47 @@ async def test_reactivation_after_sync_starts_clean_checkpoint_generation(tmp_pa
 
     report = await h.host.finalize_session("sess-1")
     assert not report.refused
-    # 收尾结论面可查：当代终局行在
-    synced_rows = [
-        r for r in await h.host.list_checkpoints("sess-1") if r["scope_id"] == "sess-1-main"
-    ]
-    assert [r["trigger"] for r in synced_rows] == ["scope_start", "terminal"]
+    # synced 收尾：树、检查点行与作用域记录行一并回收，查询面为空
+    assert await h.host.list_checkpoints("sess-1") == []
 
-    # 重激活按新基线重建树：新树代次从头起算，旧代 terminal 行
-    # （workspace_commit 指向已回收私有仓）不得跨代残留
+    # 重激活按新基线重建树：新树代次从头起算，只见当代 scope_start 行
     await h.host.prepare_session(h.sessions["sess-1"])
     assert Path(session.config.cwd) == h.managed_dir("sess-1")
     rows = [r for r in await h.host.list_checkpoints("sess-1") if r["scope_id"] == "sess-1-main"]
     assert [r["trigger"] for r in rows] == ["scope_start"]
+
+
+async def test_rebuild_after_tree_dir_removed_clears_stale_rows(tmp_path):
+    """树目录被外部删除而记录行仍在：全新建树前清掉同根旧代行，查询面不混入上一代。"""
+    h = Harness(tmp_path)
+    await h.migrate()
+    session = h.add_session("sess-1")
+    await h.host.prepare_session(session)
+    # 上一代的终局行还留在表里，树目录却已不在盘上（外部删除 / 回收中断）
+    shutil.rmtree(h.tree_dir("sess-1"))
+    checkpoints = CheckpointStore(h.db_path)
+    await checkpoints.record(
+        ScopeCheckpoint(
+            checkpoint_id="sess-1-main:terminal:e1",
+            scope_id="sess-1-main",
+            scope_kind=ScopeKind.MAIN_WRITER,
+            parent_scope_id="sess-1-root",
+            trigger=CheckpointTrigger.TERMINAL,
+            scope_epoch=1,
+            root_epoch=1,
+            barrier_quality=BarrierQuality.PRECISE,
+            workspace_commit="def456",
+            created_at="2026-11-20T10:01:00+00:00",
+        )
+    )
+    checkpoints.close()
+
+    reopened = h.reopened_host()
+    await reopened.prepare_session(session)
+
+    rows = await reopened.list_checkpoints("sess-1")
+    assert {r["trigger"] for r in rows} == {"scope_start"}
+    assert any(r["scope_id"] == "sess-1-main" for r in rows)
 
 
 async def test_finalize_conflict_retains_workspace(tmp_path):
@@ -247,7 +284,7 @@ async def test_baseline_external_addition_survives_sync(tmp_path):
 
 
 async def test_tree_location_registry_lifecycle(tmp_path):
-    """树位置登记行随树生命周期：落盘即登记，确定性回收（同步/删除）即注销。"""
+    """树位置登记行随树生命周期：接入即登记（先于建树），确定性回收（同步/删除）即注销。"""
     h = Harness(tmp_path)
     await h.migrate()
     session = h.add_session("sess-1")
@@ -266,6 +303,44 @@ async def test_tree_location_registry_lifecycle(tmp_path):
     await h.host.cleanup_session("sess-1")
     assert not h.tree_dir("sess-1").exists()
     assert registry.entries() == []
+
+
+async def test_cleanup_after_reopen_removes_tree_by_registry_row(tmp_path):
+    """重启后删除崩溃前接入的会话：按登记行找到盘上的树，整树回收并注销。"""
+    h = Harness(tmp_path)
+    await h.migrate()
+    session = h.add_session("sess-1")
+    await h.host.prepare_session(session)
+
+    # 新宿主没有内存登记（模拟守护进程重启），只剩登记行指路
+    await h.reopened_host().cleanup_session("sess-1")
+
+    assert not h.tree_dir("sess-1").exists()
+    assert WorkspaceTreeRegistry(h.db_path).entries() == []
+    checkpoints = CheckpointStore(h.db_path)
+    assert await checkpoints.list_for_tree("sess-1-root") == []
+    checkpoints.close()
+
+
+async def test_failed_fresh_prepare_leaves_no_tree_and_no_registry_row(tmp_path, monkeypatch):
+    """全新建树失败：半成品树连同登记行一并回收，不留无主目录。"""
+
+    async def failing_initialize(self: session_workspace.SessionWorkspaceTree) -> None:
+        """模拟建树中途失败：留下半成品目录后抛错。"""
+        self.tree_dir.mkdir(parents=True)
+        raise RuntimeError("建树失败注入")
+
+    monkeypatch.setattr(session_workspace.SessionWorkspaceTree, "initialize", failing_initialize)
+    h = Harness(tmp_path)
+    await h.migrate()
+    session = h.add_session("sess-1")
+
+    with pytest.raises(RuntimeError, match="建树失败注入"):
+        await h.host.prepare_session(session)
+
+    assert not h.tree_dir("sess-1").exists()
+    assert WorkspaceTreeRegistry(h.db_path).entries() == []
+    assert not h.host.owns("sess-1")
 
 
 async def test_crash_reopen_recovers_tree(tmp_path):

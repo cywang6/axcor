@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""单会话树位置登记行：残留清理扫描根的持久事实源（不依赖池枚举）。"""
+"""单会话树位置登记行：残留清理候选的持久事实源（只回收登记在册的树，不按目录名枚举）。"""
 
 from __future__ import annotations
 
@@ -47,12 +47,6 @@ class WorkspaceTreeRegistry:
     def unregister(self, tree_id: str) -> None:
         """移除一棵树的登记行（树已确定性回收）。"""
         self._write("DELETE FROM workspace_trees WHERE tree_id = ?", (tree_id,))
-
-    def scopes_roots(self) -> list[Path]:
-        """全部已知扫描根（去重；目录可能已被外部删除，调用方自查盘上）。"""
-        return [
-            Path(row[0]) for row in self._read("SELECT DISTINCT scopes_root FROM workspace_trees")
-        ]
 
     def entries(self) -> list[tuple[str, Path]]:
         """全部登记行（tree_id → scopes_root）。"""

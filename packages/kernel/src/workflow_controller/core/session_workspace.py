@@ -18,8 +18,8 @@
 （seed + 集成线），主写者工作区固定落 ``scopes/<会话>/root/``（自集成
 头建区 + seed 物化），会话 cwd 指向托管工作区——运行期间原目录保持基
 线不变。会话终态经三方同步写回原目录，同步干净即整树回收，外部变化
-则保留托管终态待查；收尾结论落定后 cwd 还原原目录。树落盘即在检查
-点库登记位置（残留清理的扫描根事实源），确定性回收即注销。
+则保留托管终态待查；收尾结论落定后 cwd 还原原目录。树落盘前即在检查
+点库登记位置（残留清理只以登记行为候选），确定性回收即注销。
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ from workflow_controller.core.workspace.actions import (
     ScopeIntegrationRejected,
     ScopeWorkspaceSpec,
 )
+from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
 from workflow_controller.core.workspace.scope_tree import ScopeKind, ScopeState
 from workflow_controller.core.workspace.terminal_sync import (
     TerminalSyncReport,
@@ -114,6 +115,28 @@ def derive_original_dir(cwd: Path, session_id: str) -> Path | None:
         ):
             return ancestor.parent.parent.parent
     return None
+
+
+async def remove_session_tree(db_path: Path, session_id: str, tree_dir: Path) -> int | None:
+    """回收一棵不在役的会话树：整目录移除后删它的检查点行与作用域记录行，再注销登记行。
+
+    返回删除的检查点行数。目录移除失败（仍在盘上）返回 None，记录行与登记
+    行都不动；任一步抛错即停在该步、登记行保留——残留清理按登记行重走。
+    """
+    await asyncio.to_thread(shutil.rmtree, tree_dir, ignore_errors=True)
+    if tree_dir.exists():
+        return None
+    root_scope_id = f"{session_id}-root"
+    checkpoints = CheckpointStore(db_path)
+    ledger = ScopeLedgerStore(db_path, root_scope_id=root_scope_id)
+    try:
+        removed = await checkpoints.delete_for_tree(root_scope_id)
+        await ledger.delete_for_tree()
+    finally:
+        checkpoints.close()
+        ledger.close()
+    await asyncio.to_thread(WorkspaceTreeRegistry(db_path).unregister, session_id)
+    return removed
 
 
 class SessionWorkspaceTree(WorkspaceTreeRuntime):
@@ -295,10 +318,10 @@ class SessionWorkspaceHost:
         entry = _SessionTreeEntry(tree=tree, session_id=sid, original_dir=original_dir)
         fresh = not tree.repository.repo_dir.exists()
         self._entries[sid] = entry
+        # 树位置先登记再建树：残留清理只以登记行为候选，树一旦落盘必在册
+        await asyncio.to_thread(self._register_tree_location, entry)
         try:
             await tree.initialize()
-            # 树已落盘即登记位置：残留清理不依赖池枚举也能枚举到本树
-            await asyncio.to_thread(self._register_tree_location, entry)
             writer = await tree.manager.get_scope(tree.main_writer_scope_id)
             if writer is None:
                 if tree.main_writer_workspace_dir.exists():
@@ -324,8 +347,8 @@ class SessionWorkspaceHost:
             self._entries.pop(sid, None)
             tree.close()
             if fresh:
-                # 半成品新树整目录回收；既有树（恢复失败）保留待查
-                await asyncio.to_thread(shutil.rmtree, tree.tree_dir, ignore_errors=True)
+                # 半成品新树整树回收；既有树（恢复失败）保留待查
+                await self._remove_tree(sid, tree.tree_dir)
             raise
         return entry
 
@@ -370,22 +393,37 @@ class SessionWorkspaceHost:
             await self._persist_session(session)
 
     def _register_tree_location(self, entry: _SessionTreeEntry) -> None:
-        """树位置登记（残留清理的扫描根事实源；失败只留痕不影响接入）。"""
+        """树位置登记（残留清理只以登记行为候选；失败只留痕不影响接入）。"""
         try:
             WorkspaceTreeRegistry(self._checkpoint_db_path()).register(
                 entry.session_id, entry.tree.tree_dir.parent
             )
         except sqlite3.Error:
             logger.warning(
-                "会话 %s 树位置登记失败（残留清理可能够不到该目录）", entry.session_id[:12]
+                "会话 %s 树位置登记失败（该树日后不会被残留清理回收）", entry.session_id[:12]
             )
 
-    def _unregister_tree_location(self, session_id: str) -> None:
-        """树位置注销（确定性回收后；失败只留痕，孤儿行由清理器回收）。"""
+    async def _remove_tree(self, session_id: str, tree_dir: Path) -> None:
+        """整树回收并注销登记；未完成只留痕——登记行保留，残留清理按它重走。"""
         try:
-            WorkspaceTreeRegistry(self._checkpoint_db_path()).unregister(session_id)
+            removed = await remove_session_tree(self._checkpoint_db_path(), session_id, tree_dir)
+        except Exception:
+            logger.warning("会话 %s 树回收未完成（残留清理按登记行重走）", session_id[:12])
+            return
+        if removed is None:
+            logger.warning("会话 %s 树目录移除未完成（残留清理按登记行重走）", session_id[:12])
+
+    def _registered_tree_dir(self, session_id: str) -> Path | None:
+        """按登记行取会话树的落点；未登记（从未接入或已回收）返回 None。"""
+        try:
+            registered = WorkspaceTreeRegistry(self._checkpoint_db_path()).entries()
         except sqlite3.Error:
-            logger.warning("会话 %s 树位置注销失败（孤儿行由残留清理回收）", session_id[:12])
+            logger.warning("会话 %s 树位置登记行读取失败", session_id[:12])
+            return None
+        return next(
+            (scopes_root / tree_id for tree_id, scopes_root in registered if tree_id == session_id),
+            None,
+        )
 
     async def _restore_session_cwd(self, entry: _SessionTreeEntry) -> None:
         """收尾结论落定后 cwd 还原原目录并持久化（重激活按当前开关分流）。"""
@@ -433,8 +471,7 @@ class SessionWorkspaceHost:
         else:
             entry.state = "synced"
             tree.close()
-            await asyncio.to_thread(shutil.rmtree, tree.tree_dir, ignore_errors=True)
-            await asyncio.to_thread(self._unregister_tree_location, entry.session_id)
+            await self._remove_tree(entry.session_id, tree.tree_dir)
             await self._restore_session_cwd(entry)
         return report
 
@@ -478,20 +515,17 @@ class SessionWorkspaceHost:
         )
 
     async def cleanup_session(self, session_id: str) -> None:
-        """会话删除或激活失败路径的整树回收（对已同步树为幂等空操作）。
+        """会话删除或激活失败路径的整树回收（对已回收树为幂等空操作）。
 
         检查点行与作用域记录行随树一并删除——会话既已删除，行不再有查询
-        面，留存只会成为记录孤儿。
+        面，留存只会成为记录孤儿。本进程未接入的会话（如重启后删除崩溃前
+        接入的会话）按登记行找到盘上的树。
         """
         entry = self._entries.pop(session_id, None)
-        if entry is None:
+        if entry is not None:
+            entry.tree.close()
+            await self._remove_tree(session_id, entry.tree.tree_dir)
             return
-        root_scope_id = entry.tree.root_scope_id
-        try:
-            await entry.tree.checkpoints.delete_for_tree(root_scope_id)
-            await entry.tree.ledger.delete_for_tree()
-        except Exception:
-            logger.warning("会话 %s 删除时记录行清理失败（不阻塞树回收）", session_id[:12])
-        entry.tree.close()
-        await asyncio.to_thread(shutil.rmtree, entry.tree.tree_dir, ignore_errors=True)
-        await asyncio.to_thread(self._unregister_tree_location, session_id)
+        tree_dir = await asyncio.to_thread(self._registered_tree_dir, session_id)
+        if tree_dir is not None:
+            await self._remove_tree(session_id, tree_dir)
