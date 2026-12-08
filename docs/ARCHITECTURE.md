@@ -131,6 +131,8 @@ Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK �
 
 两个门禁均由版本化的 pre-push 质量门禁在普通后端测试之前运行，也可以分别通过 `uv run lint-imports --no-cache` 与 `uv run pytest tests/architecture -q` 独立执行。属性边界门禁按 AST 属性段区分 `ctx.orchestrator` / `self._ctx.orchestrator` 公开入口直连与 `self._orchestrator` / `plugin._orchestrator` 私有兼容 shim；宿主私有成员只沿这些已知入口或显式 `orchestrator` 参数继续匹配，无关接收者不算违规。`app.state.orchestrator` 的拦截覆盖属性链、字符串 `getattr`、先赋别名再访问的 `app.state` 别名链与属性名非字面量的 `getattr` 变量形态（可静态归一的常量名按值判定，其余取值无法排除 `orchestrator`，一律计违规）。别名链的赋值形态覆盖普通赋值、带类型注解的赋值与 walrus 绑定，别名再赋给新名字（链式别名）沿值链继续传播，赋值表达式直接串接的属性访问也按其值链判定；别名与常量名均按词法作用域解析——绑定只统计所在作用域及其外层作用域，本作用域同名重绑遮蔽外层绑定，兄弟函数之间的同名互不串扰；别名与常量均按同一作用域内源码顺序的末次绑定判定，末次赋值不再是 `app.state` 链（或字符串字面量）时不再沿用早前绑定，常量名末次赋值为非字符串后按变量形态 `getattr` 处理。同一行上的每个访问节点都单独计入债务次数。它与导入扫描器一样遵循 Python 源文件编码声明，且每条规则都必须有合成违规与允许访问覆盖。属性访问、环境隔离和运行时生命周期不属于导入图约束，应由各自的专属测试覆盖。运行时动态导入（`__import__` / `import_module`，含运行时拼装模块名）由白名单门禁约束，只允许出现在插件装载器（`plugin/registry.py`）单点。
 
+工作区与检查点核心的唯一执行手门禁由 `tests/architecture/test_workspace_core_access.py` 负责：`core/workspace/` 与 `core/checkpoints.py` 只允许 RunCoordinator（`core/run_coordinator.py`，run 平面的唯一 I/O 手）、表结构迁移登记所在的 `core/runs.py`、检查点记录本体 `core/checkpoints.py`（引用工作区簇的作用域种类枚举）以及 `core/workspace/` 内部相互引用，内核其余模块（`api`、`hooks`、`driver`、`plugin`、`session` 等）不得导入它们——驱动与 hook 只产出动作，建区、提交、集成、废弃与检查点落账全部经 RunCoordinator 执行。门禁复用导入扫描器，同样忽略纯 `TYPE_CHECKING` 分支，并带合成违规与允许访问的自检；内置插件不得导入 `core` 已由上表的依赖矩阵覆盖，不在本门禁重复扫描。
+
 测试环境隔离由 `tests/architecture/hygiene.py` 的源码门禁负责：测试不得直接给从 `workflow_controller` 根包或子模块导入的全局对象属性赋值，也不得通过 `os.environ`、`os.putenv` 或 `os.unsetenv` 直接修改进程环境；其中环境映射的直接变更包括条目赋值、删除、变更方法和 `|=` 增强赋值。统一使用 Pytest `monkeypatch`，确保测试结束后自动恢复状态。扫描器按 Python 源文件编码声明读取测试源码，覆盖带别名和不带别名的 `import` / `from ... import ...`，包名只匹配精确的 `workflow_controller` 根包及其子模块，并跟踪 `os` 模块及其 `environ`、`putenv`、`unsetenv` 成员的本地导入名，避免导入写法绕过门禁或相似包名前缀造成误报。
 
 运行期隔离由根 `tests/conftest.py` 加载的 `tests/support/pytest_hermetic.py` 统一实施。普通测试会在收集阶段前把 `HOME` 与 `XDG_CONFIG_HOME` 切换到会话级临时目录，并禁止外部网络连接及 `getaddrinfo`、`gethostbyname`、`gethostbyname_ex`、`gethostbyaddr`、`getfqdn` 等公开 DNS 查询入口；loopback、Unix Socket 等进程内集成测试仍可使用。每个测试结束时校验进程环境并在报告泄漏前恢复现场，测试会话结束后再恢复启动 Pytest 前的环境、网络函数与临时目录。需要真实 LLM 或外部服务的测试必须标记为 `live_llm` / `reviewer_recall`，默认跳过，只有显式传入 `--live` 才解除外部网络限制。配置隔离完全由测试进程环境实现，生产配置解析不读取测试专用变量，避免测试访问用户真实 Workflow Controller 配置的同时不改变生产行为。
@@ -420,7 +422,7 @@ class RunRecord:
 
 **集成与冲突**：节点集成只把 `merge` 路径的 diff 应用到集成线，`writer_local` 路径留在作用域分支与检查点里。冲突判定两档（`conflict_policy`）：`git_merge`（默认）三方合并干净即放行；`strict` 路径集重叠即拒绝。冲突发 run 键事件 `fault.workspace_conflict`；节点声明的 `writes` 在 `claims.enforce` 开启时做建区预检（拒绝发 `workspace.claim_rejected`）；闸门未能静止发 `fault.scope_quiesce_failed`。
 
-**回滚**：三类节点回滚链都是异步 op（`rollback_node`、`rollback_nodes`；应答通道只登记并返回 operation_id）——未合并 = 废弃目标作用域及后代、在当前集成头重建；已合并 = `RetractIntegrationLine` 回退集成线 + 保留者换序重放 + root epoch+1；批量 = 单 operation 整体推进。链在 Run 暂停期照常推进并完成，失败时 Run 保持暂停。`reload_definition` 只在暂停态受理，重读工作流定义并保留节点状态与产物。回执字段（实际重置集、逐目标还原方式等）供外部控制方核对。
+**回滚**：三类节点回滚链都是异步 op（`rollback_node`、`rollback_nodes`；应答通道只登记并返回 operation_id）——未合并 = 废弃目标作用域及后代、在当前集成头重建；已合并 = `RetractIntegrationLine` 回退集成线 + 保留者换序重放 + root epoch+1；批量 = 单 operation 整体推进。链在 Run 暂停期照常推进并完成，失败时 Run 保持暂停。`reload_definition` 只在暂停态受理，重读工作流定义并保留节点状态与产物；工作区树建立后配置随树固定，改动了工作区配置的重载被拒绝。回执字段（实际重置集、逐目标还原方式等）供外部控制方核对。
 
 **接口面**：CoreAPI（`api/run_api.py`）提供作用域 / 检查点 / 操作查询、回滚受理与定义重载方法；内核 HTTP 已有 `POST /api/v1/runs/{id}/driver/op` 与 `GET /api/v1/runs/{id}/events`，专用路由由控制台发行包装配。run 键事件（`node_history`、`nodes_rollback`、`definition_reloaded` 与工作区故障事件）写入 `run_events`，不进 session 事件总线。
 
