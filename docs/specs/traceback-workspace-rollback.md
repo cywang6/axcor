@@ -4,7 +4,7 @@ title: "工作区隔离与节点回滚技术规格（git worktree 写者作用�
 status: Implemented
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-12-07
+updated: 2026-12-08
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 ---
@@ -40,6 +40,7 @@ related_adrs:
 - 未开启 traceback 或无有效检查点时明确拒绝文件回滚。
 - 无法建立安全隔离时显式失败（fail-fast），不自动降级。
 - git 子进程只出现在 `core/workspace/repository.py` 与 `core/workspace/integration.py`，由 `tests/architecture/` 的门禁强制；核心不 import 具体插件，插件经 SDK 端口使用核心能力。
+- 工作区核心（`core/workspace/`）与检查点记录（`core/checkpoints.py`）只由 RunCoordinator 使用，内核其余模块不得 import；由 `tests/architecture/` 的门禁强制。
 - 不用 `getattr` 等字符串形态访问受保护成员。
 
 ## 2. 模型：写者作用域树
@@ -522,9 +523,10 @@ pending →（decide 推进，全量复核映射/代次/root epoch，任一目�
 
 - **受理条件**：仅暂停态（运行中换装会与进行中的执行交错出半个现场）。
 - **允许的变化**：新增节点（初始为 pending）；修改既有节点的定义。
-- **拒绝的变化**：新定义删除或改名既有主图节点——既有状态无处安放，不静默丢弃。
+- **拒绝的变化**：新定义删除或改名既有主图节点——既有状态无处安放，不静默丢弃；新定义改动了工作区配置而本 Run 已发过工作区动作（见下条）。
 - **子图**：运行期合并的子图节点不在新程序 DAG 里，按工厂预案原样合回。
-- **工作区配置**随新定义重算；应答携带 `reloaded`、`workflow`、`added_nodes`、`node_count`，并发 `definition_reloaded` 事件。
+- **工作区配置**：尚未发过工作区动作时（工作区树未建立）随新定义重算，树按首个建区动作携带的新配置建立。已发过工作区动作（建区、废弃、回退、终态提交、集成任一）后配置随树固定——私有仓、集成线与作用域记录都按建树时的清单解释；新定义改动了 `traceback` 总开关、`conflict_policy`、`retain_after_merge`、`claims.enforce` 或 `manifest` 任一项即拒绝重载，不让变更静默不生效（调用方会以为清单已修而实际没有）。要换配置须新建 Run。
+- 应答携带 `reloaded`、`workflow`、`added_nodes`、`node_count`，并发 `definition_reloaded` 事件。
 
 **与回滚是两步**：`reload_run_definition` 同步返回换装结果，回滚异步。两步之间没有整体原子性，失败语义如下——换装被拒：Run 保持原定义与暂停态，零改动，重载可重试；换装成功、回滚受理被拒（如代次不符、目标无在册作用域）：Run 暂停中新定义已生效、节点未动，换装没有单独的撤销手段，调用方可修正参数重发回滚，或把源文件改回再重载一次；两步都受理、回滚执行失败：见 §12.1。两步都在 Run 暂停期内发生，任何失败都不会让 Run 带着半个现场运行；合并为单 op 的接口形态待与外部控制方约定后另定。
 
@@ -705,6 +707,7 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 | 14 | 隔离不是安全边界 | 协作式保证（§2.1）；对抗性需求另立 OS 级 / 沙箱强化项 |
 | 15 | `inherit_from` 未开放 | 类型已定义，携带绑定的建区请求被拒绝（§4） |
 | 16 | 换图与回滚两步 | 没有整体原子性，失败语义见 §10 |
+| 17 | 工作区配置不随重载变更 | 已发过工作区动作的 Run 上，改动了总开关、manifest、冲突档位或 claims 档位的重载被拒绝（§10）；要换配置须新建 Run |
 
 ## 16. 测试层次
 
@@ -713,7 +716,7 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 | 单元 | 作用域记录、闸门、两档冲突判定（strict 全事件对、git_merge 可合并性）、按路径集成树、四组合路径策略、claims、两层 epoch 幂等、操作日志崩溃恢复、集成线回退、树运行时 | `packages/kernel/kernel_tests/workspace/`、`packages/kernel/kernel_tests/checkpoints/` |
 | 执行桥 | 真实 git 的建区 / 终态 / 集成 / 废弃 / 回退、检查点落账、树不在内存时重建、故障事件 | `packages/kernel/kernel_tests/unit/run_plane/test_workspace_bridge.py` |
 | 引擎与 run 平面 | 未合并 / 已合并 / 批量回滚链、暂停期推进、换序重放冲突、定义重载、崩溃恢复、修复闭环协议端到端 | `packages/plugins/graph/tests/`（`driver/`、`test_rollback_run_plane.py`、`test_batch_rollback_run_plane.py`、`test_reload_run_plane.py`、`test_rsi_repair_loop_e2e.py`） |
-| 架构门禁 | 受保护成员访问、git 子进程出口、core 不 import 插件 | `tests/architecture/` |
+| 架构门禁 | 受保护成员访问、git 子进程出口、core 不 import 插件、工作区与检查点核心只经 RunCoordinator | `tests/architecture/` |
 | 冒烟 | claude_sdk 节点级冒烟（真实模型 3 例 + 离线 3 例） | `packages/kernel/kernel_tests/regression/traceback_live/` |
 
 ## 17. 验收要点
@@ -750,3 +753,4 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 30. **换序重放冲突零改动**：保留者基线早于回退点的现场重放冲突时按零改动拒绝、错误点名冲突保留者与路径、操作意图当场放弃（同操作号可重试）；把冲突保留者一并纳入目标即可成功。
 31. **树换代检查点卫生**：树目录已不在而同根记录行仍在时，全新建树把旧代检查点行与作用域记录行一并清掉；同库别的树的行不受影响。
 32. **修复闭环协议**：以暂停调用为序列起点——暂停 → 导出 → 重载（模拟修复）→ 异步回滚 → 轮询至完成后 resume → 下游继续 → 整图完成；回执可核对，旧代次检查点请求被拒。
+33. **重载不改工作区配置**：已发过工作区动作的 Run 上，改动了总开关或 manifest 的重载被拒绝，Run 保持原定义与暂停态；尚未发过工作区动作时新配置随首个建区动作生效。
