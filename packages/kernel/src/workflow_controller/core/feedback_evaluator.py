@@ -344,8 +344,9 @@ class FeedbackEvaluator:
             ):
                 if event.event_type == EventType.STEP_FINISH:
                     _warn_step_error(event)
+                elif event.event_type == EventType.ITERATION_END:
                     break
-                if event.event_type == EventType.ASSISTANT_MESSAGE:
+                elif event.event_type == EventType.ASSISTANT_MESSAGE:
                     _assistant_raw_texts(parts, event.data)
         except Exception as e:
             logger.warning("FeedbackEvaluator query error: %s", e)

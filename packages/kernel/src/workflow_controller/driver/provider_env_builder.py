@@ -25,6 +25,9 @@ _DRIVER_ENV_KEYS = (
     "ANTHROPIC_MODEL",
     "OPENCODE_CONFIG_CONTENT",
     "model_catalog_path",
+    "DEEPSEEK_API_KEY",
+    "DEEPSEEK_BASE_URL",
+    "DEEPSEEK_MODEL",
 )
 
 
