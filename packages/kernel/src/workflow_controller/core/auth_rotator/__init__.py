@@ -35,8 +35,10 @@ import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -65,6 +67,7 @@ logger = logging.getLogger(__name__)
 _RESET_BUFFER_SECONDS: float = 60.0
 _INVALID_VALIDATION_RETRY_SECONDS: float = 60.0
 _PROBE_KIND_TTL_SECONDS: float = 300.0
+_MAX_PROVIDER_SAVE_TOKENS = 128
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -72,6 +75,22 @@ if TYPE_CHECKING:
     from workflow_controller.core.auth_rotator.settings import GlobalSettings
     from workflow_controller.core.auth_rotator.signal import LimitMatch
     from workflow_controller.session.events import Event
+
+
+class ProviderListChangedError(ValueError):
+    """The provider list changed during a pending write."""
+
+
+@dataclass(frozen=True)
+class _TestedProvider:
+    """Hold a validated draft and its outcome until its save token is invalidated."""
+
+    entry: dict[str, str] = field(repr=False)
+    provider: AuthProvider = field(repr=False)
+    fingerprint: str
+    default_model: str
+    catalog_digest: str | None
+    draft_fingerprint: str
 
 
 class AuthRotator:
@@ -115,6 +134,8 @@ class AuthRotator:
         self._last_oauth_ok: bool = False
         self._last_oauth_error: str = "not checked"
         self._probe_cache: dict[str, tuple[ProviderValidation, ProviderValidation]] = {}
+        self._tested_providers: dict[str, _TestedProvider] = {}
+        self._pending_provider_tests: dict[str, object] = {}
         # probe_provider_kind 成功结果的短 TTL 缓存（key/base_url/model 绑定）
         self._probed_kinds: dict[str, tuple[str, float]] = {}
 
@@ -627,6 +648,150 @@ class AuthRotator:
         except Exception as e:
             return False, str(e), ""
 
+    async def test_candidate_for_save(
+        self,
+        key: str,
+        model: str,
+        base_url: str,
+        runtime: str,
+        *,
+        model_catalog_path: str,
+        provider_type: str,
+    ) -> dict[str, Any]:
+        """Run a fresh candidate check and issue an opaque token for successful results."""
+        defaults = self._load_global_settings()
+        draft = json.dumps((provider_type, key, model, base_url, runtime, model_catalog_path))
+        draft_fingerprint = hashlib.sha256(draft.encode("utf-8")).hexdigest()
+        previous_token = next(
+            (
+                token
+                for token, tested in self._tested_providers.items()
+                if tested.draft_fingerprint == draft_fingerprint
+            ),
+            None,
+        )
+        if previous_token is not None:
+            del self._tested_providers[previous_token]
+
+        attempt = object()
+        self._pending_provider_tests[draft_fingerprint] = attempt
+        try:
+            result = await self.validate_candidate(
+                key,
+                model,
+                base_url,
+                runtime,
+                model_catalog_path=model_catalog_path,
+                provider_type=provider_type,
+                force=True,
+                snapshot_catalog=True,
+            )
+        finally:
+            latest = self._pending_provider_tests.get(draft_fingerprint) is attempt
+            if latest:
+                del self._pending_provider_tests[draft_fingerprint]
+
+        if not latest:
+            raise ValueError("供应商已有更新的测试请求，请使用最新测试结果")
+        catalog_digest = result.pop("_catalog_digest", None)
+        if not result.get("success") or result.get("catalog_status") == "custom_invalid":
+            # 目录校验失败的候选不发凭证：重建 provider 无法还原无效 catalog
+            # 路径，保存时指纹必不相等，签发只会让调用方陷入重新测试死循环。
+            return result
+
+        current_settings = self._load_global_settings()
+        if (not model and defaults.default_model != current_settings.default_model) or (
+            not base_url and defaults.default_url != current_settings.default_url
+        ):
+            raise ValueError("供应商的生效配置已变更，请重新测试")
+
+        catalog_path = (
+            (result.get("model_catalog_path") or "") if result.get("runtime") == "codex_cli" else ""
+        )
+        if catalog_path and (
+            catalog_digest is None or catalog_digest != _provider_catalog_digest(catalog_path)
+        ):
+            raise ValueError("供应商的模型目录已变更，请重新测试")
+        provider = _candidate_provider(
+            key,
+            model,
+            base_url,
+            runtime,
+            None,
+            catalog_path,
+            provider_type=AuthProviderType(provider_type),
+        )
+        fingerprint = result["fingerprint"]
+        self._writeback_provider_validation(provider, result, "probe")
+        entry = {
+            "type": provider_type,
+            "key": key,
+            "model": model,
+            "base_url": base_url,
+            "runtime": runtime,
+            "model_catalog_path": catalog_path,
+        }
+        if len(self._tested_providers) >= _MAX_PROVIDER_SAVE_TOKENS:
+            del self._tested_providers[next(iter(self._tested_providers))]
+        token = secrets.token_urlsafe(32)
+        self._tested_providers[token] = _TestedProvider(
+            entry,
+            provider,
+            fingerprint,
+            defaults.default_model,
+            catalog_digest,
+            draft_fingerprint,
+        )
+        return {**result, "save_token": token}
+
+    def save_provider(self, save_token: str, custom_name: str = "") -> int:
+        """Append the tested provider and consume its token after the settings write."""
+        from workflow_controller.core.auth_rotator.key_store import parse_keys
+
+        tested = self._tested_providers.get(save_token)
+        if tested is None:
+            raise ValueError("供应商测试凭证无效，请重新测试")
+
+        settings = self._load_global_settings()
+        provider = tested.provider
+        fingerprint = self._provider_fingerprint(provider)
+        if (
+            fingerprint != tested.fingerprint
+            or (not provider.model and tested.default_model != settings.default_model)
+            or _provider_catalog_digest(provider.model_catalog_path) != tested.catalog_digest
+        ):
+            del self._tested_providers[save_token]
+            raise ValueError("供应商的生效配置已变更，请重新测试")
+        identity = self._provider_fingerprint(provider, include_kind=False)
+        if any(
+            self._provider_fingerprint(saved, include_kind=False) == identity
+            for saved in self._providers
+        ):
+            raise ValueError("duplicate provider configuration")
+        index = len(self._providers)
+        if len(parse_keys(settings.api_keys)) != index or self.find_changed_provider_slots(
+            settings.api_keys
+        ):
+            raise ProviderListChangedError("供应商列表已变更，请刷新后重试")
+
+        entry = {**tested.entry, "custom_name": custom_name.strip()}
+        claimed_names = {saved.custom_name for saved in self._providers if saved.custom_name}
+        entry["custom_name"] = _resolve_custom_name(None, entry, index, claimed_names)
+        settings.api_keys.append({key: value for key, value in entry.items() if value})
+        parse_keys(settings.api_keys)
+        settings.save(self._config_dir / "settings.conf")
+        provider.custom_name = entry["custom_name"]
+        self._providers.append(provider)
+        if provider.worker_validation.status != ValidationStatus.VALID:
+            logger.warning(
+                "provider %s worker validation failed (saved reviewer-only): %s",
+                tested.entry.get("model") or "provider",
+                provider.worker_validation.error or "unknown error",
+            )
+        self._reconcile_after_sync()
+        del self._tested_providers[save_token]
+        return index
+
     async def validate_candidate(
         self,
         key: str,
@@ -635,6 +800,7 @@ class AuthRotator:
         runtime: str | None,
         *,
         force: bool = False,
+        snapshot_catalog: bool = False,
         cwd: str | None = None,
         provider_kind: str | None = None,
         model_catalog_path: str | None = None,
@@ -712,7 +878,12 @@ class AuthRotator:
             await self._maybe_probe_kind(
                 provider, key=key, model=model, base_url=effective_base_url
             )
-        return await self._probe_validations(
+        catalog_digest = (
+            _provider_catalog_digest(provider.model_catalog_path)
+            if snapshot_catalog and effective_runtime == "codex_cli"
+            else None
+        )
+        result = await self._probe_validations(
             provider,
             runtime=effective_runtime,
             catalog_status=catalog_status,
@@ -720,6 +891,9 @@ class AuthRotator:
             force=force,
             cwd=cwd,
         )
+        if catalog_digest is not None:
+            result["_catalog_digest"] = catalog_digest
+        return result
 
     async def validate_provider(
         self,
@@ -823,6 +997,7 @@ class AuthRotator:
         from workflow_controller.core.auth_rotator.settings import normalize_keys
 
         parse_keys(normalize_keys(keys))
+        previous_settings = self._load_global_settings()
         validated: list[dict[str, Any]] = []
         normalized: list[dict[str, str]] = []
         kind_sources: list[str | None] = []
@@ -862,6 +1037,8 @@ class AuthRotator:
             kind_sources.append(kind_source)
             normalized.append({k: v for k, v in entry.items() if v})
 
+        if self._load_global_settings() != previous_settings:
+            raise ProviderListChangedError("供应商设置已变更，请刷新后重试")
         self.set_keys(normalized)
         self._writeback_probed_kinds(validated, kind_sources)
         self._persist()
@@ -1843,24 +2020,26 @@ class AuthRotator:
             kind_sources,
             strict=True,
         ):
-            if saved_result.get("provider_kind"):
-                provider.provider_kind = saved_result["provider_kind"]
-                provider.provider_kind_url = (
-                    provider.base_url or self._load_global_settings().default_url
-                ) or None
-                provider.provider_kind_source = kind_source
-            else:
-                provider.provider_kind = None
-                provider.provider_kind_url = None
-                provider.provider_kind_source = None
-            provider.worker_validation = ProviderValidation.from_dict(
-                saved_result["worker"],
-                f"worker/{provider.runtime}",
+            self._writeback_provider_validation(provider, saved_result, kind_source)
+
+    def _writeback_provider_validation(
+        self, provider: AuthProvider, result: dict[str, Any], kind_source: str | None
+    ) -> None:
+        """Apply protocol metadata and both probe results to one provider."""
+        provider.provider_kind = result.get("provider_kind")
+        provider.provider_kind_url = None
+        provider.provider_kind_source = None
+        if provider.provider_kind:
+            provider.provider_kind_url = (
+                provider.base_url or self._load_global_settings().default_url or None
             )
-            provider.reviewer_validation = ProviderValidation.from_dict(
-                saved_result["reviewer"],
-                "anthropic_http",
-            )
+            provider.provider_kind_source = kind_source
+        provider.worker_validation = ProviderValidation.from_dict(
+            result["worker"], f"worker/{provider.runtime}"
+        )
+        provider.reviewer_validation = ProviderValidation.from_dict(
+            result["reviewer"], "anthropic_http"
+        )
 
     def _match_old_provider(
         self,
@@ -2266,6 +2445,20 @@ def _probe_body_confirms(npm: str, resp: Any) -> bool:
     if npm == "@ai-sdk/openai-compatible":
         return isinstance(payload.get("choices"), list)
     return payload.get("type") == "message" or "content" in payload
+
+
+def _provider_catalog_digest(raw_path: str | None) -> str | None:
+    """Read the digest of a local model catalog when its file is available."""
+    if not raw_path:
+        return None
+    try:
+        path = Path(raw_path).expanduser()
+        if path.is_absolute() and path.is_file():
+            with path.open("rb") as catalog:
+                return hashlib.file_digest(catalog, "sha256").hexdigest()
+    except (OSError, RuntimeError):
+        pass
+    return None
 
 
 def _candidate_provider(
