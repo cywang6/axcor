@@ -17,7 +17,9 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -29,7 +31,9 @@ from workflow_controller.api.session_api import (
     WorkflowSessionOperationError,
 )
 from workflow_controller.config.settings import AppConfig, SessionConfig, SessionReviewerConfig
+from workflow_controller.core.reviewer import ReviewerInterceptor
 from workflow_controller.core.runs import RunKind
+from workflow_controller.session.events import Event
 from workflow_controller.session.manager import SessionPool
 from workflow_controller.session.session import Session, SessionState
 
@@ -60,6 +64,182 @@ async def test_stop_all_waits_for_direct_session_stop_and_rejects_workflow_membe
         isinstance(err, WorkflowSessionOperationError) and "run" in str(err)
         for err in excinfo.value.exceptions
     )
+
+
+@pytest.mark.asyncio
+async def test_send_interrupts_active_query_before_injecting() -> None:
+    """An active query drains before input and keeps its iteration number."""
+    steps: list[str] = []
+
+    @asynccontextmanager
+    async def guard():
+        yield
+
+    session = SimpleNamespace(
+        state=SimpleNamespace(value="running"),
+        is_query_active=True,
+        current_iteration=7,
+        manual_prompt_guard=guard,
+    )
+
+    async def pause(_sid: str) -> bool:
+        steps.append("pause")
+        session.state.value = "idle"
+        return True
+
+    async def inject(_sid: str, text: str) -> None:
+        assert text == "check old process"
+        steps.append("inject")
+
+    async def resume(_sid: str) -> None:
+        steps.append("resume")
+
+    orch = SimpleNamespace(
+        affiliation=SimpleNamespace(resolve=lambda _sid: None),
+        pool=SimpleNamespace(get=lambda _sid: session),
+        pause_session=pause,
+        inject_prompt=inject,
+        resume_session=resume,
+    )
+    assert await SessionAPI(orch).send_message("s1", "check old process") is True
+    assert steps == ["pause", "inject", "resume"]
+    assert session.current_iteration == 7
+
+
+@pytest.mark.asyncio
+async def test_send_does_not_inject_when_active_query_does_not_drain() -> None:
+    """A failed drain leaves the message undelivered."""
+
+    @asynccontextmanager
+    async def guard():
+        yield
+
+    session = SimpleNamespace(
+        state=SimpleNamespace(value="running"),
+        is_query_active=True,
+        current_iteration=7,
+        manual_prompt_guard=guard,
+    )
+    inject = AsyncMock()
+    resume = AsyncMock()
+    orch = SimpleNamespace(
+        affiliation=SimpleNamespace(resolve=lambda _sid: None),
+        pool=SimpleNamespace(get=lambda _sid: session),
+        pause_session=AsyncMock(return_value=False),
+        inject_prompt=inject,
+        resume_session=resume,
+    )
+    with pytest.raises(RuntimeError, match="did not drain"):
+        await SessionAPI(orch).send_message("s1", "check old process")
+    inject.assert_not_awaited()
+    resume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_re_drains_leftover_runtime_task_after_timeout() -> None:
+    """排空超时后重试：会话已 idle 但卡死 runtime task 仍在，须再次排空而非跳过。"""
+
+    @asynccontextmanager
+    async def guard():
+        yield
+
+    session = SimpleNamespace(
+        state=SimpleNamespace(value="idle"),
+        is_query_active=False,
+        current_iteration=7,
+        manual_prompt_guard=guard,
+    )
+    inject = AsyncMock()
+    resume = AsyncMock()
+    orch = SimpleNamespace(
+        affiliation=SimpleNamespace(resolve=lambda _sid: None),
+        pool=SimpleNamespace(get=lambda _sid: session),
+        has_running_runtime=lambda _sid: True,
+        pause_session=AsyncMock(return_value=False),
+        inject_prompt=inject,
+        resume_session=resume,
+    )
+    with pytest.raises(RuntimeError, match="did not drain"):
+        await SessionAPI(orch).send_message("s1", "check old process")
+    inject.assert_not_awaited()
+    resume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_during_human_wait_injects_without_restarting_runtime() -> None:
+    """会话运行中但没有查询在执行（循环在等人工输入）：只注入，不暂停也不恢复。"""
+
+    @asynccontextmanager
+    async def guard():
+        yield
+
+    session = SimpleNamespace(
+        state=SimpleNamespace(value="running"),
+        is_query_active=False,
+        manual_prompt_guard=guard,
+    )
+    inject = AsyncMock()
+    pause = AsyncMock()
+    resume = AsyncMock()
+    orch = SimpleNamespace(
+        affiliation=SimpleNamespace(resolve=lambda _sid: None),
+        pool=SimpleNamespace(get=lambda _sid: session),
+        has_running_runtime=lambda _sid: True,
+        pause_session=pause,
+        inject_prompt=inject,
+        resume_session=resume,
+    )
+    assert await SessionAPI(orch).send_message("s1", "继续方案 A") is False
+    inject.assert_awaited_once_with("s1", "继续方案 A")
+    pause.assert_not_awaited()
+    resume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_during_gate_question_wait_answers_gate_without_restarting_runtime() -> None:
+    """gate_question 等人工答复期间查询不计为活动：只注入消息，答复回到门禁。"""
+    session = Session(config=SessionConfig(name="worker", role="worker"))
+    session.state = SessionState.RUNNING
+    session.start_active()  # 查询进行中，随后停在门禁上等人
+    host = MagicMock()
+    host.get_reviewer_mode.return_value = "manual"
+    host.get_session.return_value = session
+    interceptor = ReviewerInterceptor(host, MagicMock(), MagicMock())
+    event = Event.create(
+        session_id=session.id,
+        iteration=1,
+        event_type="gate_question",
+        data={"tool_input": {}},
+    )
+
+    async def inject(_sid: str, text: str) -> None:
+        await session.inject_prompt(text)
+
+    pause = AsyncMock()
+    resume = AsyncMock()
+    orch = SimpleNamespace(
+        affiliation=SimpleNamespace(resolve=lambda _sid: None),
+        pool=SimpleNamespace(get=lambda _sid: session),
+        has_running_runtime=lambda _sid: True,
+        pause_session=pause,
+        inject_prompt=inject,
+        resume_session=resume,
+    )
+    answering = asyncio.create_task(getattr(interceptor, "_on_gate_question")(event))
+    try:
+        await asyncio.sleep(0)  # 让拦截器跑到等待人工答复处
+        assert session.is_query_active is False
+
+        assert await SessionAPI(orch).send_message(session.id, "继续方案 A") is False
+        answered = await asyncio.wait_for(answering, timeout=5)
+    finally:
+        answering.cancel()
+
+    pause.assert_not_awaited()
+    resume.assert_not_awaited()
+    assert answered.action == "block"
+    assert answered.feedback == "继续方案 A"
+    assert session.is_query_active is True
 
 
 def test_list_claude_sessions_discovers_other_user_home(tmp_path, monkeypatch):

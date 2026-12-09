@@ -19,6 +19,7 @@ import logging
 import os
 import time
 import traceback
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -92,6 +93,7 @@ class Session:
         self._active_since: float | None = None
 
         self._manual_prompt_queue: asyncio.Queue[str] = asyncio.Queue()
+        self._manual_prompt_lock = asyncio.Lock()
         self._feedback_prompt_queue: asyncio.Queue[str] = asyncio.Queue()
         self.waiting_for_auto_reply_fallback = False
         self._stop_requested: bool = False
@@ -343,12 +345,12 @@ class Session:
 
     # ── 运行时长记账（超时预算按实际运行计，暂停不消耗）─────────────
     def start_active(self) -> None:
-        """进入运行段（loop 每轮 query 前调用；幂等）。"""
+        """进入运行段（loop 每轮 query 前、gate_question 拿到人工答复后调用；幂等）。"""
         if self._active_since is None:
             self._active_since = time.monotonic()
 
     def settle_active(self) -> None:
-        """结算当前运行段到累计值（query 结束/暂停/停止时调用；幂等）。"""
+        """结算当前运行段到累计值（query 结束/暂停/停止、gate_question 等人工答复前调用；幂等）。"""
         if self._active_since is not None:
             self.active_seconds += time.monotonic() - self._active_since
             self._active_since = None
@@ -395,6 +397,15 @@ class Session:
     async def inject_feedback(self, feedback: str) -> None:
         """程序化反馈入队（FIFO，不释放问句停等）。"""
         await self._feedback_prompt_queue.put(feedback)
+
+    @property
+    def is_query_active(self) -> bool:
+        return self._active_since is not None
+
+    @asynccontextmanager
+    async def manual_prompt_guard(self):
+        async with self._manual_prompt_lock:
+            yield
 
     async def poll_manual_prompt(self) -> str | None:
         try:

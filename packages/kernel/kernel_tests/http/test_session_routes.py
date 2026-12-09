@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -345,7 +346,17 @@ async def test_subscription_hook_trust_error_maps_400(action) -> None:
 
 
 async def test_send_restores_evicted_session_before_inject_and_resume() -> None:
-    session = SimpleNamespace(state=SimpleNamespace(value="idle"))
+    """A restored idle session receives the message before its query resumes."""
+
+    @asynccontextmanager
+    async def guard():
+        yield
+
+    session = SimpleNamespace(
+        state=SimpleNamespace(value="idle"),
+        is_query_active=False,
+        manual_prompt_guard=guard,
+    )
     current = [None]
     steps: list[str] = []
 
@@ -366,6 +377,7 @@ async def test_send_restores_evicted_session_before_inject_and_resume() -> None:
         affiliation=SimpleNamespace(resolve=lambda _sid: None),
         pool=SimpleNamespace(get=lambda _sid: current[0]),
         restore_session_from_store=restore,
+        has_running_runtime=lambda _sid: False,
         inject_prompt=inject,
         resume_session=resume,
     )
