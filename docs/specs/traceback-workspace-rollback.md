@@ -4,7 +4,7 @@ title: "工作区隔离与节点回滚技术规格（git worktree 写者作用�
 status: Implemented
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-12-08
+updated: 2026-12-09
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 ---
@@ -39,7 +39,7 @@ related_adrs:
 - 回滚请求幂等：客户端操作号加预期代次校验；重复请求返回原结果，旧请求拒绝。
 - 未开启 traceback 或无有效检查点时明确拒绝文件回滚。
 - 无法建立安全隔离时显式失败（fail-fast），不自动降级。
-- git 子进程只出现在 `core/workspace/repository.py` 与 `core/workspace/integration.py`，由 `tests/architecture/` 的门禁强制；核心不 import 具体插件，插件经 SDK 端口使用核心能力。
+- git 子进程只出现在 `core/workspace/repository.py` 与 `core/workspace/integration.py`，由 `tests/architecture/` 的门禁强制；核心不 import 具体插件，插件经 SDK 端口使用核心能力。git 子进程的公共封装（环境、公共参数、启动与收尾）只有 `repository.py` 里的一份（§3），`integration.py` 引用它。
 - 工作区核心（`core/workspace/`）与检查点记录（`core/checkpoints.py`）只由 RunCoordinator 使用，内核其余模块不得 import；由 `tests/architecture/` 的门禁强制。
 - 不用 `getattr` 等字符串形态访问受保护成员。
 
@@ -108,11 +108,20 @@ stateDiagram-v2
 | 私有仓 | `<root>/.workflow-controller/scopes/<run_id>/repo.git`：独立对象库与 refs；`core.hooksPath` 置空；禁用换行归一并置空 text / filter 属性，保证基线逐字节一致 |
 | 根检出 | 不用 worktree：以 `GIT_DIR=<repo.git> GIT_WORK_TREE=<根目录>` 分离环境操作，根目录不出现任何内核 git 元数据。分离环境共用私有仓的索引，索引状态与根检出绑定——根检出操作（状态复核、检出重置）必须落在同一路径，落到别处会覆盖索引现场 |
 | 节点作用域工作区 | 标准 `git worktree add`（`.git` 指针在托管目录树内） |
-| 基线提交 | 全量导入工作树实际状态：脏文件、未跟踪文件、用户内部 git 状态（`.git` 复制到保留路径 `.workflow-controller-inner-git/`，独立一趟、不受 ignore 约束）；排除私有仓与工作区目录自身 |
+| 基线提交 | 全量导入工作树实际状态：脏文件、未跟踪文件、用户内部 git 状态（`.git` 复制到保留路径 `.workflow-controller-inner-git/`，独立一趟、不受 ignore 约束）；排除私有仓与工作区目录自身。主趟导入后索引里出现 gitlink（嵌套 git 仓 / 子模块；导入带 `--force`，被 ignore 的嵌套仓同样命中）即拒绝建树并移除本次创建的私有仓，同 Run 可重试——gitlink 在作用域工作区里只是空目录，其内容无法表达 |
 | 用户仓 | 完全不被修改（分支、HEAD、index、stash、hooks） |
 | 核心表 schema | 经 RunStore 统一迁移管理，不各建表 |
 
 托管作用域 worktree 与根检出保留托管 `.git` 指针，原项目 git 状态只作为保留路径下的基线内容存在（把保留路径直接改名回 `.git` 会摧毁托管指针，不可用）。
+
+**git 子进程封装**只有一份，住 `repository.py`，`integration.py` 引用它；门禁的出口清单仍是这两个模块。
+
+| 入口 | 用途 |
+|---|---|
+| `start_git(args, git_dir=, work_tree=, index_file=, cwd=)` | 按分离环境启动 git 子进程：剥掉分离变量残留后按需注入，带统一提交身份与公共开关（禁自动整理与签名），三条标准流接管道；git 缺失显式抛错 |
+| `run_git(args, …, input_bytes=)` | `start_git` 并等待结束：成功返回 stdout 原始字节，非零退出抛 `WorkspaceRepositoryError`（带退出码与 stderr 尾部） |
+
+以终态提交为例的调用链：`RunCoordinator._execute_workspace_terminal` → `WorkspaceManager.commit_scope_terminal` → 闸门内 `IntegrationCoordinator.commit_pending_state(target, exclude_pathspecs, message)` → `_run_target_git` → `_run_git` → `repository.run_git` → `start_git`。调用方给出参数列表，以及分离环境三元组（`git_dir` / `work_tree` / `index_file`）或工作区目录，取回 stdout 字节；环境拼装、公共参数与子进程启停归 `repository.py`，状态判定、路径构造与合并判定归 `integration.py`。错误约定不变：私有仓出口失败抛 `WorkspaceRepositoryError`（带退出码），集成出口把同一失败转成 `IntegrationCoordinatorError`；需要读退出码的判定（`merge-base --is-ancestor`、`rev-parse --verify`、`merge-tree`）直接用 `start_git`。
 
 ```text
 $WORK_DIR/
@@ -145,7 +154,7 @@ Git 分支名中的作用域键保留字母、数字、`_`、`-`，其余字符�
 | 回滚策略 | 含义 | 要求 |
 |---|---|---|
 | `checkpointed` | 随检查点 commit 流动，恢复即精确恢复 | `merge` 类默认即此 |
-| `rebuildable` | 确定性脚本重建 | 必须有脚本加验收；缺则退回 `checkpointed` |
+| `rebuildable` | 确定性脚本重建（脚本重建与验收未实现，目前只有留空与排除效果，§15） | 必须有脚本加验收；缺则退回 `checkpointed` |
 | `external` | 不在恢复范围 | 固定脚本重建核对 |
 
 **存储与恢复算法核心规则：每个作用域的检查点 commit 捕获全部 `checkpointed` 路径；集成时只把 `merge` 路径的 diff 应用到父树。**
@@ -154,7 +163,7 @@ Git 分支名中的作用域键保留字母、数字、`_`、`-`，其余字符�
 |---|---|---|---|---|
 | `merge` + `checkpointed`（默认） | ✓ | ✓（diff 应用） | 随基线检出 | reset + checkout 作用域分支 |
 | `writer_local` + `checkpointed` | ✓（`git add -f` 绕过 ignore） | ✗ | 从父作用域当前 commit 物化；首层从 `root_seed_checkpoint` 物化 | reset + checkout（含这些路径） |
-| `writer_local` + `rebuildable` | ✗ | ✗ | 留空，执行重建脚本 | 重跑重建脚本 |
+| `writer_local` + `rebuildable` | ✗ | ✗ | 留空（不执行重建脚本） | 留空（不重跑重建脚本） |
 | `shared_*` / `external` | ✗ | ✗ | 不处理 | 外部重建协议 |
 
 集成用按路径构造集成树：`git diff integration_base_commit..head -- <merge 路径集>` 生成补丁，在父闸门内应用到父树并提交；路径集相交时按 §8.1 档位处理（`git_merge` 档对相交路径取 merge-tree 三方合并结果入集成树，`strict` 档已在冲突检测拒绝、到不了本步）；`writer_local + checkpointed` 路径永远留在作用域分支与检查点里，不进集成 diff。
@@ -166,9 +175,9 @@ Git 分支名中的作用域键保留字母、数字、`_`、`-`，其余字符�
 
 误用后果：若用 `scope_base_commit` 做冲突基准，其包含的物化产物会被 diff 算成父侧删除，写者一修改 `op/build/x` 即误报 `fault.workspace_conflict`。
 
-**根的两个引用**：`root_seed_checkpoint`（原目录完整初始状态，含全部 checkpointed 路径，不可变）与 `root_integration_head`（merge 路径集成状态）。首层写者建区：检出自 `root_integration_head` → `writer_local + checkpointed` 路径从 seed 物化 → 物化结果先提交为 `scope_base_commit` → 发布 `scope_start` → 才允许 executor 启动（物化后工作树必然不同于集成头，不能拿集成头当检查点）。本地缓存跨作用域共享必须显式选择：重建（`rebuildable`）或提升为根种子；不得默认从集成头获得。指定上游复制（`inherit_from`）的类型已定义但建区尚未开放：携带绑定的建区请求被明确拒绝。
+**根的两个引用**：`root_seed_checkpoint`（原目录完整初始状态，含全部 checkpointed 路径，不可变）与 `root_integration_head`（merge 路径集成状态）。首层写者建区：检出自 `root_integration_head` → `writer_local + checkpointed` 路径从 seed 物化 → 物化结果先提交为 `scope_base_commit` → 发布 `scope_start` → 才允许 executor 启动（物化后工作树必然不同于集成头，不能拿集成头当检查点）。本地缓存跨作用域共享必须显式选择：重建（`rebuildable`，脚本重建未实现，§15）或提升为根种子；不得默认从集成头获得。指定上游复制（`inherit_from`）的类型已定义但建区尚未开放：携带绑定的建区请求被明确拒绝。
 
-铁律：凡标记 `rebuildable` 而无法给出确定性脚本与验收的路径，一律按 `checkpointed` 处理。GB 级构建产物建议声明为 `writer_local + rebuildable`：产物纳入检查点提交时，每轮打点的磁盘增量随轮数线性增长。
+铁律：凡标记 `rebuildable` 而无法给出确定性脚本与验收的路径，一律按 `checkpointed` 处理。GB 级构建产物纳入检查点提交时，每轮打点的磁盘增量随轮数线性增长，原设计是声明为 `writer_local + rebuildable` 交由脚本重建；脚本重建未实现期间（§15）这样声明只会让产物在每个作用域里留空，应改按 `checkpointed` 纳入或移出工作目录。
 
 ## 5. 生命周期与集成定序
 
@@ -409,7 +418,7 @@ PREPARED(expected_root_head, expected_root_epoch)
 → IntegrationLineRetracted 通知 → graph 失效集任务重跑、保留者不重跑 → 新代重建 → 操作日志收尾
 ```
 
-旧 root epoch 的完成回执、集成请求、回滚请求一律拒绝（换序省的是重跑，不是代次纪律）。各路径策略按 §4 恢复（checkpointed 随检查点、rebuildable 重跑、shared_* 与 external 不在恢复范围）。
+旧 root epoch 的完成回执、集成请求、回滚请求一律拒绝（换序省的是重跑，不是代次纪律）。各路径策略按 §4 恢复（checkpointed 随检查点、rebuildable 留空且不重跑脚本、shared_* 与 external 不在恢复范围）。
 
 **空集成作用域**（验收通过但未改动 merge 路径文件、集成线上没有集成提交）不阻塞回退，也不引入多余线动作：作为回退目标时无集成提交可撤——不参与回退点与谱系基准、免线位置与区间校验，直接进失效集废弃重建；目标集全部为空集成时回退点即当前集成头，线与根检出不动，root epoch 不推进（根代次只随线动：线不动时活动写者基线仍属当前代次，其集成照常受理，不因旧代次被拒）。作为保留者时线上无成果可重放，原样保留。保留者重放集为「最晚一条集成提交严格晚于回退点」的作用域——回退点之前的集成原样在线，不重放、不重复落提交；同作用域多次集成、回退点落在两次集成之间时按最晚一条判定（最早一条已不代表线上现状，撤下的是后一条）。空集成判定须以作用域分支对建区基线在集成路径上确无变更核对：分支仍带集成路径变更而线上无集成提交时显式拒绝，不静默按空集成跳过（提交信息前缀解析错位时真实改动不得留在线上）。
 
@@ -554,6 +563,17 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 
 **重建触发**：树配置随全新建树落盘到树目录（先于私有仓根引用）。树不在内存时，不携带配置的工作区动作（废弃、回退）、产物读取与作用域查询按盘上配置重建；run 已无运行时（终态）或盘上没有树配置（未开启工作区隔离）时不重建，按各自语义结束。建树按运行时互斥：建树窗口里并发到场的重建者等待后直接取到已登记的树，只建一次。
 
+**构造与检查时机**：树运行时的构造函数只装配对象，不起子进程、不读盘；两处检查落在首次用到的时候。
+
+| 阶段 | git 版本探测 | 操作账加载 |
+|---|---|---|
+| 启动（全新建树） | `WorkspaceTreeRuntime.initialize()` 入口先 `await integration.require_git_version()`，早于树配置与私有仓落盘 | 首个读写操作账的工作区动作触发，在工作线程读盘 |
+| 恢复（私有仓已存在） | 同上，早于深度恢复 | 深度恢复「对操作日志」一步的 `pending_operations()` 触发，同样在工作线程 |
+| 执行 | 协调器的每个 git 入口先查已探测标记，未探测才探测 | 加载完成后的访问只读内存 |
+
+- 版本探测每个协调器实例至多成功一次（未探测 → 已满足）；git 缺失、版本过低或输出无法解析时每次都抛 `IntegrationCoordinatorError`、不置位，环境修复后重试即重新探测。探测中被取消不置位，此时尚无任何落盘。
+- 操作账的读写入口共七个，都先确保已加载：`begin`、`record_new_head`、`commit`、`abandon`、`resolve`（读行并写行）、`get`、`pending_operations`（只读）。加载按实例单飞一次（未加载 → 已加载）；加载中被取消不置位，下次访问重新加载。记账落盘（`_persist`）仍是事件循环上的同步整账重写（§15）。
+
 **作用域记录核对**（工作区树运行时不在位时的重建）：
 
 1. **读表**：从 `scopes` 表读出该树的全部行（§7）装入作用域记录——状态、两层代次、工作区引用、双基线与属主取自行，根代次取自根行；闸门状态归 `running`。装载校验恰好一个根、父子引用闭合且全部行自根可达——环或根外游离行会让遍历静默漏行甚至挂死，显式失败、不装载。
@@ -603,7 +623,7 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 
 | 案例要素 | 形态 |
 |---|---|
-| `$WORK_DIR/op/build/` 旧打包产物 | `writer_local + rebuildable`（确定性重建脚本 + 验收；无法保证则改 `checkpointed`） |
+| `$WORK_DIR/op/build/` 旧打包产物 | `writer_local + rebuildable`（确定性重建脚本 + 验收；无法保证则改 `checkpointed`；脚本重建未实现，§15） |
 | 节点超时 → 回滚 → resume | §9.1 异步状态机 |
 | 探测读外部安装（工具链、硬件） | `external`：固定脚本重建核对 |
 | 上游与本任务并行写同一文档 | claims 预检（`claims.enforce` 开启时）拒绝；默认只登记，集成时按 §8.1 档位判定 |
@@ -626,7 +646,7 @@ traceback:
       shared_readonly: []
       shared_exclusive: []
       external: []
-      rebuild_scripts:           # rebuildable 必须给出脚本 + 验收，缺省按 checkpointed
+      rebuild_scripts:           # rebuildable 必须给出脚本 + 验收，缺省按 checkpointed；脚本暂不执行（§15）
         "op/build/**": {cmd: "tools/rebuild-op-build.sh", verify: "tools/verify-op-build.sh"}
   claims:
     enforce: false
@@ -694,20 +714,22 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 | 1 | `git_merge` 档合并结果未经验收 | 调用方与被调方各改一半时，语义冲突运行期才暴露；关键路径改 `strict` 档或开 `claims.enforce`；集成审计留痕（merge-path diff）支撑事后归因 |
 | 2 | `strict` 档的路径集预检有漏判 | 预检比的是写者对建区基线的净 diff：并发写者 z 与 b 改同一行、z 先集成、后到的 a（基线含 z）把该行改回基线内容、b 再集成时路径集不相交而被放行，线上是未经任何人验收的组合。修法方向是按集成提交逐个比对路径集，属设计变更 |
 | 3 | 工作区就绪前的节点状态窗口 | 节点先于工作区就绪置 running，`/state` 的节点状态与「是否已有检查点」之间有窗口；运行中事件的 `checkpoint` 引用以建区回执后的派发时点为准，不受影响 |
-| 4 | 磁盘 | 多工作区各带一份 writer_local 副本；对象库共享、writer_local 不进集成线、集成后默认释放；大体积构建产物用 `rebuildable` |
+| 4 | 磁盘 | 多工作区各带一份 writer_local 副本；对象库共享、writer_local 不进集成线、集成后默认释放；大体积构建产物暂无省盘手段（`rebuildable` 重建未实现，见第 19 条） |
 | 5 | 回收策略未定 | 工作区树与检查点行随 run 数据保留，跨 Run 的保留期限与「被外部引用的检查点不被淘汰」尚无策略 |
 | 6 | 节点内 `$WORK_DIR` 绝对路径引用 | 需迁移：注入 `WORKSPACE_DIR`，`WORK_DIR` 对写者指向其工作区（§3） |
 | 7 | 基线过期 | 长节点运行期间父集成前进：接受冻结视图，不自动 rebase |
 | 8 | 用户手动改根检出 | 下一次集成在闸门内把根检出的未提交修改落为根侧提交并参与冲突检测；回退受理时根检出须干净，否则拒绝 |
 | 9 | 同一目录并发开两个开启隔离的 Run | 不支持：没有目录级互斥，两棵树会争夺同一根检出 |
-| 10 | git 版本 | 三方合并写法要求 `git merge-tree` ≥ 2.38、worktree ≥ 2.5；版本探测不满足即 fail-fast |
-| 11 | 嵌套 git 仓 / 子模块 | 不提供专门支持；无法安全表达的路径应声明为不入集成线 |
+| 10 | git 版本 | 三方合并写法要求 `git merge-tree` ≥ 2.38、worktree ≥ 2.5；版本探测不满足即 fail-fast，探测时机见 §11 |
+| 11 | 嵌套 git 仓 / 子模块 | 基线里不提供专门支持：主趟导入出现 gitlink 即拒绝建树（§3）。运行期在工作区里新出现的嵌套仓按 gitlink 落账，不做专门处理（§8.1） |
 | 12 | 节点 agent 自行执行 git 命令 | 未实现拦截与核验（协作式定位，§2.1）；作用域分支或 `.git` 指针被移动后，后续操作按失败处理，不做自动修复 |
 | 13 | verifier 与 executor 共用作用域 | verifier 没有独立作用域；需要独立验收现场时留待案例 |
 | 14 | 隔离不是安全边界 | 协作式保证（§2.1）；对抗性需求另立 OS 级 / 沙箱强化项 |
 | 15 | `inherit_from` 未开放 | 类型已定义，携带绑定的建区请求被拒绝（§4） |
 | 16 | 换图与回滚两步 | 没有整体原子性，失败语义见 §10 |
 | 17 | 工作区配置不随重载变更 | 已发过工作区动作的 Run 上，改动了总开关、manifest、冲突档位或 claims 档位的重载被拒绝（§10）；要换配置须新建 Run |
+| 18 | 操作日志整账重写 | 每次状态迁移把全部操作 JSON 同步重写一遍且不清理（§11）：单个 run 可接受，长 run 线性变慢 |
+| 19 | `rebuildable` 重建未实现 | 声明只产生留空与排除效果：建区不从 seed 物化、不进检查点提交与集成线；重建脚本与验收从不调用，回滚后同样留空。需要产物在位的路径暂按 `checkpointed` 纳入或移出工作目录 |
 
 ## 16. 测试层次
 
@@ -725,7 +747,7 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 2. **冲突（两档）**：`git_merge` 档同文件不相交 hunk 并行写自动合并放行、真实合并冲突拒绝；`strict` 档 §8.1 全部路径事件对均拒绝；payload 含路径与双方身份。
 3. **闸门**：操作期间作用域静止（结构性断言 + 后台排空注入测试）；绝不在活动脏工作区合并。
 4. **集成定序**：验收通过 → `awaiting_integration` → 集成成功才 `passed`；冲突时未通过。
-5. **路径策略四组合**（§4 表）行为正确；缺脚本的 rebuildable 自动按 checkpointed。
+5. **路径策略四组合**（§4 表）的进线、物化、留空与排除各按其维度生效；`rebuildable` 建区留空、不进检查点提交与集成线，重建脚本不执行（§15）；缺脚本的 rebuildable 自动按 checkpointed。
 6. **未合并节点回滚（异步）**：op 返回 operation_id；文件 / 作用域记录 / 会话三态一致；scope epoch+1、旧回执被拒；失效集外零变化；重复请求幂等。
 7. **已合并回滚**：root epoch+1；旧 root epoch 请求被拒；谱系失效集正确（基线谱系不含目标的写者保留不重跑、含目标的失效重跑）；各路径策略按 §4 恢复。
 8. **幂等键**：同 `client_op_id` 返回原结果；`expected_epoch` 不匹配拒绝；合法新请求不误吞；同 `client_op_id` 携带不同目标 / 检查点返回冲突错误。
@@ -754,3 +776,4 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 31. **树换代检查点卫生**：树目录已不在而同根记录行仍在时，全新建树把旧代检查点行与作用域记录行一并清掉；同库别的树的行不受影响。
 32. **修复闭环协议**：以暂停调用为序列起点——暂停 → 导出 → 重载（模拟修复）→ 异步回滚 → 轮询至完成后 resume → 下游继续 → 整图完成；回执可核对，旧代次检查点请求被拒。
 33. **重载不改工作区配置**：已发过工作区动作的 Run 上，改动了总开关或 manifest 的重载被拒绝，Run 保持原定义与暂停态；尚未发过工作区动作时新配置随首个建区动作生效。
+34. **嵌套仓拒绝建树**：根目录含嵌套 git 仓 / 子模块时基线导入显式失败并点名 gitlink 路径，不留私有仓；移除嵌套仓的 `.git` 后可直接重试建树。

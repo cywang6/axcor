@@ -20,6 +20,9 @@ refs 完全独立于用户仓；根检出以 ``GIT_DIR``/``GIT_WORK_TREE`` 分�
 （脏文件、未跟踪文件、用户 ``.git`` 的保留路径镜像），产出根双引用：seed 为
 全量不可变基线，集成线头只含 merge 路径状态。首层作用域自集成头检出、从
 seed 物化 writer_local 路径后提交建区基线。
+
+git 子进程的公共封装（环境、公共参数、启动与收尾）只在本模块定义一份，
+另一个出口 ``integration.py`` 引用它。
 """
 
 from __future__ import annotations
@@ -32,6 +35,8 @@ __all__ = [
     "ScopeWorkspace",
     "WorkspaceRepository",
     "WorkspaceRepositoryError",
+    "run_git",
+    "start_git",
 ]
 
 import asyncio
@@ -67,6 +72,9 @@ _SCOPE_KEY_SAFE_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
 
 # 每次 checkout 传入的路径数上限，避免超长命令行
 _CHECKOUT_PATH_CHUNK = 200
+
+# 基线含 gitlink 时错误里最多点名的路径数
+_GITLINK_REPORT_LIMIT = 10
 
 # 私有仓统一提交身份（经环境变量注入，不落任何全局配置）
 _GIT_IDENTITY_ENV = {
@@ -127,6 +135,65 @@ class WorkspaceRepositoryError(RuntimeError):
         self.returncode = returncode
 
 
+def _gitlink_rejection(gitlinks: Sequence[str]) -> str:
+    """基线含 gitlink 时的拒绝理由：点名路径，并说明可行的处置。"""
+    listed = ", ".join(gitlinks[:_GITLINK_REPORT_LIMIT])
+    if len(gitlinks) > _GITLINK_REPORT_LIMIT:
+        listed += f" …（共 {len(gitlinks)} 处）"
+    return (
+        "基线含嵌套 git 仓或子模块（gitlink），其内容在作用域工作区里只是空目录，"
+        f"拒绝建树：{listed}。请移除嵌套仓的 .git、将其移出根目录，或不开启工作区隔离"
+    )
+
+
+async def start_git(
+    args: Sequence[str],
+    *,
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
+    index_file: Path | None = None,
+    cwd: Path | None = None,
+) -> asyncio.subprocess.Process:
+    """按分离环境约定启动 git 子进程（带公共开关，三条标准流接管道）；git 缺失显式抛错。"""
+    try:
+        return await asyncio.create_subprocess_exec(
+            "git",
+            *_GIT_COMMON_ARGS,
+            *args,
+            cwd=str(cwd) if cwd is not None else None,
+            env=_git_env(git_dir, work_tree, index_file),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise WorkspaceRepositoryError("git 不可用") from exc
+
+
+async def run_git(
+    args: Sequence[str],
+    *,
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
+    index_file: Path | None = None,
+    cwd: Path | None = None,
+    input_bytes: bytes | None = None,
+) -> bytes:
+    """启动 git 子进程并等待结束：成功返回 stdout 原始字节，非零退出显式抛错（带退出码与 stderr 尾部）。"""
+    proc = await start_git(
+        args, git_dir=git_dir, work_tree=work_tree, index_file=index_file, cwd=cwd
+    )
+    stdout_bytes, stderr_bytes = await proc.communicate(input_bytes)
+    if proc.returncode != 0:
+        # stderr 仅供诊断，替换非法字节即可
+        stderr = stderr_bytes.decode("utf-8", "replace")
+        raise WorkspaceRepositoryError(
+            f"git {' '.join(args)} 失败（rc={proc.returncode}）：{stderr.strip()[-500:]}",
+            returncode=proc.returncode,
+        )
+    return stdout_bytes
+
+
 @dataclass(frozen=True)
 class RootRefs:
     """根双引用：seed 检查点与集成线头。"""
@@ -185,7 +252,7 @@ class WorkspaceRepository:
         return f"{_SCOPE_BRANCH_PREFIX}{_escape_scope_key(scope_key)}"
 
     async def import_baseline(self, *, writer_local_pathspecs: Sequence[str]) -> RootRefs:
-        """导入基线并建立根双引用；私有仓已存在或 git 缺席时拒绝。"""
+        """导入基线并建立根双引用；私有仓已存在、git 缺失或基线含 gitlink 时拒绝。"""
         if shutil.which("git") is None:
             raise WorkspaceRepositoryError("git 不可用")
         if self.repo_dir.exists():
@@ -195,6 +262,11 @@ class WorkspaceRepository:
         self.repo_dir.mkdir(parents=True)
         await self._init_bare_repo()
         await self._add_root_worktree_state()
+        gitlinks = await self._list_gitlinks()
+        if gitlinks:
+            # 校验失败不留半成品私有仓：同 run 的重试须再次走到本检查，而不是落到恢复路径
+            await asyncio.to_thread(shutil.rmtree, self.repo_dir, ignore_errors=True)
+            raise WorkspaceRepositoryError(_gitlink_rejection(gitlinks))
         staging_dir = await asyncio.to_thread(self._stage_inner_git_mirror)
         try:
             if staging_dir is not None:
@@ -306,6 +378,15 @@ class WorkspaceRepository:
         shutil.copytree(user_git_dir, staging_dir / INNER_GIT_RESERVED_PATH, symlinks=True)
         return staging_dir
 
+    async def _list_gitlinks(self) -> list[str]:
+        """索引里成为 gitlink 的路径（嵌套 git 仓 / 子模块在基线里只是空目录引用）。"""
+        out = await self._run_repo_git(
+            ["ls-files", "--stage", "-z"], work_tree=self.root_dir, cwd=self.root_dir
+        )
+        return [
+            record.partition("\t")[2] for record in out.split("\0") if record.startswith("160000 ")
+        ]
+
     async def _add_staged_mirror(self, staging_dir: Path) -> None:
         """独立趟把保留路径镜像加进索引（不受主趟排除约束）。"""
         await self._run_repo_git(
@@ -402,44 +483,18 @@ class WorkspaceRepository:
         cwd: Path | None = None,
         stdin_text: str | None = None,
     ) -> str:
-        """执行 git 子进程：分离环境显式注入，成功返回 stdout。"""
+        """执行 git 子进程并返回 stdout 文本。"""
         stdin_bytes = (
             stdin_text.encode("utf-8", "surrogateescape") if stdin_text is not None else None
         )
-        stdout_bytes = await self._execute_git(
-            args, env=_git_env(git_dir, work_tree, index_file), cwd=cwd, stdin_bytes=stdin_bytes
+        stdout_bytes = await run_git(
+            args,
+            git_dir=git_dir,
+            work_tree=work_tree,
+            index_file=index_file,
+            cwd=cwd,
+            input_bytes=stdin_bytes,
         )
         # stdout 可能再经 stdin 交给 git（ls-files 输出进 update-index/checkout）：
-        # surrogateescape 保证非 UTF-8 路径字节可往返；stderr 仅供诊断，替换非法字节即可
+        # surrogateescape 保证非 UTF-8 路径字节可往返
         return stdout_bytes.decode("utf-8", "surrogateescape")
-
-    async def _execute_git(
-        self,
-        args: Sequence[str],
-        *,
-        env: dict[str, str],
-        cwd: Path | None,
-        stdin_bytes: bytes | None,
-    ) -> bytes:
-        """启动 git 子进程并等待结束：非零退出显式抛错（携带退出码与 stderr 尾部）。"""
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "git",
-                *_GIT_COMMON_ARGS,
-                *args,
-                cwd=str(cwd) if cwd is not None else None,
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except FileNotFoundError as exc:
-            raise WorkspaceRepositoryError("git 不可用") from exc
-        stdout_bytes, stderr_bytes = await proc.communicate(stdin_bytes)
-        if proc.returncode != 0:
-            stderr = stderr_bytes.decode("utf-8", "replace")
-            raise WorkspaceRepositoryError(
-                f"git {' '.join(args)} 失败（rc={proc.returncode}）：{stderr.strip()[-500:]}",
-                returncode=proc.returncode,
-            )
-        return stdout_bytes
