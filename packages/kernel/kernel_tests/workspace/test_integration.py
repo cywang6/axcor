@@ -27,6 +27,7 @@ from workflow_controller.core.workspace.integration import (
     ConflictPolicy,
     IntegrationConflict,
     IntegrationCoordinator,
+    IntegrationCoordinatorError,
     IntegrationSuccess,
     WorkspaceTarget,
 )
@@ -36,7 +37,7 @@ from workflow_controller.core.workspace.repository import (
     WorkspaceRepository,
 )
 
-from ._support import make_user_root, run_git
+from ._support import fake_git_version, make_user_root, run_git
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -138,15 +139,9 @@ async def test_disjoint_paths_from_parallel_writers_both_integrated(tmp_path: Pa
 
 
 async def test_commit_pending_state_with_only_untracked_nested_repo_files(tmp_path: Path) -> None:
-    """嵌套仓未跟踪文件保持原样，外层仅在索引有差异时提交。"""
+    """运行期新出现的嵌套仓落为 gitlink；此后其未跟踪文件保持原样，外层仅在索引有差异时提交。"""
     root = tmp_path / "root"
     root.mkdir()
-    nested = root / "nested"
-    nested.mkdir()
-    run_git(["init", "--quiet"], nested)
-    (nested / "source.txt").write_text("nested baseline\n", encoding="utf-8")
-    run_git(["add", "source.txt"], nested)
-    run_git(["commit", "--quiet", "-m", "nested baseline"], nested)
     repository = WorkspaceRepository(root, "run-1")
     manifest = WorkspaceManifest()
     refs = await repository.import_baseline(
@@ -156,6 +151,18 @@ async def test_commit_pending_state_with_only_untracked_nested_repo_files(tmp_pa
     target = WorkspaceTarget(path=root, separated_env=True)
     excludes = manifest.git_line_commit_exclude_specs()
 
+    # 基线拒绝嵌套仓；运行期在根检出里新出现的嵌套仓经一次状态提交落为 gitlink
+    nested = root / "nested"
+    nested.mkdir()
+    run_git(["init", "--quiet"], nested)
+    (nested / "source.txt").write_text("nested baseline\n", encoding="utf-8")
+    run_git(["add", "source.txt"], nested)
+    run_git(["commit", "--quiet", "-m", "nested baseline"], nested)
+    linked_head = await coordinator.commit_pending_state(
+        target, exclude_pathspecs=excludes, message="nested repo appears"
+    )
+    assert linked_head != refs.integration_head
+
     # 嵌套仓里的未跟踪文件让外层 status 报脏，暂存却什么都不产生
     scratch = nested / "scratch.txt"
     scratch.write_text("keep this file\n", encoding="utf-8")
@@ -164,15 +171,15 @@ async def test_commit_pending_state_with_only_untracked_nested_repo_files(tmp_pa
     head = await coordinator.commit_pending_state(
         target, exclude_pathspecs=excludes, message="only nested dirt"
     )
-    assert head == refs.integration_head
+    assert head == linked_head
     assert scratch.read_text(encoding="utf-8") == "keep this file\n"
 
     (root / "result.txt").write_text("new result\n", encoding="utf-8")
     head = await coordinator.commit_pending_state(
         target, exclude_pathspecs=excludes, message="real change"
     )
-    assert head != refs.integration_head
-    assert await coordinator.changed_paths(refs.integration_head, head, ()) == ["result.txt"]
+    assert head != linked_head
+    assert await coordinator.changed_paths(linked_head, head, ()) == ["result.txt"]
 
 
 async def test_git_merge_policy_auto_merges_disjoint_hunks_of_same_file(tmp_path: Path) -> None:
@@ -458,3 +465,33 @@ async def test_git_merge_policy_judges_by_mergeability(tmp_path: Path, pair: _Ev
         assert isinstance(outcome, IntegrationConflict), f"真冲突事件对被误放行：{outcome!r}"
         primary = pair.merge_conflict_path or pair.overlap_path
         assert primary in outcome.conflict_paths
+
+
+async def test_git_below_merge_tree_minimum_is_rejected_before_first_git_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """git 版本低于三方合并写法要求：首次 git 调用即拒绝，不落到任何 git 子命令。"""
+    log = fake_git_version(tmp_path / "bin", monkeypatch, version="2.37.9")
+    coordinator = IntegrationCoordinator(WorkspaceRepository(tmp_path / "root", "run-1"))
+
+    with pytest.raises(IntegrationCoordinatorError, match="git 版本过低"):
+        await coordinator.changed_paths("a", "b", ("*",))
+
+    assert log.read_text(encoding="utf-8").splitlines() == ["--version"]
+
+
+async def test_git_version_is_probed_once_before_first_git_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """版本探测在首次 git 调用前发生，每个协调器只做一次。"""
+    log = fake_git_version(tmp_path / "bin", monkeypatch, version="2.45.0")
+    coordinator = IntegrationCoordinator(WorkspaceRepository(tmp_path / "root", "run-1"))
+
+    assert await coordinator.is_ancestor("a", "b")
+    assert await coordinator.commit_exists("a")
+
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "--version",
+        "merge-base",
+        "rev-parse",
+    ]
