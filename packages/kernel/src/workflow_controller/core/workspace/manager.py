@@ -17,15 +17,20 @@
 建区经私有仓完成检出与物化、记录登记激活，全程走三阶段操作日志；
 集成前先落父侧与写者侧的未提交状态，再交集成协调器按两档判定并
 入父树；废弃先把换代落账、再物理移除目标及后代工作区；释放把已
-集成或已废弃的工作区裁剪掉、分支保留。本模块不直接调 git，一切
-git 操作经私有仓与集成协调器。
+集成或已废弃的工作区裁剪掉、分支保留。内层 git 托管下，建区按线点
+快照恢复节点的真实内层仓、终态提交后捕获内层快照、集成与回退把外层
+文件线与托管内层历史线的引用同批发布、废弃前把内层与文件状态备份到
+引用。本模块不直接调 git，一切 git 操作经私有仓与集成协调器。
 """
 
 from __future__ import annotations
 
+import asyncio
+import shutil
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -48,8 +53,33 @@ from workflow_controller.core.workspace.gate import (
     QuiesceOutcome,
     ScopeGate,
 )
+from workflow_controller.core.workspace.inner_git import (
+    CONFLICT_INNER_NESTED,
+    INNER_BASELINE_REF,
+    INNER_LINE_REF,
+    PUBLISH_OP_KIND,
+    PUBLISH_PENDING,
+    PUBLISH_PUBLISHED,
+    PUBLISH_SKIPPED,
+    InnerGitBackup,
+    InnerGitConflictError,
+    InnerGitPublishOutcome,
+    InnerGitState,
+    InnerHead,
+    inner_backup_ref,
+    inner_point_ref,
+    inner_scope_ref,
+    workspace_backup_ref,
+)
+from workflow_controller.core.workspace.inner_line import (
+    InnerIntegrationPlan,
+    InnerLineCoordinator,
+    InnerReplaySource,
+    RefTarget,
+)
 from workflow_controller.core.workspace.integration import (
     IntegrationConflict,
+    IntegrationPlan,
     ReplayStep,
     WorkspaceTarget,
 )
@@ -58,7 +88,11 @@ from workflow_controller.core.workspace.oplog import (
     SagaOperation,
     operation_marker,
 )
-from workflow_controller.core.workspace.repository import ROOT_INTEGRATION_REF, ROOT_SEED_REF
+from workflow_controller.core.workspace.repository import (
+    ROOT_INTEGRATION_REF,
+    ROOT_SEED_REF,
+    RootRefs,
+)
 from workflow_controller.core.workspace.scope_tree import (
     INITIAL_EPOCH,
     AbandonedScope,
@@ -74,7 +108,6 @@ if TYPE_CHECKING:
     from workflow_controller.core.workspace.manifest import WorkspaceManifest
     from workflow_controller.core.workspace.oplog import SagaOplog
     from workflow_controller.core.workspace.repository import (
-        RootRefs,
         ScopeWorkspace,
         WorkspaceRepository,
     )
@@ -89,6 +122,8 @@ __all__ = [
 
 # 后台写进程排空钩子：入参为作用域标识
 BackgroundDrainHook = Callable[[str], Awaitable[None]]
+# 集成点检查点落账钩子：外层线头 → 内层快照的映射随引用发布写入检查点表
+IntegrationRecorder = Callable[..., Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -115,6 +150,23 @@ class ScopeQuiesceFailedError(WorkspaceManagerError):
     """作用域闸门不可静止：操作未执行，按故障收尾。"""
 
 
+def _backup_refs(backups: Iterable[InnerGitBackup]) -> list[list[object]]:
+    """备份引用清单的落账形态（操作结果与回执之间往返）。"""
+    return [
+        [item.scope_id, item.scope_epoch, item.backup_ref, item.workspace_backup_ref]
+        for item in backups
+    ]
+
+
+def _backups_of(payload: object) -> tuple[InnerGitBackup, ...]:
+    """从操作结果读回备份引用清单；没有即空。"""
+    return tuple(
+        InnerGitBackup(str(item[0]), int(item[1]), str(item[2]), str(item[3]))
+        for item in (payload if isinstance(payload, list) else [])
+        if isinstance(item, list) and len(item) == 4
+    )
+
+
 class WorkspaceManager:
     """一棵作用域树的工作区编排入口。"""
 
@@ -128,9 +180,21 @@ class WorkspaceManager:
         integration_coordinator: IntegrationCoordinator,
         drain_background_writers: BackgroundDrainHook | None = None,
         claims_enforce: bool = False,
+        inner_git: bool = False,
     ) -> None:
-        """装配编排所需的记录、日志、清单、协调器、排空钩子与 claims 档位。"""
+        """装配编排所需的记录、日志、清单、协调器、排空钩子、claims 档位与内层 git 档位。"""
         self._repository = repository
+        self._inner_git = inner_git
+        self._inner_line_coordinator: InnerLineCoordinator | None = (
+            InnerLineCoordinator(
+                repository=repository,
+                integration=integration_coordinator,
+                manifest=manifest,
+            )
+            if inner_git
+            else None
+        )
+        self._integration_recorder: IntegrationRecorder | None = None
         self._tree = scope_tree
         self._oplog = oplog
         self._manifest = manifest
@@ -139,6 +203,17 @@ class WorkspaceManager:
         self._claims = ClaimsRegistry()
         self._claims_enforce = claims_enforce
         self._gates: dict[str, ScopeGate] = {}
+
+    @property
+    def _inner_line(self) -> InnerLineCoordinator:
+        """托管内层历史线协调器；只在开启内层 git 托管的分支里使用。"""
+        if self._inner_line_coordinator is None:
+            raise WorkspaceManagerError("内层 git 托管未开启，没有托管内层历史线")
+        return self._inner_line_coordinator
+
+    def bind_integration_recorder(self, recorder: IntegrationRecorder) -> None:
+        """接入集成点检查点落账入口（树运行时装配后调用）。"""
+        self._integration_recorder = recorder
 
     async def initialize_root(
         self,
@@ -152,9 +227,12 @@ class WorkspaceManager:
         root_workspace_dir 显式指定根检出落点（默认根目录本身）：单会话
         树的原目录须保持基线不动，集成线检出落在树目录内的内部目录。
         """
-        refs = await self._repository.import_baseline(
-            writer_local_pathspecs=self._manifest.git_writer_local_specs(),
-        )
+        if self._inner_git:
+            refs = await self._import_baseline_with_inner_git()
+        else:
+            refs = await self._repository.import_baseline(
+                writer_local_pathspecs=self._manifest.git_writer_local_specs(),
+            )
         await self._tree.create_root_scope(
             scope_id=scope_id,
             owner_ref=owner_ref,
@@ -166,6 +244,25 @@ class WorkspaceManager:
         )
         return refs
 
+    async def _import_baseline_with_inner_git(self) -> RootRefs:
+        """文件基线之外单独导入内层基线；任一步失败都在根作用域记录落表之前，清树目录后上抛。"""
+        try:
+            refs = await self._repository.import_baseline(
+                writer_local_pathspecs=self._manifest.git_writer_local_specs(),
+                mirror_inner_git=False,
+            )
+            baseline = await self._repository.inner.import_baseline(
+                integration_head=refs.integration_head
+            )
+        except Exception:
+            await asyncio.to_thread(shutil.rmtree, self._repository.tree_dir, ignore_errors=True)
+            raise
+        return RootRefs(
+            seed_checkpoint=refs.seed_checkpoint,
+            integration_head=refs.integration_head,
+            inner_baseline=baseline,
+        )
+
     async def prepare_scope_workspace(
         self, request: PrepareScopeWorkspace
     ) -> ScopeWorkspacePrepared:
@@ -175,6 +272,10 @@ class WorkspaceManager:
             raise WorkspaceManagerError("继承绑定建区尚未开放：先经检查点记录解析")
         if request.spec.scope_kind is ScopeKind.ROOT:
             raise WorkspaceManagerError("根作用域须经初始化建立")
+        if self._inner_git and parent.scope_kind is not ScopeKind.ROOT:
+            raise WorkspaceManagerError(
+                f"内层 git 托管本期只支持集成根下的节点作用域，不能在 {parent.scope_id} 下建区"
+            )
         if parent.state is not ScopeState.ACTIVE:
             raise WorkspaceManagerError(
                 f"父作用域非活动态不能建子：{parent.scope_id}（{parent.state.value}）"
@@ -191,11 +292,16 @@ class WorkspaceManager:
             if conflicts:
                 raise ClaimRejectedError(request.scope_key, claims, conflicts)
 
+        inner_base: str | None = None
         async with self._quiesced(parent.scope_id):
             if parent.scope_kind is ScopeKind.ROOT:
                 base = await self._repository.resolve_ref(ROOT_INTEGRATION_REF)
                 materialize_from = await self._repository.resolve_ref(ROOT_SEED_REF)
                 materialize_specs = self._manifest.git_materialize_specs()
+                if self._inner_git:
+                    inner_base = await self._repository.resolve_ref(inner_point_ref(base))
+                    if inner_base is None:
+                        raise WorkspaceManagerError(f"建区基线缺少内层 git 快照：{base}")
             else:
                 base = await self._coordinator.commit_pending_state(
                     self._target_for(parent),
@@ -214,6 +320,7 @@ class WorkspaceManager:
                     "scope_id": request.scope_key,
                     "parent_scope_id": parent.scope_id,
                     "branch": self._repository.scope_branch_for(workspace_scope_key),
+                    **({"inner_snapshot": inner_base} if inner_base is not None else {}),
                 },
             )
             workspace = await self._create_workspace_guarded(
@@ -223,8 +330,15 @@ class WorkspaceManager:
                 materialize_specs=materialize_specs,
                 client_op_id=request.client_op_id,
                 workspace_dir=request.workspace_dir,
+                inner_base=inner_base,
             )
             await self._oplog.record_new_head(request.client_op_id, workspace.base_commit)
+            if inner_base is not None:
+                await self._repository.inner.update_refs(
+                    [
+                        f"update {self._scope_mirror_ref(request.scope_key, epoch, 'base')} {inner_base}"
+                    ]
+                )
             workspace_ref = self._format_workspace_ref(workspace)
             if existing is not None:
                 await self._tree.begin_attempt(
@@ -262,6 +376,7 @@ class WorkspaceManager:
             base_commit=workspace.base_commit,
             integration_base_commit=base,
             workspace_path=workspace.path.as_posix(),
+            inner_snapshot=inner_base,
         )
 
     async def integrate_scope(
@@ -280,9 +395,17 @@ class WorkspaceManager:
         parent = await self._require_scope(record.parent_scope_id)
         await self._tree.require_baseline_current(record.scope_id)
         integration_base_commit = record.integration_base_commit
-        writer_path, _writer_branch = self._require_workspace(record)
-        writer_target = WorkspaceTarget(path=writer_path, separated_env=False)
+        writer_target = self._target_for(record)
         parent_target = self._target_for(parent)
+        if self._inner_git:
+            return await self._integrate_with_inner_git(
+                request=request,
+                record=record,
+                parent=parent,
+                integration_base_commit=integration_base_commit,
+                writer_target=writer_target,
+                parent_target=parent_target,
+            )
 
         async with (
             self._quiesced(record.scope_id),
@@ -429,6 +552,17 @@ class WorkspaceManager:
                 root_checkout, self._manifest.git_line_commit_exclude_specs()
             ):
                 raise WorkspaceManagerError("根检出存在未提交变化，先经集成落账再回退")
+            if self._inner_git:
+                return await self._retract_with_inner_git(
+                    client_op_id=client_op_id,
+                    plan=plan,
+                    retract_commit=retract_commit,
+                    current_head=current_head,
+                    expected_root_epoch=expected_root_epoch,
+                    root=root,
+                    root_checkout=root_checkout,
+                    canonical=canonical,
+                )
             await self._oplog.begin(
                 client_op_id=client_op_id,
                 op_kind="retract_integration_line",
@@ -466,8 +600,8 @@ class WorkspaceManager:
                 new_root_epoch = expected_root_epoch
             abandoned: list[tuple[str, int]] = []
             for record in plan.invalidated:
-                for item in await self._abandon_scope_physically(record):
-                    abandoned.append((item.scope_id, item.new_scope_epoch))
+                items, _backups = await self._abandon_scope_physically(record)
+                abandoned.extend((item.scope_id, item.new_scope_epoch) for item in items)
             result = IntegrationLineRetracted(
                 new_root_head=new_head,
                 new_root_epoch=new_root_epoch,
@@ -486,6 +620,192 @@ class WorkspaceManager:
                 },
             )
         return result
+
+    async def _replay_source(self, step: ReplayStep) -> InnerReplaySource:
+        """把一个保留写者的重放步补齐内层素材：建区快照、终态快照与原集成提交。"""
+        record = await self._require_scope(step.scope_id)
+        base = await self._scope_inner_snapshot(step.scope_id, record.scope_epoch, "base")
+        head = await self._scope_inner_snapshot(step.scope_id, record.scope_epoch, "head")
+        if base is None or head is None:
+            raise WorkspaceManagerError(f"保留者缺少内层 git 快照，无法重放：{step.scope_id}")
+        return InnerReplaySource(
+            scope_id=step.scope_id,
+            base_snapshot=base,
+            head_snapshot=head,
+            merge_commit=await self._scope_inner_snapshot(
+                step.scope_id, record.scope_epoch, "merge"
+            ),
+        )
+
+    async def _retract_with_inner_git(
+        self,
+        *,
+        client_op_id: str,
+        plan: _RetractionPlan,
+        retract_commit: str,
+        current_head: str,
+        expected_root_epoch: int,
+        root: ScopeRecord,
+        root_checkout: Path,
+        canonical: list[list[str]],
+    ) -> IntegrationLineRetracted:
+        """内层 git 托管下的集成线回退（两阶段）。
+
+        阶段 1 在闸门内构造：外层新线（含每个重放步的集成树）与内层线（自回退点
+        的线点快照起按原集成序重放保留者）都只产生对象，任一冲突零改动拒绝。
+        阶段 2 先备份被失效的两条线段，记下两条线的新头后同批发布，再做根检出
+        同步、集成点检查点行与失效作用域废弃。
+        """
+        line_steps = await self._coordinator.retract_line_steps(
+            target_commit=retract_commit,
+            replay=plan.preserved,
+            merge_pathspecs=self._manifest.git_diff_restriction_specs(),
+            client_op_id=client_op_id,
+        )
+        new_head = line_steps[-1].commit if line_steps else retract_commit
+        point = await self._repository.resolve_ref(inner_point_ref(retract_commit))
+        if point is None:
+            raise WorkspaceManagerError(f"回退点缺少内层 git 快照：{retract_commit}")
+        sources = [await self._replay_source(step) for step in plan.preserved]
+        try:
+            inner_plan = await self._inner_line.plan_retraction(
+                point_snapshot=point,
+                steps=list(zip(line_steps, sources, strict=True)),
+                client_op_id=client_op_id,
+            )
+        except InnerGitConflictError as exc:
+            raise WorkspaceManagerError(
+                f"保留者内层 git 重放冲突（{exc.kind.value}）：{exc.detail}；"
+                f"冲突引用 {list(exc.conflict_refs)}"
+                "（可将其一并纳入回滚目标，或改为从头运行）"
+            ) from exc
+        invalidated = [record.scope_id for record in plan.invalidated]
+        preserved = [step.scope_id for step in plan.preserved]
+        targets = [
+            *inner_plan.targets,
+            await self._inner_line.point_target(new_head, inner_plan.root_snapshot),
+        ]
+        line_backup: InnerGitBackup | None = None
+        if new_head != current_head:
+            # 被失效的两条线段先备份：内层是一个记录旧线头与旧根引用的快照，外层是旧线头
+            line_backup = self._line_backup_of(root, client_op_id)
+            await self._inner_line.backup_root_state(line_backup.backup_ref)
+            await self._repository.inner.update_refs(
+                [f"update {line_backup.workspace_backup_ref} {current_head}"]
+            )
+        await self._oplog.begin(
+            client_op_id=client_op_id,
+            op_kind="retract_integration_line",
+            expected_old_head=current_head,
+            scope_epoch=root.scope_epoch,
+            root_epoch=expected_root_epoch,
+            metadata={
+                "targets": canonical,
+                "target_commit": retract_commit,
+                "invalidated": invalidated,
+                "preserved": preserved,
+                "expected_inner_head": inner_plan.old_line or "",
+                "new_inner_head": inner_plan.new_line or "",
+                "inner_snapshot": inner_plan.root_snapshot,
+                "inner_refs": [[target.ref, target.new, target.old] for target in targets],
+                # 线段备份先于意图落定：补账路径据此把备份引用带回回执
+                "inner_line_backup": (
+                    [line_backup.backup_ref, line_backup.workspace_backup_ref]
+                    if line_backup is not None
+                    else None
+                ),
+            },
+        )
+        # 两条线的新头都是预先构造的提交：先记新头再发布，崩溃后恢复据此前滚补齐
+        await self._oplog.record_new_head(client_op_id, new_head)
+        await self._oplog.record_inner_head(client_op_id, inner_plan.new_line or "")
+        await self._inner_line.publish_retraction(
+            inner_plan,
+            outer_head=new_head,
+            current_head=current_head,
+            extra_targets=targets[len(inner_plan.targets) :],
+        )
+        await self._coordinator.advance_root_checkout(root_checkout, new_head)
+        await self._record_integration_checkpoint(
+            outer_head=new_head,
+            inner_snapshot=inner_plan.root_snapshot,
+            status="retracted",
+        )
+        new_root_epoch = (
+            await self._tree.advance_root_epoch(expected_root_epoch=expected_root_epoch)
+            if new_head != current_head
+            else expected_root_epoch
+        )
+        abandoned, backups = await self._abandon_invalidated(invalidated)
+        if line_backup is not None:
+            backups.insert(0, line_backup)
+        result = IntegrationLineRetracted(
+            new_root_head=new_head,
+            new_root_epoch=new_root_epoch,
+            target_commit=retract_commit,
+            invalidated=tuple(abandoned),
+            preserved=tuple(preserved),
+            inner_git_backups=tuple(backups),
+        )
+        await self._oplog.commit(
+            client_op_id,
+            result={
+                "new_root_head": new_head,
+                "new_root_epoch": new_root_epoch,
+                "target_commit": retract_commit,
+                "invalidated": abandoned,
+                "preserved": preserved,
+                # 备份引用随结果落账：崩溃后同操作号重放的回执才能带回它们
+                **({"inner_git_backups": _backup_refs(backups)} if self._inner_git else {}),
+            },
+        )
+        return result
+
+    async def _abandon_invalidated(
+        self, scope_ids: Sequence[str]
+    ) -> tuple[list[tuple[str, int]], list[InnerGitBackup]]:
+        """逐个废弃失效作用域：已废弃的只取当前代次并读回已有备份，其余先备份再换代、移除工作区。"""
+        abandoned: list[tuple[str, int]] = []
+        backups: list[InnerGitBackup] = []
+        for scope_id in scope_ids:
+            settled = await self._tree.get_scope(scope_id)
+            if settled is None:
+                continue  # 不在记录内
+            if settled.state is ScopeState.DISCARDED:
+                abandoned.append((settled.scope_id, settled.scope_epoch))  # 崩溃前已废弃过
+                backups.extend(
+                    await self._backups_on_disk(
+                        [(settled.scope_id, settled.scope_epoch, settled.abandon_op_id)]
+                    )
+                )
+                continue
+            items, made = await self._abandon_scope_physically(settled)
+            abandoned.extend((item.scope_id, item.new_scope_epoch) for item in items)
+            backups.extend(made)
+        return abandoned, backups
+
+    async def _complete_inner_retraction(self, operation: SagaOperation, new_head: str) -> None:
+        """内层 git 托管下回退的内层侧补账：引用前滚到已记目标、根内层 HEAD 落定、集成点检查点行。"""
+        snapshot = str(operation.metadata.get("inner_snapshot") or "")
+        if not snapshot:
+            raise WorkspaceManagerError(f"回退操作缺少内层快照记录：{operation.client_op_id}")
+        raw_targets = operation.metadata.get("inner_refs", [])
+        targets = [
+            RefTarget(str(ref), str(new), str(old))
+            for ref, new, old in (raw_targets if isinstance(raw_targets, list) else [])
+        ]
+        try:
+            await self._inner_line.ensure_refs(targets)
+        except InnerGitConflictError as exc:
+            raise WorkspaceManagerError(
+                f"回退操作 {operation.client_op_id} 的内层引用与记录对不上账：{exc.detail}"
+            ) from exc
+        await self._inner_line.apply_root_head(
+            (await self._repository.inner.manifest(snapshot)).head
+        )
+        await self._record_integration_checkpoint(
+            outer_head=new_head, inner_snapshot=snapshot, status="retracted"
+        )
 
     def _retract_cached_or_reject(
         self,
@@ -516,6 +836,7 @@ class WorkspaceManager:
             target_commit=str(payload["target_commit"]),
             invalidated=tuple((str(i[0]), int(i[1])) for i in payload.get("invalidated", ())),
             preserved=tuple(str(i) for i in payload.get("preserved", ())),
+            inner_git_backups=_backups_of(payload.get("inner_git_backups")),
         )
 
     async def _validate_retract_target(
@@ -684,15 +1005,257 @@ class WorkspaceManager:
             raise WorkspaceManagerError(
                 f"作用域非活动态不能提交状态：{scope_id}（{record.state.value}）"
             )
-        writer_path, branch = self._require_workspace(record)
-        writer_target = WorkspaceTarget(path=writer_path, separated_env=False)
+        path, branch = self._require_workspace(record)
+        writer_target = self._target_for(record)
         async with self._quiesced(scope_id):
             commit = await self._coordinator.commit_pending_state(
                 writer_target,
                 exclude_pathspecs=self._manifest.git_scope_commit_exclude_specs(),
                 message=message,
             )
+            if self._inner_git:
+                # 内层快照紧跟外层提交：检查点行由调用方在其后落账
+                snapshot = await self._repository.inner.capture(
+                    path / ".git",
+                    work_tree=path,
+                    label=f"{scope_id} terminal e{record.scope_epoch}",
+                )
+                await self._repository.inner.update_refs(
+                    [
+                        f"update {self._scope_mirror_ref(scope_id, record.scope_epoch, 'head')} {snapshot}"
+                    ]
+                )
         return commit, branch
+
+    async def _integrate_with_inner_git(
+        self,
+        *,
+        request: IntegrateScope,
+        record: ScopeRecord,
+        parent: ScopeRecord,
+        integration_base_commit: str,
+        writer_target: WorkspaceTarget,
+        parent_target: WorkspaceTarget,
+    ) -> ScopeIntegrated | ScopeIntegrationRejected:
+        """内层 git 托管下的集成（两阶段）。
+
+        阶段 1 在闸门内做外层文件计划与内层计划：全部是只读判定与对象构造，
+        文件冲突与四类内层冲突都在引用移动之前判定、零改动拒绝。阶段 2 把外层
+        线头与内层全部引用放进同一个事务发布，随后同步根检出、落集成点检查点行。
+        """
+        message = f"integrate {record.scope_id}\n\n{operation_marker(request.client_op_id)}"
+        async with (
+            self._quiesced(record.scope_id),
+            self._quiesced(parent.scope_id),
+        ):
+            writer_head = await self._coordinator.commit_pending_state(
+                writer_target,
+                exclude_pathspecs=self._manifest.git_scope_commit_exclude_specs(),
+                message=f"scope {record.scope_id} terminal state",
+            )
+            parent_head = await self._coordinator.commit_pending_state(
+                parent_target,
+                exclude_pathspecs=self._parent_state_exclude_pathspecs(parent),
+                message=f"parent state before integrating {record.scope_id}",
+            )
+            planned = await self._plan_inner_integration(
+                scope_id=record.scope_id,
+                scope_epoch=record.scope_epoch,
+                parent_scope_id=parent.scope_id,
+                integration_base_commit=integration_base_commit,
+                writer_head=writer_head,
+                parent_head=parent_head,
+                writer_target=writer_target,
+                message=message,
+                client_op_id=request.client_op_id,
+            )
+            if isinstance(planned, IntegrationConflict):
+                await self._tree.set_state(record.scope_id, ScopeState.CONFLICTED)
+                self._claims.release(record.scope_id)
+                return ScopeIntegrationRejected(
+                    scope_id=record.scope_id,
+                    parent_scope_id=parent.scope_id,
+                    conflict=planned,
+                )
+            inner_plan, file_plan = planned
+            await self._oplog.begin(
+                client_op_id=request.client_op_id,
+                op_kind="integrate_scope",
+                expected_old_head=parent_head,
+                scope_epoch=record.scope_epoch,
+                root_epoch=record.root_epoch,
+                metadata={
+                    "scope_id": record.scope_id,
+                    "parent_scope_id": parent.scope_id,
+                    "writer_head": writer_head,
+                    "integration_base_commit": integration_base_commit,
+                    "expected_inner_head": inner_plan.old_line or "",
+                    "new_inner_head": inner_plan.new_line or "",
+                    "inner_snapshot": inner_plan.root_snapshot,
+                },
+            )
+            try:
+                await self._inner_line.publish_integration(inner_plan, parent_head=parent_head)
+            except Exception:
+                # 引用事务整体失败即两条线都没动：意图当场放弃，同操作号可重试。
+                # 事务已落定而其后步骤失败的情形不走这里，由恢复按双头核对补账
+                if await self._repository.resolve_ref(ROOT_INTEGRATION_REF) == parent_head:
+                    await self._oplog.abandon(request.client_op_id)
+                raise
+            await self._oplog.record_new_head(request.client_op_id, inner_plan.outer_head)
+            await self._oplog.record_inner_head(request.client_op_id, inner_plan.new_line or "")
+            await self._settle_integration(
+                inner_plan, root_checkout=parent_target.path, status="ok"
+            )
+            await self._tree.set_state(record.scope_id, ScopeState.INTEGRATED)
+            self._claims.release(record.scope_id)
+            await self._oplog.commit(
+                request.client_op_id,
+                result={
+                    "new_parent_head": inner_plan.outer_head,
+                    "integrated_paths": list(file_plan.integrated_paths),
+                    "inner_line_head": inner_plan.new_line,
+                    "inner_snapshot": inner_plan.root_snapshot,
+                },
+            )
+        return ScopeIntegrated(
+            scope_id=record.scope_id,
+            parent_scope_id=parent.scope_id,
+            new_parent_head=inner_plan.outer_head,
+            integrated_paths=file_plan.integrated_paths,
+        )
+
+    async def _settle_integration(
+        self,
+        plan: InnerIntegrationPlan,
+        *,
+        root_checkout: Path,
+        status: str,
+    ) -> None:
+        """引用发布之后的幂等收尾：根内层 HEAD 落定、根检出同步、集成点检查点行。
+
+        正常流程与崩溃补账走同一入口，各步重复执行无副作用。
+        """
+        await self._inner_line.apply_root_head(
+            (await self._repository.inner.manifest(plan.root_snapshot)).head
+        )
+        if plan.outer_head != plan.parent_head:
+            await self._coordinator.advance_root_checkout(root_checkout, plan.outer_head)
+        await self._record_integration_checkpoint(
+            outer_head=plan.outer_head, inner_snapshot=plan.root_snapshot, status=status
+        )
+
+    async def _plan_inner_integration(
+        self,
+        *,
+        scope_id: str,
+        scope_epoch: int,
+        parent_scope_id: str,
+        integration_base_commit: str,
+        writer_head: str,
+        parent_head: str,
+        writer_target: WorkspaceTarget,
+        message: str,
+        client_op_id: str,
+    ) -> IntegrationConflict | tuple[InnerIntegrationPlan, IntegrationPlan]:
+        """阶段 1：外层文件计划与内层计划的只读判定与对象构造。"""
+        base_snapshot = await self._scope_inner_snapshot(scope_id, scope_epoch, "base")
+        head_snapshot = await self._scope_inner_snapshot(scope_id, scope_epoch, "head")
+        if base_snapshot is None or head_snapshot is None:
+            raise WorkspaceManagerError(f"作用域缺少内层 git 快照，无法集成：{scope_id}")
+        gitlinks = await self._coordinator.list_gitlinks(writer_target)
+        if gitlinks:
+            return self._inner_conflict(
+                kind=CONFLICT_INNER_NESTED,
+                paths=gitlinks,
+                scope_id=scope_id,
+                parent_scope_id=parent_scope_id,
+                base_commit=integration_base_commit,
+                writer_head=writer_head,
+                parent_head=parent_head,
+            )
+        file_plan = await self._coordinator.plan_writer_integration(
+            writer_scope_id=scope_id,
+            parent_scope_id=parent_scope_id,
+            base_commit=integration_base_commit,
+            writer_head=writer_head,
+            parent_head=parent_head,
+            merge_pathspecs=self._manifest.git_diff_restriction_specs(),
+        )
+        if isinstance(file_plan, IntegrationConflict):
+            return file_plan
+        outer_head = (
+            parent_head
+            if file_plan.merged_tree is None
+            else await self._coordinator.build_commit(
+                tree=file_plan.merged_tree, parents=[parent_head], message=message
+            )
+        )
+        try:
+            inner_plan = await self._inner_line.plan_integration(
+                outer_head=outer_head,
+                parent_head=parent_head,
+                scope_id=scope_id,
+                scope_epoch=scope_epoch,
+                scope_base=base_snapshot,
+                scope_head=head_snapshot,
+                plan=file_plan,
+                writer_paths=file_plan.integrated_paths,
+                writer_target=writer_target,
+                client_op_id=client_op_id,
+            )
+        except InnerGitConflictError as exc:
+            return self._inner_conflict(
+                kind=exc.kind.value,
+                refs=exc.conflict_refs,
+                scope_id=scope_id,
+                parent_scope_id=parent_scope_id,
+                base_commit=integration_base_commit,
+                writer_head=writer_head,
+                parent_head=parent_head,
+            )
+        return inner_plan, file_plan
+
+    @staticmethod
+    def _inner_conflict(
+        *,
+        kind: str,
+        scope_id: str,
+        parent_scope_id: str,
+        base_commit: str,
+        writer_head: str,
+        parent_head: str,
+        paths: Sequence[str] = (),
+        refs: Sequence[str] = (),
+    ) -> IntegrationConflict:
+        """内层 git 冲突的拒绝 payload：冲突项是引用名，嵌套仓冲突用 gitlink 路径。"""
+        return IntegrationConflict(
+            conflict_paths=tuple(paths),
+            writer_scope_id=scope_id,
+            parent_scope_id=parent_scope_id,
+            base_commit=base_commit,
+            writer_head=writer_head,
+            parent_head=parent_head,
+            conflict_kind=kind,
+            conflict_refs=tuple(refs),
+        )
+
+    def _scope_mirror_ref(self, scope_id: str, epoch: int, tail: str) -> str:
+        """作用域的内层镜像引用（base / head / merge）。"""
+        return inner_scope_ref(self._repository.escape_scope_key(scope_id), epoch, tail)
+
+    async def _scope_inner_snapshot(self, scope_id: str, epoch: int, tail: str) -> str | None:
+        """取作用域的内层镜像快照；镜像未登记返回 None。"""
+        return await self._repository.resolve_ref(self._scope_mirror_ref(scope_id, epoch, tail))
+
+    async def _record_integration_checkpoint(
+        self, *, outer_head: str, inner_snapshot: str, status: str
+    ) -> None:
+        """落集成点检查点行（经树运行时注入的入口；未注入时跳过，如纯管理器装配）。"""
+        if self._integration_recorder is not None:
+            await self._integration_recorder(
+                outer_head=outer_head, inner_snapshot=inner_snapshot, status=status
+            )
 
     async def abandon_scope(self, request: AbandonScope) -> ScopeAbandoned:
         """废弃作用域及后代：记录各自换代一次并落表，随后移除工作区。
@@ -709,46 +1272,146 @@ class WorkspaceManager:
             and target.abandon_op_id == request.client_op_id
             and target.scope_epoch == request.expected_scope_epoch + 1
         )
-        abandoned = (
-            await self._replayed_abandonment(target)
-            if replayed
-            else await self._abandon_scope_physically(
+        if replayed:
+            abandoned, backups = await self._replayed_abandonment(target, request.client_op_id)
+        else:
+            abandoned, backups = await self._abandon_scope_physically(
                 await self._tree.require_scope_epoch(
                     request.scope_id, request.expected_scope_epoch
                 ),
                 abandon_op_id=request.client_op_id,
             )
-        )
         return ScopeAbandoned(
             scope_id=request.scope_id,
             new_scope_epoch=abandoned[0].new_scope_epoch,
             abandoned_descendants=tuple(
                 (item.scope_id, item.new_scope_epoch) for item in abandoned[1:]
             ),
+            inner_git_backups=backups,
         )
 
-    async def _replayed_abandonment(self, target: ScopeRecord) -> list[AbandonedScope]:
-        """废弃请求重放的回执素材：目标与已废弃的后代各取当前代次。"""
+    async def _replayed_abandonment(
+        self, target: ScopeRecord, abandon_op_id: str
+    ) -> tuple[list[AbandonedScope], tuple[InnerGitBackup, ...]]:
+        """废弃请求重放的回执素材：目标与已废弃的后代各取当前代次，备份按确定性引用名读回。"""
         abandoned = [AbandonedScope(scope_id=target.scope_id, new_scope_epoch=target.scope_epoch)]
         abandoned.extend(
             AbandonedScope(scope_id=record.scope_id, new_scope_epoch=record.scope_epoch)
             for record in await self._tree.list_descendants(target.scope_id)
             if record.state is ScopeState.DISCARDED
         )
-        return abandoned
+        backups = await self._backups_on_disk(
+            (item.scope_id, item.new_scope_epoch, abandon_op_id) for item in abandoned
+        )
+        return abandoned, backups
+
+    def _line_backup_of(self, root: ScopeRecord, client_op_id: str) -> InnerGitBackup:
+        """被失效线段的备份引用（以根作用域名义；引用名按根代次与操作号确定）。"""
+        key = self._repository.escape_scope_key("line")
+        return InnerGitBackup(
+            scope_id=root.scope_id,
+            scope_epoch=root.root_epoch,
+            backup_ref=inner_backup_ref(key, root.root_epoch, client_op_id),
+            workspace_backup_ref=workspace_backup_ref(key, root.root_epoch, client_op_id),
+        )
+
+    def _scope_backup_of(
+        self, scope_id: str, new_epoch: int, abandon_op_id: str | None
+    ) -> InnerGitBackup:
+        """一个作用域在某次废弃里的备份引用（名字按作用域、新代次与操作号确定）。"""
+        key = self._repository.escape_scope_key(scope_id)
+        return InnerGitBackup(
+            scope_id=scope_id,
+            scope_epoch=new_epoch,
+            backup_ref=inner_backup_ref(key, new_epoch, abandon_op_id),
+            workspace_backup_ref=workspace_backup_ref(key, new_epoch, abandon_op_id),
+        )
+
+    async def _backups_on_disk(
+        self, items: Iterable[tuple[str, int, str | None]]
+    ) -> tuple[InnerGitBackup, ...]:
+        """按确定性的引用名读回崩溃前已生成的备份；没有备份的作用域不在内。"""
+        if not self._inner_git:
+            return ()
+        found: list[InnerGitBackup] = []
+        for scope_id, epoch, abandon_op_id in items:
+            backup = self._scope_backup_of(scope_id, epoch, abandon_op_id)
+            if await self._repository.resolve_ref(backup.backup_ref) is not None:
+                found.append(backup)
+        return tuple(found)
 
     async def _abandon_scope_physically(
         self, target: ScopeRecord, *, abandon_op_id: str | None = None
-    ) -> list[AbandonedScope]:
-        """记录各自换代一次并落表，随后才移除目标及后代工作区。"""
+    ) -> tuple[list[AbandonedScope], tuple[InnerGitBackup, ...]]:
+        """记录各自换代一次并落表，随后才移除目标及后代工作区。
+
+        内层 git 托管下先为仍在盘的工作区各留一份内层与文件状态备份——引用名
+        按新代次与操作号确定，崩溃后恢复按同一名字核对——备份不出即不废弃。
+        返回换代清单与备份引用（与换代清单同序，没有备份的作用域不在内）。
+        """
+        family = (target, *await self._tree.list_descendants(target.scope_id))
+        backups: dict[str, InnerGitBackup] = {}
+        if self._inner_git:
+            for record in family:
+                backup = await self._backup_scope(
+                    record, new_epoch=record.scope_epoch + 1, abandon_op_id=abandon_op_id
+                )
+                if backup is not None:
+                    backups[record.scope_id] = backup
         abandoned = await self._tree.abandon_scope(
             target.scope_id, expected_scope_epoch=target.scope_epoch, abandon_op_id=abandon_op_id
         )
         for item in abandoned:
             self._claims.release(item.scope_id)
-        for record in (target, *await self._tree.list_descendants(target.scope_id)):
+        for record in family:
             await self._release_workspace_if_present(record)
-        return abandoned
+        return abandoned, tuple(
+            backups[item.scope_id] for item in abandoned if item.scope_id in backups
+        )
+
+    async def _backup_scope(
+        self, record: ScopeRecord, *, new_epoch: int, abandon_op_id: str | None
+    ) -> InnerGitBackup | None:
+        """废弃前备份一个作用域：内层状态落成快照，文件状态落成提交，各挂一个备份引用。
+
+        new_epoch 是废弃后的代次（备份引用名按它确定）；工作区已不在盘即无物
+        可备（如已释放的作用域只做记录换代）。
+        """
+        if record.workspace_ref is None:
+            return None
+        path, _branch = self._parse_workspace_ref(record.workspace_ref)
+        if not path.exists():
+            return None
+        backup = self._scope_backup_of(record.scope_id, new_epoch, abandon_op_id)
+        git_dir = path / ".git"
+        if git_dir.is_dir():
+            snapshot = await self._repository.inner.capture(
+                git_dir,
+                work_tree=path,
+                label=f"{record.scope_id} backup e{new_epoch}",
+            )
+        else:
+            # 内层仓已不在：退回废弃前那一代的镜像快照
+            snapshot = await self._scope_inner_snapshot(
+                record.scope_id, new_epoch - 1, "head"
+            ) or await self._scope_inner_snapshot(record.scope_id, new_epoch - 1, "base")
+        if snapshot is None:
+            raise WorkspaceManagerError(
+                f"作用域 {record.scope_id} 的内层 git 仓缺失且没有可用的内层快照，"
+                f"拒绝删除工作区：{path}"
+            )
+        files_commit = await self._coordinator.build_state_commit(
+            self._target_for(record),
+            exclude_pathspecs=self._manifest.git_scope_commit_exclude_specs(),
+            message=f"scope {record.scope_id} backup before abandon",
+        )
+        await self._repository.inner.update_refs(
+            [
+                f"update {backup.backup_ref} {snapshot}",
+                f"update {backup.workspace_backup_ref} {files_commit}",
+            ]
+        )
+        return backup
 
     async def _release_workspace_if_present(self, record: ScopeRecord) -> None:
         """作用域的工作区仍在盘则移除（分支保留）；没有工作区引用则跳过。"""
@@ -756,6 +1419,28 @@ class WorkspaceManager:
             return
         path, _branch = self._parse_workspace_ref(record.workspace_ref)
         if path.exists():
+            await self.remove_workspace(path)
+
+    async def ensure_abandon_backup(self, record: ScopeRecord) -> None:
+        """已废弃作用域的工作区仍在盘时，移除前核对备份引用；缺失则按记录的操作号补备份。
+
+        备份先于换代落表，正常流程不会走到补备份；内层仓已损坏到无法备份时
+        拒绝移除（上抛），不丢任何提交。
+        """
+        if not self._inner_git:
+            return
+        backup = self._scope_backup_of(record.scope_id, record.scope_epoch, record.abandon_op_id)
+        if await self._repository.resolve_ref(backup.backup_ref) is not None:
+            return
+        await self._backup_scope(
+            record, new_epoch=record.scope_epoch, abandon_op_id=record.abandon_op_id
+        )
+
+    async def remove_workspace(self, path: Path) -> None:
+        """移除作用域工作区：worktree 形态连登记元数据一并移除，普通目录形态直接删目录。"""
+        if self._inner_git:
+            await self._repository.remove_workspace_dir(path)
+        else:
             await self._coordinator.release_worktree(path)
 
     async def release_scope(self, scope_id: str) -> ScopeRecord:
@@ -803,6 +1488,33 @@ class WorkspaceManager:
             )
         self._claims.release(scope_id)
         await self._tree.set_state(scope_id, ScopeState.INTEGRATED)
+        if self._inner_git:
+            # 两条线的引用已在同一事务里落定：补根内层 HEAD、根检出同步与集成点检查点行
+            root = await self._require_scope(str(self._tree.root_scope_id))
+            await self._settle_integration(
+                await self._integration_plan_of(operation),
+                root_checkout=self._target_for(root).path,
+                status="ok",
+            )
+
+    async def _integration_plan_of(self, operation: SagaOperation) -> InnerIntegrationPlan:
+        """由操作日志行重建已发布集成的内层计划（崩溃补账用；引用脚本无需再用）。"""
+        snapshot = str(operation.metadata.get("inner_snapshot") or "")
+        if not snapshot:
+            raise WorkspaceManagerError(f"集成操作缺少内层快照记录：{operation.client_op_id}")
+        new_head = operation.actual_new_head or ""
+        old_line = str(operation.metadata.get("expected_inner_head") or "") or None
+        new_line = str(operation.metadata.get("new_inner_head") or "") or None
+        return InnerIntegrationPlan(
+            outer_head=new_head,
+            parent_head=operation.expected_old_head,
+            old_line=old_line,
+            new_line=new_line,
+            root_snapshot=snapshot,
+            root_head=(await self._repository.inner.manifest(snapshot)).head,
+            targets=(),
+            line_moved=new_line is not None and new_line != old_line,
+        )
 
     async def complete_retraction_ledger(self, operation: SagaOperation) -> None:
         """集成线回退的崩溃补账：根检出重同步、根代次推进与失效废弃按已生效事实补齐。
@@ -824,6 +1536,8 @@ class WorkspaceManager:
             raise WorkspaceManagerError(f"作用域树尚未建立根作用域：{operation.client_op_id}")
         root_checkout = self._target_for(await self._require_scope(root_id)).path
         await self._coordinator.advance_root_checkout(root_checkout, new_head)
+        if self._inner_git:
+            await self._complete_inner_retraction(operation, new_head)
         # 线未动（已记新头即旧头）的回退不推进根代次；根行已是推进后的代次即已补账
         line_moved = new_head != operation.expected_old_head
         if line_moved:
@@ -835,17 +1549,21 @@ class WorkspaceManager:
                     f"根代次与回退操作对不上账：{operation.client_op_id}（current={current}）"
                 )
         # 收尾结果须列全失效集：编排层按回执里的作用域清单落失效账，重放时读的就是它
-        abandoned: list[tuple[str, int]] = []
-        for scope_id in operation.metadata.get("invalidated", ()):
-            record = await self._tree.get_scope(str(scope_id))
-            if record is None:
-                continue  # 不在记录内
-            if record.state is ScopeState.DISCARDED:
-                abandoned.append((record.scope_id, record.scope_epoch))  # 崩溃前已废弃过
-                continue
-            items = await self._abandon_scope_physically(record)
-            for item in items:
-                abandoned.append((item.scope_id, item.new_scope_epoch))
+        abandoned, backups = await self._abandon_invalidated(
+            [str(scope_id) for scope_id in operation.metadata.get("invalidated", ())]
+        )
+        line_backup = operation.metadata.get("inner_line_backup")
+        if isinstance(line_backup, list):
+            # 线段备份先于意图落定：补账路径据此把备份引用带回回执
+            backups.insert(
+                0,
+                InnerGitBackup(
+                    scope_id=root_id,
+                    scope_epoch=operation.root_epoch,
+                    backup_ref=str(line_backup[0]),
+                    workspace_backup_ref=str(line_backup[1]),
+                ),
+            )
         await self._oplog.commit(
             operation.client_op_id,
             result={
@@ -854,6 +1572,7 @@ class WorkspaceManager:
                 "target_commit": operation.metadata.get("target_commit"),
                 "invalidated": abandoned,
                 "preserved": list(operation.metadata.get("preserved", ())),
+                **({"inner_git_backups": _backup_refs(backups)} if self._inner_git else {}),
             },
         )
 
@@ -865,6 +1584,138 @@ class WorkspaceManager:
         """当前集成线头；引用缺失返回 None。"""
         return await self._repository.resolve_ref(ROOT_INTEGRATION_REF)
 
+    async def publish_inner_git(self, *, reason: str = "run_completed") -> InnerGitPublishOutcome:
+        """把托管内层历史安全发布到用户仓；用户仓漂移或根检出脏返回 pending，不覆盖。"""
+        if not self._inner_git:
+            return InnerGitPublishOutcome(
+                status=PUBLISH_SKIPPED, target_head=None, reason="inner_git_off"
+            )
+        inner = self._repository.inner
+        baseline = await self._repository.resolve_ref(INNER_BASELINE_REF)
+        if baseline is None:
+            raise WorkspaceManagerError("内层基线快照缺失，无法发布")
+        baseline_state = await inner.manifest(baseline)
+        line = await self._repository.resolve_ref(INNER_LINE_REF)
+        root_refs = await inner.root_refs()
+        root_head = await inner.root_head()
+        if line is None and baseline_state.head.commit is None:
+            return InnerGitPublishOutcome(status=PUBLISH_SKIPPED, target_head=None, reason=reason)
+        if line is None:
+            # 基线有历史而托管内层历史线的线头缺失：私有仓损坏，不能拿「未生」去覆盖用户仓
+            raise WorkspaceManagerError("托管内层历史线头缺失，无法发布")
+        target = InnerGitState(
+            head=InnerHead(symref=root_head.symref, commit=line),
+            refs=tuple(root_refs[name] for name in sorted(root_refs)),
+        )
+        drifted = await self._check_user_repo_drift(
+            baseline=baseline, baseline_state=baseline_state, target=target
+        )
+        if drifted:
+            return InnerGitPublishOutcome(
+                status=PUBLISH_PENDING,
+                target_head=line,
+                reason="user_repo_drifted",
+                conflict_refs=tuple(drifted),
+            )
+        root_id = self._tree.root_scope_id
+        if root_id is None:
+            raise WorkspaceManagerError("作用域树尚未建立根作用域，无法发布")
+        root = await self._require_scope(root_id)
+        root_checkout = self._target_for(root).path
+        if not await self._coordinator.root_status_clean(
+            root_checkout, self._manifest.git_line_commit_exclude_specs()
+        ):
+            return InnerGitPublishOutcome(
+                status=PUBLISH_PENDING,
+                target_head=line,
+                reason="root_checkout_dirty",
+            )
+        op_id = f"publish-inner-git:{line or 'unborn'}"
+        existing = await self._oplog.get(op_id)
+        if existing is not None and existing.phase is OperationPhase.COMMITTED:
+            payload = existing.result if isinstance(existing.result, dict) else {}
+            return InnerGitPublishOutcome(
+                status=PUBLISH_PUBLISHED,
+                target_head=line,
+                reason=str(payload.get("reason", reason)),
+                published_at=str(payload["published_at"]) if payload.get("published_at") else None,
+            )
+        # 操作号按目标头确定、参数取定值：发布中断后同一目标的重入命中同一行，
+        # 不因根代次或发起原因不同而撞「参数不一致」
+        await self._oplog.begin(
+            client_op_id=op_id,
+            op_kind=PUBLISH_OP_KIND,
+            expected_old_head=baseline_state.head.commit or "unborn",
+            scope_epoch=INITIAL_EPOCH,
+            root_epoch=INITIAL_EPOCH,
+            metadata={"target_head": line},
+        )
+        await inner.publish_to_user(baseline=baseline, baseline_state=baseline_state, target=target)
+        await self._oplog.record_new_head(op_id, line or "unborn")
+        published_at = datetime.now(tz=UTC).isoformat()
+        await self._oplog.commit(
+            op_id,
+            result={
+                "status": PUBLISH_PUBLISHED,
+                "target_head": line,
+                "reason": reason,
+                "published_at": published_at,
+            },
+        )
+        return InnerGitPublishOutcome(
+            status=PUBLISH_PUBLISHED,
+            target_head=line,
+            reason=reason,
+            published_at=published_at,
+        )
+
+    async def _check_user_repo_drift(
+        self,
+        *,
+        baseline: str,
+        baseline_state: InnerGitState,
+        target: InnerGitState,
+    ) -> list[str]:
+        """校验用户仓是否漂移：HEAD、全部引用与暂存区语义指纹须等于基线或目标。"""
+        inner = self._repository.inner
+        root = self._repository.root_dir
+        user_git_dir = root / ".git"
+        if not user_git_dir.exists():
+            if baseline_state.head.commit is None and not baseline_state.refs:
+                return []
+            return ["HEAD"]
+        user_repo = await inner.read_repo(user_git_dir, work_tree=root)
+        drifted: list[str] = []
+        if user_repo.state.head not in (baseline_state.head, target.head):
+            drifted.append("HEAD")
+        before = baseline_state.ref_map()
+        after = target.ref_map()
+        live = user_repo.state.ref_map()
+        for name in sorted(set(before) | set(after) | set(live)):
+            old_obj = before[name].object if name in before else None
+            new_obj = after[name].object if name in after else None
+            cur_obj = live[name].object if name in live else None
+            if cur_obj not in (old_obj, new_obj):
+                drifted.append(name)
+        allowed_fps: list[tuple[object, ...]] = [await inner.snapshot_index_fingerprint(baseline)]
+        if target.head.commit is not None:
+            allowed_fps.append(
+                await inner.tree_fingerprint(await self._repository.commit_tree(target.head.commit))
+            )
+        user_fp = await inner.read_index_fingerprint(user_git_dir, root)
+        if user_fp not in allowed_fps:
+            drifted.append("index")
+        return drifted
+
+    async def export_inner_git_bundle(self, path: Path) -> Path:
+        """把托管内层历史线导出为只读 bundle 文件，不修改用户仓。"""
+        if not self._inner_git:
+            raise WorkspaceManagerError("未开启内层 git 托管，无法导出 bundle")
+        baseline = await self._repository.resolve_ref(INNER_BASELINE_REF)
+        if baseline is None:
+            raise WorkspaceManagerError("内层基线快照缺失，无法导出 bundle")
+        return await self._repository.inner.export_bundle(path, baseline=baseline)
+
     async def _create_workspace_guarded(
         self,
         *,
@@ -874,6 +1725,7 @@ class WorkspaceManager:
         materialize_specs: tuple[str, ...],
         client_op_id: str,
         workspace_dir: Path | None = None,
+        inner_base: str | None = None,
     ) -> ScopeWorkspace:
         """建区失败即清理半成品工作区与本次创建的分支并放弃操作意图，异常原样上抛。"""
         try:
@@ -883,6 +1735,7 @@ class WorkspaceManager:
                 materialize_from=materialize_from,
                 materialize_pathspecs=materialize_specs,
                 workspace_dir=workspace_dir,
+                inner_snapshot=inner_base,
             )
         except Exception:
             candidate = (
@@ -892,7 +1745,7 @@ class WorkspaceManager:
             )
             if candidate.exists():
                 with suppress(Exception):
-                    await self._coordinator.release_worktree(candidate)
+                    await self.remove_workspace(candidate)
             # worktree remove 不删分支：留下即让同键重试撞「分支已存在」。
             # 只删本次这一条，旧代次分支是回退重放的事实源
             with suppress(Exception):
@@ -937,7 +1790,15 @@ class WorkspaceManager:
         if record.scope_kind is ScopeKind.ROOT:
             path = Path(record.workspace_ref) if record.workspace_ref else self._repository.root_dir
             return WorkspaceTarget(path=path, separated_env=True)
-        path, _branch = self._require_workspace(record)
+        path, branch = self._require_workspace(record)
+        if self._inner_git:
+            # 普通目录工作区：外层经独立索引与作用域分支定位，不经 .git 指针
+            return WorkspaceTarget(
+                path=path,
+                separated_env=True,
+                index_file=self._repository.scope_index_file_for(path),
+                head_ref=f"refs/heads/{branch}",
+            )
         return WorkspaceTarget(path=path, separated_env=False)
 
     def _parent_state_exclude_pathspecs(self, parent: ScopeRecord) -> tuple[str, ...]:

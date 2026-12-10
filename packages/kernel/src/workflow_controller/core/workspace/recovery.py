@@ -31,6 +31,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from workflow_controller.core.checkpoints import CheckpointTrigger
+from workflow_controller.core.workspace.inner_git import (
+    INNER_BASELINE_REF,
+    INNER_LINE_REF,
+    PUBLISH_OP_KIND,
+    inner_point_ref,
+)
+from workflow_controller.core.workspace.manager import WorkspaceManagerError
 from workflow_controller.core.workspace.oplog import (
     OperationPhase,
     RecoveryAction,
@@ -101,8 +108,13 @@ async def rebuild_workspace_tree(
     checkpoints: CheckpointStore,
     oplog: SagaOplog,
     ledger: ScopeLedgerStore,
+    inner_git: bool = False,
 ) -> WorkspaceRecoveryReport:
-    """从记录表重建作用域记录，对操作日志与盘上事实核对；对不上账抛错（分叉即停）。"""
+    """从记录表重建作用域记录，对操作日志与盘上事实核对；对不上账抛错（分叉即停）。
+
+    inner_git 为真（内层 git 托管的树）时另核对：基线与当前线头的内层快照在、
+    活动作用域的内层仓与作用域索引在盘、双头操作两条线的实测头一致。
+    """
     report = WorkspaceRecoveryReport()
     head = await repository.resolve_ref(ROOT_INTEGRATION_REF)
     seed = await repository.resolve_ref(ROOT_SEED_REF)
@@ -110,6 +122,8 @@ async def rebuild_workspace_tree(
         raise WorkspaceRecoveryError(
             f"私有仓根双引用缺失（head={head}，seed={seed}），无法恢复工作区树"
         )
+    if inner_git:
+        await _verify_inner_snapshots(repository, head)
     rows = await ledger.list_for_tree()
     if not any(row.scope_kind is ScopeKind.ROOT for row in rows):
         raise WorkspaceRecoveryError(
@@ -132,6 +146,7 @@ async def rebuild_workspace_tree(
         root_scope_id=ledger.root_scope_id,
         scope_branches=_scope_branches(records),
         report=report,
+        inner_git=inner_git,
     )
     report.root_epoch = scope_tree.current_root_epoch
     # 核对可能改动行（补账、后代废弃），盘上核验与降级判定取核对后的账
@@ -141,11 +156,27 @@ async def rebuild_workspace_tree(
             continue
         path, branch = _workspace_location(record)
         if record.state in _LIVE_STATES:
-            await _verify_live_workspace(repository, record, path, branch)
+            await _verify_live_workspace(repository, record, path, branch, inner_git=inner_git)
         elif record.state in _RECLAIMED_STATES and path is not None and path.exists():
-            await integration.release_worktree(path)
+            try:
+                await manager.ensure_abandon_backup(record)
+            except WorkspaceManagerError as exc:
+                raise WorkspaceRecoveryError(
+                    f"作用域 {record.scope_id} 已废弃但备份无法建立，{exc}：停止恢复"
+                ) from exc
+            await manager.remove_workspace(path)
     await _restore_runtime_registries(manager, checkpoints, ledger.root_scope_id, settled, report)
     return report
+
+
+async def _verify_inner_snapshots(repository: WorkspaceRepository, head: str) -> None:
+    """内层 git 托管的恢复前提：基线内层快照与当前线头的线点快照都在，缺失即分叉。"""
+    if await repository.resolve_ref(INNER_BASELINE_REF) is None:
+        raise WorkspaceRecoveryError("内层 git 基线快照缺失：建树未完成或私有仓损坏，拒绝恢复")
+    if await repository.resolve_ref(inner_point_ref(head)) is None:
+        raise WorkspaceRecoveryError(
+            f"当前集成线头 {head} 没有对应的内层快照：外层与内层对不上账，拒绝恢复"
+        )
 
 
 async def _verify_live_workspace(
@@ -153,12 +184,23 @@ async def _verify_live_workspace(
     record: ScopeRecord,
     path: Path | None,
     branch: str,
+    *,
+    inner_git: bool,
 ) -> None:
-    """活动与待集成作用域的盘上核验：工作区目录与分支必须在，不在即作用域损坏。"""
+    """活动与待集成作用域的盘上核验：工作区目录与分支必须在，不在即作用域损坏。
+
+    内层 git 托管下还要求工作区里的内层 .git 与外层作用域索引在盘。
+    """
     if path is None or not path.exists():
         where = path if path is not None else "记录行没有工作区引用"
         raise WorkspaceRecoveryError(
             f"作用域损坏：{record.scope_id}（{record.state.value}）的工作区目录不在盘上：{where}"
+        )
+    if inner_git and not (
+        (path / ".git").is_dir() and repository.scope_index_file_for(path).is_file()
+    ):
+        raise WorkspaceRecoveryError(
+            f"作用域损坏：{record.scope_id}（{record.state.value}）的内层 git 仓或作用域索引不在盘上：{path}"
         )
     if branch and await repository.resolve_ref(f"refs/heads/{branch}") is None:
         raise WorkspaceRecoveryError(
@@ -229,13 +271,19 @@ async def _reconcile_oplog(
     root_scope_id: str,
     scope_branches: Mapping[str, str],
     report: WorkspaceRecoveryReport,
+    inner_git: bool,
 ) -> None:
     """操作日志三态核对：在操作所在的引用上取实测头，未生效放弃、已写补账、分叉即停。
 
     核对通过（操作已生效）的先补记录变更再收尾；补账幂等，补账后、收
-    口前再崩溃由下一次恢复跳过已落账的行。
+    口前再崩溃由下一次恢复跳过已落账的行。内层 git 托管下集成另核对
+    内层线头：两条线的引用同批移动，内层不是已记新头即报告分叉；回退与
+    发布的分流见各自的处理。
     """
     for operation in await oplog.pending_operations():
+        if operation.op_kind == PUBLISH_OP_KIND:
+            # 发布操作面向用户仓，幂等重入与漂移核对由 publish_inner_git 自行完成
+            continue
         if operation.op_kind == _RETRACT_OP_KIND:
             await _reconcile_retract(
                 oplog=oplog,
@@ -243,6 +291,7 @@ async def _reconcile_oplog(
                 manager=manager,
                 operation=operation,
                 report=report,
+                inner_git=inner_git,
             )
             continue
         ref, current_head = await _resolve_operation_head(
@@ -260,14 +309,34 @@ async def _reconcile_oplog(
             await oplog.abandon(operation.client_op_id)
             report.abandoned_op_ids.append(operation.client_op_id)
         elif decision.action is RecoveryAction.COMPLETE_LEDGER:
-            await _complete_ledger(manager, operation)
-            await oplog.commit(operation.client_op_id)
-            report.completed_op_ids.append(operation.client_op_id)
+            # 判据核验会给操作行补记新头：补账须按补记后的行，不能用核对前的快照
+            settled = await oplog.get(operation.client_op_id)
+            if settled is None:
+                raise WorkspaceRecoveryError(f"操作 {operation.client_op_id} 在核对后失踪")
+            if inner_git:
+                await _require_inner_head_applied(oplog, repository, settled)
+            await _complete_ledger(manager, settled)
+            await oplog.commit(settled.client_op_id)
+            report.completed_op_ids.append(settled.client_op_id)
         else:
             raise WorkspaceRecoveryError(
                 f"操作 {operation.client_op_id}（{operation.op_kind}）与引用 {ref} 对不上账："
                 f"{decision.detail}"
             )
+
+
+async def _require_inner_head_applied(
+    oplog: SagaOplog, repository: WorkspaceRepository, operation: SagaOperation
+) -> None:
+    """双头操作的内层侧核对：外层已生效时内层线头必须是已记新头，否则分叉即停。"""
+    if operation.op_kind not in (_INTEGRATE_OP_KIND, _RETRACT_OP_KIND):
+        return
+    inner_head = await repository.resolve_ref(INNER_LINE_REF)
+    if not await oplog.inner_head_applied(operation.client_op_id, current_inner_head=inner_head):
+        raise WorkspaceRecoveryError(
+            f"操作 {operation.client_op_id}（{operation.op_kind}）的内层线头与记录对不上账"
+            f"（inner={inner_head}）：分叉即停"
+        )
 
 
 async def _complete_ledger(manager: WorkspaceManager, operation: SagaOperation) -> None:
@@ -337,8 +406,14 @@ async def _reconcile_retract(
     manager: WorkspaceManager,
     operation: SagaOperation,
     report: WorkspaceRecoveryReport,
+    inner_git: bool,
 ) -> None:
-    """集成线回退的崩溃补账：已写补引用与落账、未生效放弃、分叉即停。"""
+    """集成线回退的崩溃补账：已写补引用与落账、未生效放弃、分叉即停。
+
+    内层 git 托管下不在这一步核对内层线头：回退先记新头、后发布事务，事务
+    未落时内层仍是旧头是合法中间态，由补账里的前滚补齐（引用出现第三方值
+    时前滚自己拒绝）。
+    """
     head = await repository.resolve_ref(ROOT_INTEGRATION_REF)
     if operation.phase is not OperationPhase.GIT_WRITTEN:
         if head != operation.expected_old_head:
@@ -355,6 +430,7 @@ async def _reconcile_retract(
             f"集成线回退 {operation.client_op_id} 与线头对不上账"
             f"（head={head}，actual={actual}）：分叉即停"
         )
-    # 补账各步幂等：引用推进与根检出重同步在补账内完成，落账前崩溃的窗口一并收敛
+    # 回退先记新头、后发布事务：内层仍是旧头是合法中间态，由补账里的前滚补齐收
+    # 敛（引用出现第三方值时补账自己拒绝）；这里只补账，不做内层核对
     await manager.complete_retraction_ledger(operation)
     report.completed_op_ids.append(operation.client_op_id)
