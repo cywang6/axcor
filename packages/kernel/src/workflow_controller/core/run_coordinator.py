@@ -128,8 +128,6 @@ from workflow_controller.plugin.run_driver import (
 from workflow_controller.plugin.workspace import (
     AbandonScope,
     CommitScopeTerminal,
-    InnerGitBackup,
-    InnerGitPublishResult,
     IntegrateScope,
     IntegrationLineRetracted,
     PrepareScopeWorkspace,
@@ -152,15 +150,7 @@ from workflow_controller.watchdog.fault import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        AsyncIterator,
-        Awaitable,
-        Callable,
-        Collection,
-        Iterable,
-        Mapping,
-        Sequence,
-    )
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 
     from workflow_controller.core.orchestrator import Orchestrator, SessionFacts
     from workflow_controller.core.runs import RunRecord, RunStore, SessionRunAffiliationRecord
@@ -860,45 +850,20 @@ def _node_id_of_context(context: str | None) -> str | None:
 
 
 def _workspace_conflict_payload(conflict: IntegrationConflict) -> dict[str, Any]:
-    """集成冲突的 run 键事件 payload：路径、双方身份、双侧提交与共同基准。"""
+    """集成冲突的 run 键事件 payload：路径、冲突种类、双方身份、双侧提交与共同基准。"""
     return {
         "scope_id": conflict.writer_scope_id,
         "parent_scope_id": conflict.parent_scope_id,
         "conflict_paths": list(conflict.conflict_paths),
         "conflict_kind": conflict.conflict_kind,
-        "conflict_refs": list(conflict.conflict_refs),
         "base_commit": conflict.base_commit,
         "writer_head": conflict.writer_head,
         "parent_head": conflict.parent_head,
     }
 
 
-def _sdk_inner_git_backups(backups: Iterable[Any]) -> tuple[InnerGitBackup, ...]:
-    """核心内层备份记录映射到 SDK 通知 DTO。"""
-    return tuple(
-        InnerGitBackup(
-            scope_id=item.scope_id,
-            scope_epoch=item.scope_epoch,
-            backup_ref=item.backup_ref,
-            workspace_backup_ref=item.workspace_backup_ref,
-        )
-        for item in backups
-    )
-
-
 WORKSPACE_INNER_GIT_ROLLBACK_EVENT = "workspace.inner_git_rollback"
 WORKSPACE_INNER_GIT_PUBLISH_EVENT = "workspace.inner_git_publish"
-
-
-def _sdk_publish_result(outcome: Any) -> InnerGitPublishResult:
-    """核心发布结论映射到 SDK DTO。"""
-    return InnerGitPublishResult(
-        status=outcome.status,
-        target_head=outcome.target_head,
-        reason=outcome.reason,
-        conflict_refs=tuple(outcome.conflict_refs),
-        published_at=outcome.published_at,
-    )
 
 
 class RunCoordinator:
@@ -973,8 +938,6 @@ class RunCoordinator:
         # stop 受理标记：_spawn 同步复查，关闭 mint→spawn 窗口竞态
         # （标记在 _spawn 拒绝拉起或 run 任务退出时清除）
         self._stop_marked: set[str] = set()
-        # 无运行时 run 的临时工作区树串行锁（显式发布与导出）
-        self._detached_tree_lock = asyncio.Lock()
         bus.observe(EventType.SESSION_OUTCOME, self._on_session_outcome_event)
         bus.observe(EventType.SESSION_STATE_CHANGED, self._on_session_state_event)
 
@@ -1603,139 +1566,43 @@ class RunCoordinator:
         """run 落终态并返回记录行。
 
         驱动的 FinishRun 与终态序列的落账都经此：已终态不覆账；completed 且开启
-        内层 git 托管时先做一次安全发布，发布失败落 failed，漂移或根检出脏照常完成。
+        内层 git 托管时先发布内层线，发布失败落 failed，用户仓被改动则照常完成。
         """
         existing = await self._run_store.get(run_id)
         if existing.status in TERMINAL_STATUSES:
             return existing
         if finish_status == RunStatus.COMPLETED.value:
-            failure = await self._publish_inner_git_on_completion(run_id)
+            failure = await self._publish_inner_git(run_id)
             if failure is not None:
                 return (
                     await self._run_store.finish(run_id, RunStatus.FAILED.value, error=failure)
                 ).record
         return (await self._run_store.finish(run_id, finish_status, error=error)).record
 
-    async def _publish_inner_git_on_completion(self, run_id: str) -> str | None:
-        """completed 落账前的内层 git 安全发布，返回让 Run 落 failed 的错误串（None = 照常完成）。
-
-        取树或发布的任何异常都按发布失败处理：Run 不带错误地停在非终态比落 failed 更糟。
-        """
+    async def _publish_inner_git(self, run_id: str) -> str | None:
+        """completed 落账前的内层线发布，返回让 Run 落 failed 的错误串（None 表示照常完成）。"""
         try:
             tree = await self._ensure_workspace_tree_if_running(run_id)
-            if tree is None or not tree.inner_git:
-                return None
-            outcome = await tree.publish_inner_git(reason="run_completed")
+            status = await tree.publish_inner_git() if tree is not None and tree.inner_git else None
         except Exception as exc:
             failure = f"inner_git_publish_failed: {type(exc).__name__}: {exc}"
             logger.warning("run %s 内层 git 发布失败：%s", run_id, failure, exc_info=True)
-            await self._emit_publish_event(
-                run_id,
-                status=PUBLISH_FAILED,
-                target_head=None,
-                reason=failure,
-                conflict_refs=(),
-            )
+            await self._emit_publish_event(run_id, status=PUBLISH_FAILED, reason=failure)
             return failure
-        await self._emit_publish_event(
-            run_id,
-            status=outcome.status,
-            target_head=outcome.target_head,
-            reason=outcome.reason,
-            conflict_refs=outcome.conflict_refs,
-        )
-        return (
-            f"inner_git_publish_failed: {outcome.reason}"
-            if outcome.status == PUBLISH_FAILED
-            else None
-        )
+        if status is not None:
+            await self._emit_publish_event(run_id, status=status, reason="run_completed")
+        return None
 
-    async def _emit_publish_event(
-        self,
-        run_id: str,
-        *,
-        status: str,
-        target_head: str | None,
-        reason: str,
-        conflict_refs: Sequence[str],
-    ) -> None:
+    async def _emit_publish_event(self, run_id: str, *, status: str, reason: str) -> None:
         """发布事件尽力落库，不中断终态收尾。"""
         try:
             await self._host.emit_run_event(
-                run_id,
-                WORKSPACE_INNER_GIT_PUBLISH_EVENT,
-                {
-                    "run_id": run_id,
-                    "status": status,
-                    "target_head": target_head,
-                    "reason": reason,
-                    "conflict_refs": list(conflict_refs),
-                },
+                run_id, WORKSPACE_INNER_GIT_PUBLISH_EVENT, {"status": status, "reason": reason}
             )
         except Exception:
             logger.warning(
                 "run %s 事件 %s 落库失败", run_id, WORKSPACE_INNER_GIT_PUBLISH_EVENT, exc_info=True
             )
-
-    async def publish_run_inner_git(self, run_id: str) -> InnerGitPublishResult:
-        """显式把已终态 run 的托管内层历史安全发布到用户仓；漂移返回 pending，不覆盖。"""
-        record = await self._run_store.get(run_id)
-        if record.status not in TERMINAL_STATUSES:
-            raise RuntimeError(f"run {run_id} 尚未终态（{record.status}），不能显式发布内层 git")
-        async with self._terminal_workspace_tree(run_id) as tree:
-            self._require_inner_git_tree(run_id, tree)
-            outcome = await tree.publish_inner_git(reason="explicit_publish")
-        await self._emit_publish_event(
-            run_id,
-            status=outcome.status,
-            target_head=outcome.target_head,
-            reason=outcome.reason,
-            conflict_refs=outcome.conflict_refs,
-        )
-        return _sdk_publish_result(outcome)
-
-    async def export_run_inner_git_bundle(
-        self, run_id: str, *, output_path: Path | None = None
-    ) -> Path:
-        """把 run 的托管内层历史线导出为只读 bundle 文件，不修改用户仓；运行中的 run 也可导出。"""
-        await self._run_store.get(run_id)
-        dest = output_path or (self.run_data_root(run_id) / f"{run_id}-inner-git.bundle")
-        async with self._terminal_workspace_tree(run_id) as tree:
-            self._require_inner_git_tree(run_id, tree)
-            return await tree.export_inner_git_bundle(dest)
-
-    @staticmethod
-    def _require_inner_git_tree(run_id: str, tree: WorkspaceTreeRuntime) -> None:
-        """内层 git 入口点的前置：树须开启内层 git 托管。"""
-        if not tree.inner_git:
-            raise RuntimeError(f"run {run_id} 未开启内层 git 托管，没有托管内层历史")
-
-    @contextlib.asynccontextmanager
-    async def _terminal_workspace_tree(self, run_id: str) -> AsyncIterator[WorkspaceTreeRuntime]:
-        """取 run 结束后的工作区树：已无运行时的 run 按盘上树配置临时建树（走恢复路径），用完即关。
-
-        run 仍有运行时（或刚退出、树尚未离场）时用既有取树入口，不另建第二棵树。
-        """
-        tree = await self._ensure_workspace_tree_if_running(run_id)
-        if tree is not None:
-            yield tree
-            return
-        config = await self._persisted_tree_config(run_id)
-        if config is None:
-            raise RuntimeError(f"run {run_id} 未开启工作区隔离，没有托管内层历史")
-        async with self._detached_tree_lock:
-            # 串行建立：同一个 run 的并发调用各建一棵树，会对同一私有仓与操作账并发恢复
-            detached = WorkspaceTreeRuntime(
-                config,
-                run_id,
-                CheckpointStore(self._run_store.db_path),
-                drain_background_writers=self._workspace_drain_hook,
-            )
-            try:
-                await detached.initialize()
-                yield detached
-            finally:
-                detached.close()
 
     async def sequence_run_terminal(
         self, run_id: str, *, finish_status: str | None, drain_timeout: float
@@ -2713,23 +2580,6 @@ class RunCoordinator:
             ),
         )
 
-    async def _emit_inner_git_rollback_events(
-        self, rt: RunRuntime, backups: Sequence[InnerGitBackup], *, context: str | None
-    ) -> None:
-        """回滚留有内层备份的每个作用域各落一条事件，带出内层与文件备份引用。"""
-        for backup in backups:
-            await self._emit_run_event_best_effort(
-                rt,
-                WORKSPACE_INNER_GIT_ROLLBACK_EVENT,
-                {
-                    "scope_id": backup.scope_id,
-                    "scope_epoch": backup.scope_epoch,
-                    "backup_ref": backup.backup_ref,
-                    "workspace_backup_ref": backup.workspace_backup_ref,
-                },
-                context=context,
-            )
-
     async def _emit_run_event_best_effort(
         self,
         rt: RunRuntime,
@@ -2743,6 +2593,27 @@ class RunCoordinator:
             await self._host.emit_run_event(rt.run_id, event_type, data, context=context)
         except Exception:
             logger.warning("run %s 事件 %s 落库失败", rt.run_id, event_type, exc_info=True)
+
+    async def _emit_inner_git_rollback_events(
+        self,
+        rt: RunRuntime,
+        tree: WorkspaceTreeRuntime,
+        abandoned: Sequence[tuple[str, int]],
+        *,
+        context: str | None,
+    ) -> None:
+        """被废弃的作用域留有内层快照时各落一条事件，带出备份引用（被撤销的提交可据此找回）。"""
+        if not tree.inner_git:
+            return
+        for scope_id, new_epoch in abandoned:
+            backup_ref = tree.inner_scope_ref(scope_id, new_epoch - 1)
+            if await tree.repository.resolve_ref(backup_ref) is not None:
+                await self._emit_run_event_best_effort(
+                    rt,
+                    WORKSPACE_INNER_GIT_ROLLBACK_EVENT,
+                    {"scope_id": scope_id, "scope_epoch": new_epoch - 1, "backup_ref": backup_ref},
+                    context=context,
+                )
 
     async def _execute_workspace_terminal(
         self, rt: RunRuntime, action: CommitScopeTerminal
@@ -2771,14 +2642,17 @@ class RunCoordinator:
             if scope is None:
                 raise RuntimeError(f"终态提交后作用域记录缺行：{action.scope_id}")
             integration_head = await tree.manager.current_integration_head()
-            inner_snapshot = await tree.inner_snapshot_of(scope, "head") if tree.inner_git else None
             checkpoint_id = await tree.record_lifecycle_checkpoint(
                 scope=scope,
                 trigger=CheckpointTrigger.TERMINAL,
                 workspace_commit=commit,
                 integration_commit=integration_head,
                 orchestration_state_ref=orchestration_ref,
-                inner_git_commit=inner_snapshot,
+                inner_git_commit=(
+                    await tree.inner_snapshot_of(scope.scope_id, scope.scope_epoch)
+                    if tree.inner_git
+                    else None
+                ),
             )
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
@@ -2856,7 +2730,6 @@ class RunCoordinator:
                 writer_head=conflict.writer_head,
                 parent_head=conflict.parent_head,
                 conflict_kind=conflict.conflict_kind,
-                conflict_refs=conflict.conflict_refs,
                 context=action.context,
             ),
         )
@@ -2897,15 +2770,18 @@ class RunCoordinator:
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
             return
-        sdk_backups = _sdk_inner_git_backups(abandoned.inner_git_backups)
-        await self._emit_inner_git_rollback_events(rt, sdk_backups, context=action.context)
+        await self._emit_inner_git_rollback_events(
+            rt,
+            tree,
+            [(abandoned.scope_id, abandoned.new_scope_epoch), *abandoned.abandoned_descendants],
+            context=action.context,
+        )
         self._notify(
             rt.run_id,
             ScopeAbandoned(
                 scope_id=abandoned.scope_id,
                 new_scope_epoch=abandoned.new_scope_epoch,
                 abandoned_descendants=abandoned.abandoned_descendants,
-                inner_git_backups=sdk_backups,
                 context=action.context,
             ),
         )
@@ -2961,8 +2837,9 @@ class RunCoordinator:
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
             return
-        sdk_backups = _sdk_inner_git_backups(result.inner_git_backups)
-        await self._emit_inner_git_rollback_events(rt, sdk_backups, context=action.context)
+        await self._emit_inner_git_rollback_events(
+            rt, tree, result.invalidated, context=action.context
+        )
         self._notify(
             rt.run_id,
             IntegrationLineRetracted(
@@ -2971,7 +2848,6 @@ class RunCoordinator:
                 target_commit=result.target_commit,
                 invalidated=result.invalidated,
                 preserved=result.preserved,
-                inner_git_backups=sdk_backups,
                 context=action.context,
             ),
         )
@@ -3050,8 +2926,7 @@ class RunCoordinator:
         await self._terminal.sequence(
             rt.run_id, finish_status=None, drain_timeout=STOP_DRAIN_TIMEOUT_S
         )
-        # 已终态（竞态落败，如扫掠期间 stop 先落账）在 finish_run 内跳过不覆账；
-        # completed 路径先做内层 git 安全发布，发布失败落 failed（发布异常已在其中处理完）
+        # 已终态（竞态落败，如扫掠期间 stop 先落账）不覆账；completed 路径先发布内层线
         with contextlib.suppress(Exception):
             await self.finish_run(rt.run_id, action.outcome.value, error=action.summary)
 

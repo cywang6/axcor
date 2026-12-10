@@ -1411,13 +1411,10 @@ class GraphDriver:
         if act is None or act.phase != _PHASE_INTEGRATION:
             return
         paths = ", ".join(note.conflict_paths)
-        refs = ", ".join(note.conflict_refs)
         if paths:
             reason = f"集成冲突: {paths}"
-        elif refs:
-            reason = f"集成冲突 ({note.conflict_kind}): {refs}"
-        elif note.conflict_kind and note.conflict_kind != "files":
-            reason = f"集成冲突 ({note.conflict_kind})"
+        elif note.conflict_kind != "files":
+            reason = f"集成冲突 ({note.conflict_kind}): 并行节点都改了工作区自己的 git"
         else:
             reason = "集成冲突"
         acc = (self._dag_node(act.node_id) or {}).get("acceptance") or {}

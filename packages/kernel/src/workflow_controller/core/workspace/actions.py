@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from workflow_controller.core.workspace.inner_git import InnerGitBackup
     from workflow_controller.core.workspace.integration import IntegrationConflict
     from workflow_controller.core.workspace.manifest import InheritBinding
     from workflow_controller.core.workspace.scope_tree import ScopeKind
@@ -126,7 +125,6 @@ class ScopeAbandoned:
     scope_id: str  # 已废弃的目标作用域标识
     new_scope_epoch: int  # 目标作用域的新代次
     abandoned_descendants: tuple[tuple[str, int], ...]  # 一并废弃的后代及其新代次
-    inner_git_backups: tuple[InnerGitBackup, ...] = ()  # 回滚前的内层与文件状态备份引用
 
 
 @dataclass(frozen=True)
@@ -145,4 +143,3 @@ class IntegrationLineRetracted:
     target_commit: str  # 回退点提交
     invalidated: tuple[tuple[str, int], ...] = ()  # 失效作用域及其新代次
     preserved: tuple[str, ...] = ()  # 按原集成序换序重放的保留者
-    inner_git_backups: tuple[InnerGitBackup, ...] = ()  # 失效作用域的回滚前备份引用

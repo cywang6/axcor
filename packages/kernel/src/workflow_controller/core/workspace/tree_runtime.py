@@ -58,7 +58,6 @@ from workflow_controller.plugin.workspace import RebuildScriptDecl, WorkspaceTre
 
 if TYPE_CHECKING:
     from workflow_controller.core.checkpoints import CheckpointStore
-    from workflow_controller.core.workspace.inner_git import InnerGitPublishOutcome
     from workflow_controller.core.workspace.manager import BackgroundDrainHook
 
 __all__ = [
@@ -202,7 +201,7 @@ class WorkspaceTreeRuntime:
         )
         if inner_git:
             self.manager.bind_integration_recorder(self.record_integration_checkpoint)
-        # 内层 git 托管档位：节点工作区带真实内层 .git，检查点同时登记内层快照
+        # 内层 git 托管档位：节点用工作区自己的仓，检查点同时登记内层快照
         self.inner_git = inner_git
         self.retain_after_merge = config.retain_after_merge
         self._config = config
@@ -314,7 +313,7 @@ class WorkspaceTreeRuntime:
     async def record_integration_checkpoint(
         self, *, outer_head: str, inner_snapshot: str, status: str
     ) -> str:
-        """落一行集成点检查点：把外层线头映射到该时刻的根内层快照（同一线头幂等覆盖）。"""
+        """落一行集成点检查点：把外层线头映射到该时刻的内层线快照（同一线头幂等覆盖）。"""
         root = await self.scope_tree.get_scope(self.root_scope_id)
         if root is None:
             raise WorkspaceRecoveryError("落集成点检查点时作用域记录缺少根作用域行")
@@ -340,18 +339,14 @@ class WorkspaceTreeRuntime:
         )
         return checkpoint_id
 
-    async def inner_snapshot_of(self, scope: ScopeRecord, tail: str) -> str | None:
-        """取作用域的内层镜像快照（base / head / merge）；未登记返回 None。"""
-        return await self.repository.resolve_ref(
-            inner_scope_ref(
-                self.repository.escape_scope_key(scope.scope_id), scope.scope_epoch, tail
-            )
-        )
+    async def inner_snapshot_of(self, scope_id: str, epoch: int) -> str | None:
+        """取作用域某代次最新的内层快照（终态捕获或移除前的补捕获）；没有返回 None。"""
+        return await self.repository.resolve_ref(self.inner_scope_ref(scope_id, epoch))
 
-    async def publish_inner_git(self, *, reason: str = "run_completed") -> InnerGitPublishOutcome:
-        """把托管内层历史安全发布到用户仓。"""
-        return await self.manager.publish_inner_git(reason=reason)
+    def inner_scope_ref(self, scope_id: str, epoch: int) -> str:
+        """作用域某代次内层快照的引用名：回滚备份引用，快照永不删除。"""
+        return inner_scope_ref(self.repository.escape_scope_key(scope_id), epoch, "head")
 
-    async def export_inner_git_bundle(self, path: Path) -> Path:
-        """把托管内层历史线导出为只读 bundle 文件。"""
-        return await self.manager.export_inner_git_bundle(path)
+    async def publish_inner_git(self) -> str:
+        """把内层线发布到用户仓，返回 published / pending / skipped。"""
+        return await self.manager.publish_inner_git()

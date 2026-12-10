@@ -242,17 +242,6 @@ class WorkspaceManifest:
             )
         )
 
-    @property
-    def line_excluded_pathspecs(self) -> tuple[str, ...]:
-        """不进集成线路径的裸路径规格：自建、共享类与外部（与 git_line_commit_exclude_specs 同集）。"""
-        return (
-            *self.writer_local,
-            *self.rebuildable_pathspecs,
-            *self.shared_readonly,
-            *self.shared_exclusive,
-            *self.external,
-        )
-
     def git_line_commit_exclude_specs(self) -> tuple[str, ...]:
         """根检出状态提交须排除的 git 规格：不进集成线的一切路径。"""
         return tuple(

@@ -34,8 +34,6 @@ if TYPE_CHECKING:
 __all__ = [
     "AbandonScope",
     "CommitScopeTerminal",
-    "InnerGitBackup",
-    "InnerGitPublishResult",
     "IntegrateScope",
     "IntegrationLineRetracted",
     "PrepareScopeWorkspace",
@@ -77,7 +75,7 @@ class WorkspaceTreeConfig:
     配置不再生效；未给出的策略桶与冲突档位由宿主取默认。
     retain_after_merge 为真时集成后保留作用域工作区（默认释放）；
     claims_enforce 为真时出生期声明写路径相交即拒绝后出生单元；
-    inner_git 为 checkpointed 时节点工作区带真实内层 .git，检查点、集成、回滚与
+    inner_git 为 checkpointed 时节点用工作区自己的 .git，检查点、集成、回滚与
     运行结束发布同时覆盖内层 git 状态（默认 off，节点是外层 worktree）。
     """
 
@@ -153,16 +151,6 @@ class RestoreCommitted(RunAction):
 
 
 @dataclass(frozen=True)
-class InnerGitBackup:
-    """回滚前的作用域备份引用：内层状态与外层文件状态各一个，被撤销的提交可据此找回。"""
-
-    scope_id: str
-    scope_epoch: int
-    backup_ref: str
-    workspace_backup_ref: str
-
-
-@dataclass(frozen=True)
 class RetractTarget:
     """集成线回退的单个撤回目标：作用域与其建区基线检查点。"""
 
@@ -197,9 +185,6 @@ class IntegrationLineRetracted(RunNotification):
     （空集成与回退点之前已集成的保留者不重放、不在其中，也不在
     invalidated 内）；线不动时 new_root_head 即旧头、new_root_epoch
     不变。
-
-    inner_git_backups 是内层 git 托管下被失效线段（以根作用域名义列在首位）与
-    各失效作用域的备份引用；线没动时没有线段备份。
     """
 
     new_root_head: str
@@ -207,7 +192,6 @@ class IntegrationLineRetracted(RunNotification):
     target_commit: str
     invalidated: tuple[tuple[str, int], ...] = ()
     preserved: tuple[str, ...] = ()
-    inner_git_backups: tuple[InnerGitBackup, ...] = ()
     context: str | None = None
 
 
@@ -225,16 +209,11 @@ class ScopeWorkspacePrepared(RunNotification):
 
 @dataclass(frozen=True)
 class ScopeAbandoned(RunNotification):
-    """废弃完成通知：目标与一并废弃的后代各自新代次。
-
-    inner_git_backups 是内层 git 托管下废弃前逐作用域留下的备份引用，被撤销的
-    提交可据此找回；未开启托管或工作区已不在盘时为空。
-    """
+    """废弃完成通知：目标与一并废弃的后代各自新代次。"""
 
     scope_id: str
     new_scope_epoch: int
     abandoned_descendants: tuple[tuple[str, int], ...] = ()
-    inner_git_backups: tuple[InnerGitBackup, ...] = ()
     context: str | None = None
 
 
@@ -263,9 +242,8 @@ class ScopeIntegrated(RunNotification):
 class ScopeIntegrationRejected(RunNotification):
     """集成拒绝通知：冲突路径与双侧提交，节点按验收失败处理。
 
-    conflict_kind 为 files 时冲突项在 conflict_paths；为内层 git 冲突
-    （inner_git_history / inner_git_refs / inner_git_index / inner_git_nested）时
-    以 conflict_refs 点名冲突引用，嵌套仓冲突仍用 conflict_paths 列 gitlink 路径。
+    conflict_kind 为 files 时冲突项在 conflict_paths；为 inner_git（并行写者都改了
+    内层 git）时没有冲突路径。
     """
 
     scope_id: str
@@ -275,7 +253,6 @@ class ScopeIntegrationRejected(RunNotification):
     writer_head: str = ""
     parent_head: str = ""
     conflict_kind: str = "files"
-    conflict_refs: tuple[str, ...] = ()
     context: str | None = None
 
 
@@ -287,18 +264,3 @@ class WorkspaceActionFailed(RunNotification):
     client_op_id: str
     error: str
     context: str | None = None
-
-
-@dataclass(frozen=True)
-class InnerGitPublishResult:
-    """运行结束或显式发布的结论面。
-
-    status 取 published / pending / failed / skipped：pending 表示用户仓漂移或
-    根检出脏而未写用户仓，conflict_refs 列出漂移的引用。
-    """
-
-    status: str
-    target_head: str | None
-    reason: str
-    conflict_refs: tuple[str, ...] = ()
-    published_at: str | None = None

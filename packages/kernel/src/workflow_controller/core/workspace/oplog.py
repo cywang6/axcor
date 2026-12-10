@@ -107,8 +107,6 @@ class SagaOperation:
     result: object
     created_at: str
     updated_at: str
-    # 内层 git 托管的双头操作：与外层线头同批移动的内层线头（空串表示内层线未生）
-    actual_inner_head: str | None = None
 
 
 @dataclass(frozen=True)
@@ -204,29 +202,6 @@ class SagaOplog:
         return self._replace_operation(
             operation, phase=OperationPhase.GIT_WRITTEN, actual_new_head=actual_new_head
         )
-
-    async def record_inner_head(self, client_op_id: str, actual_inner_head: str) -> SagaOperation:
-        """双头操作里内层线头的实际值：紧跟外层新头记录；同值重记幂等。"""
-        await self._load_on_demand()
-        operation = self._require_operation(client_op_id)
-        if operation.actual_inner_head == actual_inner_head:
-            return operation
-        if operation.phase is not OperationPhase.GIT_WRITTEN:
-            raise OplogError(f"未记外层新头不可记内层头：{client_op_id}（{operation.phase.value}）")
-        return self._replace_operation(operation, actual_inner_head=actual_inner_head)
-
-    async def inner_head_applied(
-        self, client_op_id: str, *, current_inner_head: str | None
-    ) -> bool:
-        """双头操作的内层侧核对：内层线头是否已是已记（或计划）的新头。
-
-        两条线的引用在同一事务里移动：外层已生效而内层仍是旧头或出现第三方
-        值，都不该发生，调用方据此报告分叉。
-        """
-        await self._load_on_demand()
-        operation = self._require_operation(client_op_id)
-        planned = operation.actual_inner_head or operation.metadata.get("new_inner_head")
-        return (current_inner_head or "") == (str(planned) if planned else "")
 
     async def commit(self, client_op_id: str, *, result: object = None) -> SagaOperation:
         """落账完成后收尾：结果随行保存。
@@ -386,7 +361,6 @@ class SagaOplog:
                 result=item.get("result"),
                 created_at=item["created_at"],
                 updated_at=item["updated_at"],
-                actual_inner_head=item.get("actual_inner_head"),
             )
             operations[operation.client_op_id] = operation
         return operations
@@ -406,5 +380,4 @@ class SagaOplog:
             "result": operation.result,
             "created_at": operation.created_at,
             "updated_at": operation.updated_at,
-            "actual_inner_head": operation.actual_inner_head,
         }
