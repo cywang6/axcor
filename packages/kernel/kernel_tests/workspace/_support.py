@@ -94,6 +94,44 @@ def make_user_root(root: Path) -> None:
     (root / "op" / "build" / "artifact.bin").write_bytes(b"\x00\x01artifact")
 
 
+def node_git(args: Sequence[str], cwd: Path, *, check: bool = True) -> str:
+    """模拟节点在自己的工作区里执行 git：带提交身份、禁自动 gc，失败即断言（check 为假时放行）。"""
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "node-agent",
+        "GIT_AUTHOR_EMAIL": "node-agent@local",
+        "GIT_COMMITTER_NAME": "node-agent",
+        "GIT_COMMITTER_EMAIL": "node-agent@local",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    proc = subprocess.run(
+        [_GIT, "-c", "gc.auto=0", "-c", "commit.gpgsign=false", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert check is False or proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+def make_user_git_root(root: Path) -> None:
+    """内层 git 托管的用户现场：带历史的用户仓、分支、注释标签、未跟踪 / 被忽略文件与已跟踪的日志。"""
+    make_user_root(root)
+    node_git(["init", "-q", "-b", "main"], root)
+    (root / ".gitignore").write_text("op/\n*.log\n", encoding="utf-8")
+    node_git(["add", "-A"], root)
+    node_git(["commit", "-qm", "c1: design"], root)
+    node_git(["checkout", "-q", "-b", "feature"], root)
+    node_git(["checkout", "-q", "main"], root)
+    node_git(["tag", "-a", "v1", "-m", "release 1"], root)
+    # 已跟踪的 writer_local 文件：集成后须保持跟踪
+    node_git(["add", "-f", "run.log"], root)
+    node_git(["commit", "-qm", "c2: track run.log"], root)
+    (root / "notes.md").write_text("untracked\n", encoding="utf-8")
+
+
 def at_rest(record: ScopeRecord) -> ScopeRecord:
     """闸门迁移不落表，行里的闸门状态只是最近一次其它字段落表时的值：比较时按稳态（运行）看。"""
     return replace(record, gate_state=ScopeGateState.RUNNING)
