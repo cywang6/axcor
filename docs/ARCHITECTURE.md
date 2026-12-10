@@ -596,6 +596,7 @@ class RunRecord:
 | 集成协调 | `core/workspace/integration.py` | 串行集成、按路径构造集成树、两档冲突检测、集成线回退与换序重放；内层 git 托管下集成拆成只读计划与发布两步，并承担临时索引上的树构造、`commit-tree` 与 `update-ref` 事务；git 调用经 `repository.py` 的子进程封装并把失败转成 `IntegrationCoordinatorError`，git 版本在首次 git 调用前异步探测（每实例一次） |
 | 私有仓 | `core/workspace/repository.py` | 私有仓布局、基线导入（索引出现 gitlink 即拒绝并移除私有仓）、分支与 worktree 操作；内层 git 的 git 操作（基线导入打包、快照捕获与恢复、增量打包、向用户仓发布、导出 bundle）；git 子进程公共封装的唯一所在（`start_git` / `run_git`：环境、公共参数、启动与收尾），它与 `integration.py` 是仅有的两个 git 子进程出口 |
 | 内层 git 规则 | `core/workspace/inner_git.py` | 内层快照的数据形态（manifest 编解码）、引用三方合并、保跟踪集规则与内层引用命名——纯数据与规则，不起 git 子进程 |
+| 内层历史线 | `core/workspace/inner_line.py` | 托管内层历史线的计划与发布：集成的内层计划（引用三方合并的祖先核验、保跟踪集裁树、内层集成提交、线点快照、两条线同事务的引用脚本）、回退时按原集成序重放保留者、崩溃补账的引用前滚；git 操作经私有仓与集成协调器，自身不起 git 子进程 |
 | 路径策略 | `core/workspace/manifest.py`、`claims.py` | 集成策略 × 回滚策略两维清单；claims 登记与相交判定 |
 | 操作日志 | `core/workspace/oplog.py` | 三阶段 saga：意图先行、git 写后记新头、落账收尾；崩溃后三态核对，分叉即停；既有操作账在首次访问时于工作线程加载 |
 | 检查点 | `core/checkpoints.py` | `scope_checkpoints` 表读写（`scope_start` / `terminal` / `integration`；`inner_git_commit` 列登记内层快照） |
@@ -606,7 +607,7 @@ class RunRecord:
 
 **集成与冲突**：节点集成只把 `merge` 路径的 diff 应用到集成线，`writer_local` 路径留在作用域分支与检查点里。冲突判定两档（`conflict_policy`）：`git_merge`（默认）三方合并干净即放行；`strict` 路径集重叠即拒绝。冲突发 run 键事件 `fault.workspace_conflict`；节点声明的 `writes` 在 `claims.enforce` 开启时做建区预检（拒绝发 `workspace.claim_rejected`）；闸门未能静止发 `fault.scope_quiesce_failed`。
 
-**内层 git 托管**：开启后节点目录是普通目录加真实内层 `.git`，外层经 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` 分离环境管理同一目录的文件，两条线互不可见。内层基线导入把用户仓可达对象打包进私有仓并落基线内层快照；每个检查点从节点内层仓捕获内层快照（HEAD、引用、暂存区、reflog、config、hooks、info，增量对象同步打包进私有仓）。集成分计划与发布两步：文件冲突与内层冲突（无共同祖先、引用分叉、暂存区未合并、嵌套仓）都在引用移动之前判定，内层集成提交的树按保跟踪集规则自外层集成树裁出，外层线头与内层线头在同一事务里移动。未合并回滚在删除工作区前把内层与文件状态备份到引用；已合并回滚对外层与内层两条线同步回退并按原集成序重放保留者，原始提交不改写。Run 以 `completed` 收尾时自动把托管内层历史安全发布到用户仓（用户仓漂移或根检出脏则置 `pending`），也可显式发布或导出 bundle。内核启动时清掉进程环境里的 git 定位变量（`GIT_DIR` 等），节点进程只经自己工作区的 `.git` 定位仓库。
+**内层 git 托管**：开启后节点目录是普通目录加真实内层 `.git`，外层经 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` 分离环境管理同一目录的文件，两条线互不可见。内层基线导入把用户仓可达对象打包进私有仓并落基线内层快照；每个检查点从节点内层仓捕获内层快照（HEAD、引用、暂存区、reflog、config、hooks、info，增量对象同步打包进私有仓）。集成分计划与发布两步：文件冲突与内层冲突（无共同祖先、引用分叉、暂存区未合并、嵌套仓）都在引用移动之前判定，内层集成提交的树按保跟踪集规则自外层集成树裁出，外层线头与内层线头在同一事务里移动；根内层 HEAD 所在分支是集成落点，并行节点在它上面的提交经合并提交并入、不按分叉拒绝。未合并回滚在删除工作区前把内层与文件状态备份到引用；已合并回滚对外层与内层两条线同步回退并按原集成序重放保留者，原始提交不改写。Run 以 `completed` 收尾时自动把托管内层历史安全发布到用户仓（用户仓漂移或根检出脏则置 `pending`），终态的 Run 也可显式发布，任意 Run 都可导出 bundle。内核启动时清掉进程环境里的 git 定位变量（`GIT_DIR` 等），节点进程只经自己工作区的 `.git` 定位仓库。
 
 **回滚**：三类节点回滚链都是异步 op（`rollback_node`、`rollback_nodes`；应答通道只登记并返回 operation_id）——未合并 = 废弃目标作用域及后代、在当前集成头重建；已合并 = `RetractIntegrationLine` 回退集成线 + 保留者换序重放 + root epoch+1；批量 = 单 operation 整体推进。链在 Run 暂停期照常推进并完成，失败时 Run 保持暂停。`reload_definition` 只在暂停态受理，重读工作流定义并保留节点状态与产物；工作区树建立后配置随树固定，改动了工作区配置的重载被拒绝。回执字段（实际重置集、逐目标还原方式等）供外部控制方核对。
 
