@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import os
+from typing import TYPE_CHECKING
+
 import pytest
 
 from workflow_controller.core.workspace.inner_git import (
@@ -31,6 +34,16 @@ from workflow_controller.core.workspace.inner_git import (
     merge_inner_refs,
     tracked_removals,
 )
+from workflow_controller.core.workspace.repository import (
+    WorkspaceRepository,
+    WorkspaceRepositoryError,
+    purge_git_locator_env,
+)
+
+from ._support import make_user_root, node_git
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # ── 纯规则 ──────────────────────────────────────────────────────
 
@@ -155,3 +168,121 @@ def test_index_fingerprint_ignores_stat_cache_but_keeps_flags() -> None:
     entries, marked = index_fingerprint(listing("1:1", "8000"))
     assert entries == (("100644", "deadbeef", 0, "a.txt"),)
     assert marked == (("a.txt", True, False, False),)
+
+
+def test_purge_git_locator_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_DIR", "/tmp/other")
+    monkeypatch.setenv("GIT_WORK_TREE", "/tmp/wt")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "KeepMe")
+    removed = purge_git_locator_env()
+    assert "GIT_DIR" in removed
+    assert "GIT_WORK_TREE" in removed
+    assert "GIT_DIR" not in os.environ
+    assert os.environ["GIT_AUTHOR_NAME"] == "KeepMe"
+
+
+# ── 前置校验与快照仓储 ──────────────────────────────────────────
+
+
+def _committed_repo(root: Path) -> str:
+    """带一次提交的用户仓，返回提交号。"""
+    make_user_root(root)
+    node_git(["init", "-q", "-b", "main"], root)
+    node_git(["add", "-A"], root)
+    node_git(["commit", "-qm", "initial"], root)
+    return node_git(["rev-parse", "HEAD"], root).strip()
+
+
+@pytest.mark.parametrize(
+    ("shape", "reason"),
+    [
+        ("git-file", "linked worktree"),
+        ("bare", "裸仓"),
+        ("shallow", "浅克隆"),
+        ("lfs", "LFS"),
+        ("tracked-managed-path", "已跟踪"),
+    ],
+)
+async def test_precheck_rejects_unsupported_repository_shapes(
+    tmp_path: Path, shape: str, reason: str
+) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    if shape == "git-file":
+        (root / ".git").write_text("gitdir: /somewhere\n", encoding="utf-8")
+    elif shape == "bare":
+        node_git(["init", "-q", "--bare", str(root / ".git")], root)
+    else:
+        _committed_repo(root)
+        if shape == "shallow":
+            (root / ".git" / "shallow").write_text("0" * 40 + "\n", encoding="utf-8")
+        elif shape == "lfs":
+            (root / ".git" / "lfs").mkdir()
+        else:
+            (root / ".workflow-controller").mkdir()
+            (root / ".workflow-controller" / "x.txt").write_text("hi\n", encoding="utf-8")
+            node_git(["add", "-f", ".workflow-controller/x.txt"], root)
+            node_git(["commit", "-qm", "track managed path"], root)
+    with pytest.raises(WorkspaceRepositoryError, match=reason):
+        await WorkspaceRepository(root, "run1").inner.precheck()
+
+
+async def test_inner_store_roundtrips_history_refs_hooks_and_index(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    c1 = _committed_repo(root)
+    node_git(["branch", "feature"], root)
+    node_git(["tag", "-a", "v1", "-m", "release 1"], root)
+    hook = root / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    repository = WorkspaceRepository(root, "run1")
+    await repository.inner.precheck()
+    refs = await repository.import_baseline(writer_local_pathspecs=(), mirror_inner_git=False)
+    baseline = await repository.inner.import_baseline(integration_head=refs.integration_head)
+    workspace = await repository.create_scope_workspace(
+        "node-a", base_commit=refs.integration_head, inner_snapshot=baseline
+    )
+
+    # 恢复出的节点仓带原历史、分支、注释标签与可执行 hook
+    assert node_git(["rev-parse", "HEAD"], workspace.path).strip() == c1
+    assert node_git(["branch", "--format=%(refname:short)"], workspace.path).split() == [
+        "feature",
+        "main",
+    ]
+    assert node_git(["rev-parse", "v1^{commit}"], workspace.path).strip() == c1
+    assert (workspace.path / ".git" / "hooks" / "pre-commit").stat().st_mode & 0o111
+
+    # 节点提交后捕获的快照记下新 HEAD；基线快照仍是原 HEAD
+    (workspace.path / "dev.txt").write_text("from dev\n", encoding="utf-8")
+    node_git(["add", "dev.txt"], workspace.path)
+    node_git(["commit", "-qm", "dev work"], workspace.path)
+    snapshot = await repository.inner.capture(
+        workspace.path / ".git", work_tree=workspace.path, label="node-a terminal"
+    )
+    assert (await repository.inner.manifest(snapshot)).head == InnerHead(
+        symref="refs/heads/main", commit=node_git(["rev-parse", "HEAD"], workspace.path).strip()
+    )
+    assert (await repository.inner.manifest(baseline)).head.commit == c1
+
+
+async def test_inner_store_handles_absent_and_detached_baseline_head(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    make_user_root(plain)
+    repository = WorkspaceRepository(plain, "run1")
+    await repository.inner.precheck()
+    refs = await repository.import_baseline(writer_local_pathspecs=(), mirror_inner_git=False)
+    baseline = await repository.inner.import_baseline(integration_head=refs.integration_head)
+    assert (await repository.inner.manifest(baseline)).head == InnerHead(symref=None, commit=None)
+
+    detached = tmp_path / "detached"
+    detached.mkdir()
+    c1 = _committed_repo(detached)
+    node_git(["checkout", "-q", "--detach", c1], detached)
+    repository = WorkspaceRepository(detached, "run1")
+    refs = await repository.import_baseline(writer_local_pathspecs=(), mirror_inner_git=False)
+    baseline = await repository.inner.import_baseline(integration_head=refs.integration_head)
+    assert (await repository.inner.manifest(baseline)).head == InnerHead(symref=None, commit=c1)
+    assert await repository.resolve_ref("refs/inner-git/line/head") == c1
