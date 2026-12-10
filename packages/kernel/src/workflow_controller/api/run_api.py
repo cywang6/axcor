@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from workflow_controller.core.run_coordinator import RunCoordinator
     from workflow_controller.core.runs import RunRecord
     from workflow_controller.plugin.run_driver import RunSessionInfo
+    from workflow_controller.plugin.workspace import InnerGitPublishResult
     from workflow_controller.store.run_events_cursor import RunEventsCursor
 
 
@@ -498,6 +499,41 @@ class RunAPI:
             return await self._coord.request_driver_op(run_id, "rollback_nodes", args)
         except RunNotFoundError as e:
             raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+
+    async def publish_run_inner_git(self, run_id: str) -> InnerGitPublishResult:
+        """把已终态 run 的托管内层 git 历史安全发布到用户仓。
+
+        与运行结束的自动发布同一套校验：用户仓 HEAD / 引用 / 暂存区须等于
+        基线或目标值，根检出须干净；任一不满足返回 status=pending 且不写
+        用户仓（conflict_refs 点名漂移项）。仅内层 git 托管的 run 受理。
+        """
+        try:
+            await self.get_run(run_id)
+            return await self._coord.publish_run_inner_git(run_id)
+        except RunNotFoundError as e:
+            raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+        except (RuntimeError, ValueError) as e:
+            raise RunApiInvalidStateError(str(e)) from e
+
+    async def export_run_inner_git_bundle(
+        self, run_id: str, *, output_path: str | Path | None = None
+    ) -> Path:
+        """把 run 的托管内层历史线导出为 git bundle，不修改用户仓；运行中的 run 也可导出。
+
+        bundle 内引用沿用托管命名：refs/inner-git/line/head 是托管历史线头，
+        refs/inner-git/root/refs/<原始引用名> 是内层根仓各引用的镜像。取回示例：
+        git fetch <bundle> refs/inner-git/line/head:refs/heads/<名字>。
+        """
+        try:
+            await self.get_run(run_id)
+            return await self._coord.export_run_inner_git_bundle(
+                run_id,
+                output_path=Path(output_path) if output_path is not None else None,
+            )
+        except RunNotFoundError as e:
+            raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+        except (RuntimeError, ValueError) as e:
+            raise RunApiInvalidStateError(str(e)) from e
 
     async def reload_run_definition(
         self, run_id: str, program_path: str | Path | None = None
