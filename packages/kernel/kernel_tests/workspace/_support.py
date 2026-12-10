@@ -126,7 +126,7 @@ def make_user_git_root(root: Path) -> None:
     node_git(["checkout", "-q", "-b", "feature"], root)
     node_git(["checkout", "-q", "main"], root)
     node_git(["tag", "-a", "v1", "-m", "release 1"], root)
-    # 已跟踪的 writer_local 文件：集成后须保持跟踪
+    # 已跟踪、路径又属于 writer_local 的文件（run.log 命中默认的 writer_local 路径规格）
     node_git(["add", "-f", "run.log"], root)
     node_git(["commit", "-qm", "c2: track run.log"], root)
     (root / "notes.md").write_text("untracked\n", encoding="utf-8")
@@ -147,14 +147,16 @@ def build_workspace(
     scope_tree: ScopeTree | None = None,
     drain_background_writers: BackgroundDrainHook | None = None,
     inner_git: bool = False,
+    fresh_root: bool = False,
 ) -> tuple[Path, WorkspaceRepository, WorkspaceManager]:
     """装配根目录、私有仓与工作区管理器，不初始化根作用域；记录缺省只在内存维护。
 
-    inner_git 为真时用户现场是带历史的 git 仓（内层 git 托管的前置形态）。
+    inner_git 为真时用户现场是带历史的 git 仓；fresh_root 为真时现场是没有 .git
+    的全新目录（内层 git 托管下仓由工作流自己建）。
     """
     root = tmp_path / "root"
     root.mkdir()
-    if inner_git:
+    if inner_git and not fresh_root:
         make_user_git_root(root)
     else:
         make_user_root(root)

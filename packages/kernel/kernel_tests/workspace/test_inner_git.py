@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""内层 git 规则与快照仓储测试：manifest、引用三方合并、保跟踪集、config 规范化与前置校验。"""
+"""内层 git 的数据形态与快照仓储测试：manifest、前置校验、基线导入、捕获与恢复。"""
 
 from __future__ import annotations
 
@@ -22,17 +22,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 from workflow_controller.core.workspace.inner_git import (
-    ConflictKind,
-    InnerGitConflictError,
+    INNER_LINE_REF,
     InnerGitState,
     InnerHead,
     InnerRef,
-    canonical_inner_config,
     decode_manifest,
     encode_manifest,
-    index_fingerprint,
-    merge_inner_refs,
-    tracked_removals,
 )
 from workflow_controller.core.workspace.repository import (
     WorkspaceRepository,
@@ -45,132 +40,37 @@ from ._support import make_user_root, node_git
 if TYPE_CHECKING:
     from pathlib import Path
 
-# ── 纯规则 ──────────────────────────────────────────────────────
+
+# ── 数据形态 ────────────────────────────────────────────────────
 
 
-def test_manifest_roundtrip_and_version_check() -> None:
+def test_manifest_roundtrip_and_state_key() -> None:
+    """manifest 往返保真；状态比较只看 HEAD 与分支、标签，没有仓的状态可辨认。"""
     state = InnerGitState(
-        head=InnerHead(symref="refs/heads/main", commit="aaa"),
+        head=InnerHead(symref="refs/heads/main", commit="c1"),
         refs=(
-            InnerRef(name="refs/heads/main", object="aaa"),
-            InnerRef(name="refs/tags/v1", object="tag1", peeled="aaa"),
+            InnerRef(name="refs/heads/main", object="c1"),
+            InnerRef(name="refs/tags/v1", object="t1", peeled="c1"),
+            InnerRef(name="refs/remotes/origin/main", object="c0"),
         ),
-        index_tree="tree1",
-        unmerged=False,
     )
     assert decode_manifest(encode_manifest(state)) == state
-    with pytest.raises(ValueError, match="不支持的内层快照 manifest 版本"):
-        decode_manifest('{"version": 99, "head": {}, "refs": [], "index": {}}')
-
-
-def test_merge_inner_refs_follows_the_rule_table() -> None:
-    c1, c2, c3, c4 = "c1", "c2", "c3", "c4"
-    base = {
-        "refs/heads/main": InnerRef("refs/heads/main", c1),
-        "refs/heads/keep": InnerRef("refs/heads/keep", c1),
-        "refs/heads/drop": InnerRef("refs/heads/drop", c1),
-        "refs/heads/ff": InnerRef("refs/heads/ff", c1),
-        "refs/stash": InnerRef("refs/stash", "s1"),
-    }
-    root = {
-        "refs/heads/main": InnerRef("refs/heads/main", c2),
-        "refs/heads/keep": InnerRef("refs/heads/keep", c2),
-        "refs/heads/drop": InnerRef("refs/heads/drop", c1),
-        "refs/heads/ff": InnerRef("refs/heads/ff", c2),
-        "refs/stash": InnerRef("refs/stash", "s1"),
-    }
-    writer = {
-        "refs/heads/main": InnerRef("refs/heads/main", c1),  # 写者未改：跳过
-        "refs/heads/keep": InnerRef("refs/heads/keep", c2),  # 等于 root：已包含
-        "refs/heads/ff": InnerRef("refs/heads/ff", c3),  # 待核验祖先关系的 fast-forward 候选
-        "refs/heads/new": InnerRef("refs/heads/new", c4),  # 双方都没有：新增
-        "refs/stash": InnerRef("refs/stash", "s2"),  # 不跨作用域集成
-    }
-    merged = merge_inner_refs(base, root, writer)
-    assert merged.updates == (InnerRef("refs/heads/new", c4),)
-    assert merged.deletions == ("refs/heads/drop",)
-    assert merged.ff_checks == (("refs/heads/ff", c2, c3),)
-
-
-def test_merge_inner_refs_rejects_tag_moves_and_type_swaps() -> None:
-    tag = "refs/tags/v1"
-    with pytest.raises(InnerGitConflictError) as exc_moved:
-        merge_inner_refs(
-            {tag: InnerRef(tag, "t1", peeled="c1")},
-            {tag: InnerRef(tag, "t1", peeled="c1")},
-            {tag: InnerRef(tag, "t2", peeled="c2")},
-        )
-    assert exc_moved.value.kind is ConflictKind.INNER_REFS
-    assert exc_moved.value.conflict_refs == (tag,)
-    with pytest.raises(InnerGitConflictError) as exc_swapped:
-        merge_inner_refs(
-            {tag: InnerRef(tag, "c1")},
-            {tag: InnerRef(tag, "c1")},
-            {tag: InnerRef(tag, "t1", peeled="c1")},
-        )
-    assert exc_swapped.value.conflict_refs == (tag,)
-
-
-def test_merge_inner_refs_rejects_deleting_a_ref_another_writer_moved() -> None:
-    with pytest.raises(InnerGitConflictError) as exc:
-        merge_inner_refs(
-            {"refs/heads/dev": InnerRef("refs/heads/dev", "c1")},
-            {"refs/heads/dev": InnerRef("refs/heads/dev", "c2")},
-            {},
-        )
-    assert exc.value.conflict_refs == ("refs/heads/dev",)
-    # 双方各自新建同名分支、指向不同提交同样冲突
-    with pytest.raises(InnerGitConflictError) as exc_both:
-        merge_inner_refs(
-            {},
-            {"refs/heads/feat": InnerRef("refs/heads/feat", "c1")},
-            {"refs/heads/feat": InnerRef("refs/heads/feat", "c2")},
-        )
-    assert exc_both.value.conflict_refs == ("refs/heads/feat",)
-
-
-def test_tracked_removals_keeps_untracked_paths_out_of_inner_tree() -> None:
-    assert tracked_removals(["a.txt", "notes.md", "ignored.log"], ["a.txt"]) == frozenset(
-        {"notes.md", "ignored.log"}
+    remote_only_change = InnerGitState(
+        head=state.head,
+        refs=(state.refs[0], state.refs[1], InnerRef("refs/remotes/origin/main", "c9")),
     )
-
-
-def test_canonical_inner_config_drops_location_keys_and_credentials() -> None:
-    cred_url = "https://" + "alice" + ":" + "secret" + "@example.com/repo.git"
-    cfg = canonical_inner_config(
-        [
-            ("core.bare", "true"),
-            ("core.worktree", "/elsewhere"),
-            ("remote.origin.url", cred_url),
-            ("user.name", "Alice"),
-        ]
-    )
-    assert "bare" not in cfg
-    assert "worktree" not in cfg
-    assert "secret" not in cfg
-    assert "https://example.com/repo.git" in cfg
-    assert "name = Alice" in cfg
-    assert "auto = 0" in cfg
-    assert "autodetach = false" in cfg
-
-
-def test_index_fingerprint_ignores_stat_cache_but_keeps_flags() -> None:
-    def listing(ctime: str, flags: str) -> str:
-        return (
-            "100644 deadbeef 0\ta.txt\x00"
-            f"  ctime: {ctime}\n  mtime: 1:1\n  dev: 1\tino: 1\n  uid: 1\tgid: 1\n"
-            f"  size: 10\tflags: {flags}\n"
-        )
-
-    fresh = listing("1:1", "0")
-    refreshed_by_status = listing("9:9", "0")
-    assert index_fingerprint(fresh) == index_fingerprint(refreshed_by_status)
-    entries, marked = index_fingerprint(listing("1:1", "8000"))
-    assert entries == (("100644", "deadbeef", 0, "a.txt"),)
-    assert marked == (("a.txt", True, False, False),)
+    assert remote_only_change.key == state.key
+    assert InnerGitState(
+        head=InnerHead(symref=None, commit="c2"),
+        refs=(InnerRef(name="refs/tags/t", object="t0", peeled="c1"),),
+    ).objects == ("c2", "t0")
+    absent = InnerGitState(head=InnerHead(None, None), refs=())
+    assert absent.absent and absent.objects == ()
+    assert not InnerGitState(head=InnerHead("refs/heads/main", None), refs=()).absent
 
 
 def test_purge_git_locator_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """清掉进程环境里的 git 定位变量，提交身份变量保留。"""
     monkeypatch.setenv("GIT_DIR", "/tmp/other")
     monkeypatch.setenv("GIT_WORK_TREE", "/tmp/wt")
     monkeypatch.setenv("GIT_AUTHOR_NAME", "KeepMe")
@@ -181,7 +81,7 @@ def test_purge_git_locator_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert os.environ["GIT_AUTHOR_NAME"] == "KeepMe"
 
 
-# ── 前置校验与快照仓储 ──────────────────────────────────────────
+# ── 前置校验 ────────────────────────────────────────────────────
 
 
 def _committed_repo(root: Path) -> str:
@@ -198,14 +98,15 @@ def _committed_repo(root: Path) -> str:
     [
         ("git-file", "linked worktree"),
         ("bare", "裸仓"),
+        ("core.worktree", "core.worktree"),
         ("shallow", "浅克隆"),
-        ("lfs", "LFS"),
         ("tracked-managed-path", "已跟踪"),
     ],
 )
 async def test_precheck_rejects_unsupported_repository_shapes(
     tmp_path: Path, shape: str, reason: str
 ) -> None:
+    """根 .git 的形态借不出对象、或用户仓已跟踪托管目录时，开启托管被显式拒绝并点名。"""
     root = tmp_path / "proj"
     root.mkdir()
     if shape == "git-file":
@@ -216,8 +117,8 @@ async def test_precheck_rejects_unsupported_repository_shapes(
         _committed_repo(root)
         if shape == "shallow":
             (root / ".git" / "shallow").write_text("0" * 40 + "\n", encoding="utf-8")
-        elif shape == "lfs":
-            (root / ".git" / "lfs").mkdir()
+        elif shape == "core.worktree":
+            node_git(["config", "core.worktree", "/elsewhere"], root)
         else:
             (root / ".workflow-controller").mkdir()
             (root / ".workflow-controller" / "x.txt").write_text("hi\n", encoding="utf-8")
@@ -227,62 +128,113 @@ async def test_precheck_rejects_unsupported_repository_shapes(
         await WorkspaceRepository(root, "run1").inner.precheck()
 
 
-async def test_inner_store_roundtrips_history_refs_hooks_and_index(tmp_path: Path) -> None:
+# ── 基线导入、捕获与恢复 ────────────────────────────────────────
+
+
+async def _baseline(root: Path) -> tuple[WorkspaceRepository, str, str]:
+    """建外层私有仓并导入内层基线，返回私有仓、基线快照与外层集成线头。"""
+    repository = WorkspaceRepository(root, "run1")
+    await repository.import_baseline(writer_local_pathspecs=(), mirror_inner_git=False)
+    return (
+        repository,
+        await repository.inner.import_baseline(),
+        await repository.resolve_ref("refs/heads/integration/line"),
+    )
+
+
+async def test_store_roundtrips_history_refs_and_staging(tmp_path: Path) -> None:
+    """节点仓带原历史、分支、注释标签与暂存状态，config 与 hooks 取自用户仓；捕获记下新 HEAD。"""
     root = tmp_path / "proj"
     root.mkdir()
     c1 = _committed_repo(root)
+    node_git(["config", "user.name", "local-identity"], root)
     node_git(["branch", "feature"], root)
     node_git(["tag", "-a", "v1", "-m", "release 1"], root)
     hook = root / ".git" / "hooks" / "pre-commit"
     hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     hook.chmod(0o755)
+    (root / "staged.txt").write_text("staged only\n", encoding="utf-8")
+    node_git(["add", "staged.txt"], root)
+    (root / "untracked.txt").write_text("untracked\n", encoding="utf-8")
 
-    repository = WorkspaceRepository(root, "run1")
-    await repository.inner.precheck()
-    refs = await repository.import_baseline(writer_local_pathspecs=(), mirror_inner_git=False)
-    baseline = await repository.inner.import_baseline(integration_head=refs.integration_head)
+    repository, baseline, line_head = await _baseline(root)
     workspace = await repository.create_scope_workspace(
-        "node-a", base_commit=refs.integration_head, inner_snapshot=baseline
+        "node-a", base_commit=line_head, inner_snapshot=baseline
     )
-
-    # 恢复出的节点仓带原历史、分支、注释标签与可执行 hook
+    assert workspace.path.joinpath(".git").is_dir()
     assert node_git(["rev-parse", "HEAD"], workspace.path).strip() == c1
     assert node_git(["branch", "--format=%(refname:short)"], workspace.path).split() == [
         "feature",
         "main",
     ]
-    assert node_git(["rev-parse", "v1^{commit}"], workspace.path).strip() == c1
+    assert (
+        node_git(["for-each-ref", "refs/tags/v1", "--format=%(objecttype)"], workspace.path).strip()
+        == "tag"
+    )
+    assert node_git(["config", "user.name"], workspace.path).strip() == "local-identity"
     assert (workspace.path / ".git" / "hooks" / "pre-commit").stat().st_mode & 0o111
+    # 暂存状态原样恢复：staged.txt 仍只暂存未提交，未跟踪的仍未跟踪
+    assert node_git(["status", "--porcelain"], workspace.path).split() == [
+        "A",
+        "staged.txt",
+        "??",
+        "untracked.txt",
+    ]
 
-    # 节点提交后捕获的快照记下新 HEAD；基线快照仍是原 HEAD
-    (workspace.path / "dev.txt").write_text("from dev\n", encoding="utf-8")
-    node_git(["add", "dev.txt"], workspace.path)
     node_git(["commit", "-qm", "dev work"], workspace.path)
+    node_git(["tag", "dev-done"], workspace.path)
     snapshot = await repository.inner.capture(
         workspace.path / ".git", work_tree=workspace.path, label="node-a terminal"
     )
-    assert (await repository.inner.manifest(snapshot)).head == InnerHead(
+    captured = await repository.inner.manifest(snapshot)
+    assert captured.head == InnerHead(
         symref="refs/heads/main", commit=node_git(["rev-parse", "HEAD"], workspace.path).strip()
     )
-    assert (await repository.inner.manifest(baseline)).head.commit == c1
+    assert [ref.name for ref in captured.refs] == [
+        "refs/heads/feature",
+        "refs/heads/main",
+        "refs/tags/dev-done",
+        "refs/tags/v1",
+    ]
+    # 原对象在节点里经 alternates 借自外层；节点新提交与新标签已打包进外层
+    tags = {ref.name: ref.object for ref in captured.refs}
+    assert (
+        node_git(["rev-parse", f"{tags['refs/tags/v1']}^{{commit}}"], repository.repo_dir).strip()
+        == c1
+    )
+    assert (
+        node_git(
+            ["rev-parse", f"{tags['refs/tags/dev-done']}^{{commit}}"], repository.repo_dir
+        ).strip()
+        == captured.head.commit
+    )
+    # 基线快照登记在内层线上
+    assert await repository.resolve_ref(INNER_LINE_REF) == baseline
 
 
-async def test_inner_store_handles_absent_and_detached_baseline_head(tmp_path: Path) -> None:
+async def test_absent_baseline_leaves_workspace_without_repository(tmp_path: Path) -> None:
+    """根目录没有 .git 时不建仓、捕获落空快照；分离 HEAD 的基线照常恢复。"""
     plain = tmp_path / "plain"
     plain.mkdir()
     make_user_root(plain)
-    repository = WorkspaceRepository(plain, "run1")
-    await repository.inner.precheck()
-    refs = await repository.import_baseline(writer_local_pathspecs=(), mirror_inner_git=False)
-    baseline = await repository.inner.import_baseline(integration_head=refs.integration_head)
-    assert (await repository.inner.manifest(baseline)).head == InnerHead(symref=None, commit=None)
+    repository, baseline, line_head = await _baseline(plain)
+    assert (await repository.inner.manifest(baseline)).absent
+    workspace = await repository.create_scope_workspace(
+        "node-a", base_commit=line_head, inner_snapshot=baseline
+    )
+    assert not (workspace.path / ".git").exists()
+    absent = await repository.inner.capture(
+        workspace.path / ".git", work_tree=workspace.path, label="node-a terminal"
+    )
+    assert (await repository.inner.manifest(absent)).absent
 
     detached = tmp_path / "detached"
     detached.mkdir()
     c1 = _committed_repo(detached)
     node_git(["checkout", "-q", "--detach", c1], detached)
-    repository = WorkspaceRepository(detached, "run1")
-    refs = await repository.import_baseline(writer_local_pathspecs=(), mirror_inner_git=False)
-    baseline = await repository.inner.import_baseline(integration_head=refs.integration_head)
-    assert (await repository.inner.manifest(baseline)).head == InnerHead(symref=None, commit=c1)
-    assert await repository.resolve_ref("refs/inner-git/line/head") == c1
+    repository, baseline, line_head = await _baseline(detached)
+    workspace = await repository.create_scope_workspace(
+        "node-a", base_commit=line_head, inner_snapshot=baseline
+    )
+    assert node_git(["rev-parse", "HEAD"], workspace.path).strip() == c1
+    assert node_git(["symbolic-ref", "-q", "HEAD"], workspace.path, check=False).strip() == ""

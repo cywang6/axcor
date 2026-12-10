@@ -386,8 +386,8 @@ def test_workspace_config_carries_inner_git_mode(tmp_path: Path) -> None:
     assert pick(decide(off), PrepareScopeWorkspace)[0].config.inner_git == "off"
 
 
-def test_inner_conflict_rejection_names_conflict_kind_and_refs(tmp_path: Path) -> None:
-    """内层 git 冲突没有冲突路径：失败原因按冲突种类与冲突引用组文案。"""
+def test_inner_conflict_rejection_names_conflict_kind(tmp_path: Path) -> None:
+    """内层 git 冲突没有冲突路径：失败原因点名冲突种类。"""
     driver = build_driver(tmp_path, [_verify_bash_node()], traceback=_TRACEBACK_CFG)
     decide(driver)
     decide(driver, (prepared_note("node=a"),))  # type: ignore[arg-type]
@@ -405,8 +405,7 @@ def test_inner_conflict_rejection_names_conflict_kind_and_refs(tmp_path: Path) -
                 base_commit="b" * 40,
                 writer_head="w" * 40,
                 parent_head="p" * 40,
-                conflict_kind="inner_git_refs",
-                conflict_refs=("refs/heads/main",),
+                conflict_kind="inner_git",
                 context="node=a",
             ),
         ),
@@ -414,7 +413,7 @@ def test_inner_conflict_rejection_names_conflict_kind_and_refs(tmp_path: Path) -
 
     assert driver.state.status("a") == "failed"
     reason = driver.state.snapshot()["nodes"]["a"].get("failure_reason") or ""
-    assert "集成冲突 (inner_git_refs): refs/heads/main" in reason
+    assert "集成冲突 (inner_git)" in reason
 
 
 def test_retry_abandons_stale_scope_before_rebuild(tmp_path: Path) -> None:
