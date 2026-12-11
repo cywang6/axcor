@@ -127,11 +127,19 @@ def test_cannbot_trim_fails_when_developer_guide_missing(tmp_path: Path) -> None
         export_subset.apply_cannbot_profile(tmp_path)
 
 
-def test_cannbot_naming_rejects_retired_names(tmp_path: Path) -> None:
-    """退役名称大小写不敏感零命中。"""
+@pytest.mark.parametrize(
+    "leak",
+    [
+        'LEGACY = ".opsbot/snapshots"\n',
+        'ROUTE = "/cannbay/api"\n',
+        'METADATA_KEY = "agent_traceback"\n',
+        'PLUGIN = "Agent-TraceBack"\n',
+    ],
+)
+def test_cannbot_naming_rejects_retired_names(tmp_path: Path, leak: str) -> None:
+    """退役名称与不再交付的插件名大小写不敏感零命中。"""
     _build_subset_tree(tmp_path)
-    leak = tmp_path / "packages/kernel/kernel_tests/unit/test_leak.py"
-    leak.write_text('LEGACY = ".opsbot/snapshots"\n', encoding="utf-8")
+    (tmp_path / "packages/kernel/kernel_tests/unit/test_leak.py").write_text(leak, encoding="utf-8")
 
     with pytest.raises(export_subset.ExportError, match="退役名称"):
         export_subset.validate_cannbot_naming(tmp_path)
@@ -147,13 +155,12 @@ def test_cannbot_naming_rejects_internal_repo_name(tmp_path: Path) -> None:
 
 
 def test_cannbot_readme_is_neutral(tmp_path: Path) -> None:
-    export_subset.write_readme(
-        tmp_path, ["graph", "agent-traceback"], export_subset.CANNBOT_PROFILE
-    )
+    export_subset.write_readme(tmp_path, ["graph"], export_subset.CANNBOT_PROFILE)
 
     text = (tmp_path / "README.md").read_text(encoding="utf-8")
     for word in ("上游", "快照", "subtree", "来源提交", "axcor"):
         assert word not in text
+    assert not export_subset._RETIRED_NAME_RE.search(text.encode("utf-8"))
     assert "uv run pytest" in text
 
 

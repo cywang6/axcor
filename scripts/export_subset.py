@@ -88,7 +88,7 @@ CANNBOT_EXCLUDED_DIRS = (
     "packages/kernel/kernel_tests/tooling",  # 开发工具（词检/双仓同步）测试
 )
 # cannbot 档剔除的测试文件：逐 runtime 深度单测（守护由 axcor 全量门禁承担，
-# 共享面单测与 integration e2e 保留）+ provider 验证矩阵 + spike 脚本冒烟
+# 共享面单测与 integration e2e 保留）+ provider 验证矩阵
 CANNBOT_EXCLUDED_FILES = (
     "packages/kernel/kernel_tests/unit/driver/test_claude_cli.py",
     "packages/kernel/kernel_tests/unit/driver/test_claude_cli_cleanup.py",
@@ -104,7 +104,6 @@ CANNBOT_EXCLUDED_FILES = (
     "packages/kernel/kernel_tests/unit/driver/test_opencode_session.py",
     "packages/kernel/kernel_tests/unit/test_provider_delete.py",
     "packages/kernel/kernel_tests/unit/test_provider_validation.py",
-    "tests/test_workspace_scope_spike.py",
 )
 # 裁剪后按类别复扫的残留判定：unit/driver 不得有逐 runtime 深度单测、unit
 # 顶层不得有 provider 矩阵用例（防根树新增同类文件绕过冻结清单静默漏裁）
@@ -114,15 +113,14 @@ DEEP_TEST_PREFIXES = ("test_claude", "test_codex", "test_opencode")
 # docs/local/cannbot-minimal-initial-pr-analysis.md 再同步此处）
 CANNBOT_GITIGNORE_STRIPPED = ("# 本地文档", "docs/local/")
 CANNBOT_PYPROJECT_STRIPPED = ('"examples/**" = ["B009", "B010"]',)
-# cannbot 档剔除的包内开发者指南：含退役名称与上游内部路径，不进公开模块
+# cannbot 档剔除的包内开发者指南：含上游内部路径，不进公开模块
 # （缺席即失败，防上游搬移后静默漏剔）
 CANNBOT_EXCLUDED_DOCS = (
-    "packages/plugins/agent-traceback/agent-traceback-plugin.md",
     "packages/plugins/graph/graph-runner.md",
     "packages/plugins/graph/pause-resume.md",
 )
-# 退役名称：cannbot 模块内字面零命中（大小写不敏感）
-_RETIRED_NAME_RE = re.compile(rb"opsbot|cannbay", re.IGNORECASE)
+# 退役名称（含不再交付的插件名）：cannbot 模块内字面零命中（大小写不敏感）
+_RETIRED_NAME_RE = re.compile(rb"opsbot|cannbay|agent[-_]traceback", re.IGNORECASE)
 
 
 class ExportError(Exception):
@@ -285,7 +283,7 @@ Workflow Controller 内核与内置插件的自包含 uv workspace 模块。
 
 - `workflow-controller-kernel`：内核全量源码与必要档测试（claude_sdk /
   claude_cli / opencode / codex_cli 四 runtime driver、多 provider 轮换、
-  run 编排、事件库与转录层）
+  run 编排、事件库与转录层、节点级回滚的工作区隔离与检查点）
 - `workflow-controller-plugin-fake-driver`（headless 验收驱动，测试依赖强制随附）
 {plugin_lines}
 - 交付插件测试全量随包；内核测试取必要档（开发门禁与逐 runtime 深度单测

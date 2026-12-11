@@ -19,7 +19,8 @@
 （CANN Open Software License Agreement Version 2.0；模块不携带 LICENSE——
 与 cannbot 仓根逐字节重复，删除以免 OAT 登记），用 git plumbing 落到
 常驻快照分支 ``cannbot-snapshot``（父提交连续），并打带 manifest 附注的
-tag。axcor 工作树保持 MIT 不动；除 license 外的修改一律先回 main 再同步。
+tag。axcor 工作树保持 MIT 不动；除 license 与 cannbot 专属源码补丁（见
+``export_subset.CANNBOT_PATCHES``）外，修改一律先回 main 再同步。
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = Path(__file__).resolve().parent
 SNAPSHOT_BRANCH = "cannbot-snapshot"
-DEFAULT_PLUGINS = ("graph", "agent-traceback")
+DEFAULT_PLUGINS = ("graph",)
 LICENSE_REF = "LicenseRef-CANN-2.0"
 COPYRIGHT_TEXT = "Copyright (c) 2026 Workflow Controller Contributors"
 COMMENT_PREFIXES = ("#", "//")
@@ -228,13 +229,19 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=list(DEFAULT_PLUGINS),
         metavar="NAME",
-        help="随快照交付的插件（可重复）；默认 graph + agent-traceback",
+        help="随快照交付的插件（可重复）；默认 graph",
     )
     parser.add_argument(
         "--tag",
         default=None,
         metavar="NAME",
         help="tag 名（默认 cannbot/snapshot-<日期>-<来源短SHA>；已存在即失败）",
+    )
+    parser.add_argument(
+        "--upstream-main",
+        default="origin/main",
+        metavar="REV",
+        help="manifest 记录的上游 main 截点（默认 origin/main；分阶段同步时传实际截点）",
     )
     args = parser.parse_args(argv)
     plugins = sorted(dict.fromkeys(args.plugin))
@@ -246,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
         if unknown:
             raise SnapshotError(f"未知插件：{unknown}")
         source_sha = run_git(["rev-parse", "HEAD"], cwd=ROOT).strip()
-        main_sha = run_git(["rev-parse", "origin/main"], cwd=ROOT).strip()
+        main_sha = run_git(["rev-parse", "--verify", args.upstream_main], cwd=ROOT).strip()
         tag_name = args.tag or (
             f"cannbot/snapshot-{date.today().strftime('%Y%m%d')}-{source_sha[:8]}"
         )
