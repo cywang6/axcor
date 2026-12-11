@@ -57,7 +57,6 @@ from workflow_controller.core.orchestrator_helpers import (
     _build_reviewer_runtime_config,
     _build_reviewer_task_goal_updated_event,
     _build_run_attached_event,
-    _build_session_auto_event,
     _build_session_complete_event,
     _build_session_end_event,
     _build_session_failed_event,
@@ -71,7 +70,6 @@ from workflow_controller.core.orchestrator_helpers import (
     _last_assistant_digest,
     _limit_rotation_args,
     _list_project_agent_types,
-    _preset_resume_session,
     _resolve_evaluator,
     _running_loop_sessions,
     _session_has_stages,
@@ -329,7 +327,6 @@ class Orchestrator:
 
     list_project_agent_types = staticmethod(_list_project_agent_types)
     _limit_rotation_args = staticmethod(_limit_rotation_args)
-    _preset_resume_session = staticmethod(_preset_resume_session)
 
     def register_evaluator(self, name: str, evaluator: Evaluator) -> None:
         self._evaluators[name] = evaluator
@@ -524,7 +521,7 @@ class Orchestrator:
     ) -> Session:
         """Create a session and start its independent runtime.
 
-        ``plugin_metadata`` 在入 pool 前设好（与 resume 变体相同），调用方
+        ``plugin_metadata`` 在入 pool 前设好，调用方
         无需事后直改并回写列表。``compose_prompt=False`` 保留调用方
         initial_prompt 原样、不改写传入对象——精确 prompt 入口（程序化
         交接）用，跳过插件 prefix 聚合。
@@ -541,57 +538,6 @@ class Orchestrator:
 
         await self.event_router.store(_build_session_started_event(session.id, config))
 
-        return await self._activate_or_discard(session)
-
-    async def start_session_with_resume(
-        self,
-        config: SessionConfig,
-        *,
-        resume_native_session_id: str | None = None,
-        plugin_metadata: dict[str, dict[str, Any]] | None = None,
-        start_action: str = "session_started",
-        inherit_overlays_from: str | None = None,
-        initial_current_iteration: int | None = None,
-    ) -> Session:
-        """Start a session, optionally resuming a seeded SDK session and carrying
-        plugin metadata (e.g. agent_traceback's fork origin).
-
-        Like :meth:`start_session_with_config` but, BEFORE activation, pre-sets the
-        SDK session id to resume (the seeded session) and merges ``plugin_metadata``
-        onto the session, so the first query resumes the seeded session.
-
-        ``inherit_overlays_from`` (optional source session id) copies that
-        session's session-scoped subagent hints + global instructions into the new
-        session's buckets BEFORE activation, so the driver's first query round
-        picks them up. Used by checkpoint replay: a hint registered on the origin
-        session before the replay must reach the new replay session (otherwise the
-        re-called subagent's system prompt would lose the user's diagnostic).
-
-        ``initial_current_iteration`` (optional) pre-sets ``session.current_iteration``
-        BEFORE activation so the loop's first iteration number aligns with the
-        origin's progress at the checkpoint (transparent replay: the Jinja template's
-        ``{{ iteration }}`` matches the LLM's self-perceived progress). Used by
-        traceback replay; ``None`` leaves the default 0.
-        """
-        config.initial_prompt = compose_initial_prompt(self.plugins, config)
-        # plugin_metadata 在入 pool 前设好，避免读端看到空 metadata。
-        session = await self.pool.create(config, plugin_metadata=plugin_metadata)
-        if self.auth_rotator is not None:
-            session.set_auth_rotator(self.auth_rotator)
-        self._overlays.transfer_project_overlays(session.id, getattr(config, "cwd", ""))
-        if inherit_overlays_from is not None:
-            self._overlays.transfer_session_overlays(session.id, inherit_overlays_from)
-        # Set resume + plugin metadata BEFORE activation so the first query
-        # resumes the seeded session.
-        self._preset_resume_session(session, resume_native_session_id, initial_current_iteration)
-        # 再次落库：native_session_id / _resume_next / current_iteration 在 create 之后才设。
-        await self.pool.persist(session)
-        await self._emit_session_auto_event(
-            session.id,
-            start_action,
-            config,
-            resume_native_session_id or "",
-        )
         return await self._activate_or_discard(session)
 
     # ------------------------------------------------------------------
@@ -2571,18 +2517,6 @@ class Orchestrator:
         self._plugin_registry: PluginRegistry = PluginRegistry()
         self.file_changes = FileChangeRegistry()
         self.file_changes.bind(self.bus)
-
-    async def _emit_session_auto_event(
-        self,
-        session_id: str,
-        action: str,
-        config: SessionConfig,
-        resume_native_session_id: str,
-    ) -> None:
-        """session 出生审计事件（start_action 与 resume 标识参数化）。"""
-        await self.event_router.store(
-            _build_session_auto_event(session_id, action, config, resume_native_session_id)
-        )
 
     async def _await_loop_task_registration(
         self,

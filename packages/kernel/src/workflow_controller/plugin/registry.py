@@ -82,17 +82,12 @@ def _event_query_factories(orchestrator: Any) -> dict[str, Any]:
 
 
 def _driver_factories(orchestrator: Any) -> dict[str, Any]:
-    """driver 创建/解析与 reviewer 配置端口实现。"""
+    """driver 创建与 reviewer 配置端口实现。"""
 
     def create_driver(*args: Any, **kwargs: Any) -> Any:
         from workflow_controller.driver.factory import create_driver as _create_driver
 
         return _create_driver(*args, **kwargs)
-
-    def resolve_runtime(runtime: str | None) -> str:
-        from workflow_controller.driver.factory import resolve_runtime as _resolve_runtime
-
-        return _resolve_runtime(runtime)
 
     def find_plugin(name: str) -> Plugin | None:
         # 驱动工厂经端口解析当前活跃实例——toggle 重载换新实例后，构造期
@@ -129,7 +124,6 @@ def _driver_factories(orchestrator: Any) -> dict[str, Any]:
 
     return {
         "create_driver": create_driver,
-        "runtime_resolver": resolve_runtime,
         "find_plugin": find_plugin,
         "get_provider_model": get_provider_model,
         "reviewer_thinking_resolver": reviewer_thinking,
@@ -201,7 +195,7 @@ def _session_flow_factories(orchestrator: Any) -> dict[str, Any]:
 
 
 def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
-    """session/事件面端口（agent_traceback 检查点重放与重建消费）与 subagent 端口。"""
+    """session/事件面与 subagent 端口实现。"""
 
     def find_session(session_id: str) -> Any:
         return orchestrator.pool.get(session_id)
@@ -209,20 +203,8 @@ def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
     def list_sessions() -> list[Any]:
         return orchestrator.pool.list_sessions()
 
-    async def load_roster_session(session_id: str) -> dict[str, Any] | None:
-        return await orchestrator.event_router.get_session(session_id)
-
-    def resolve_events_db(session_id: str) -> Any:
-        return orchestrator.event_router.db_path_for(session_id)
-
     async def store_events(events: list[Any]) -> None:
         await orchestrator.event_router.store_many(events)
-
-    async def create_session(config: Any, **kwargs: Any) -> Any:
-        return await orchestrator.pool.create(config, **kwargs)
-
-    async def start_resumed_session(config: Any, **kwargs: Any) -> Any:
-        return await orchestrator.start_session_with_resume(config, **kwargs)
 
     def in_flight_subagents(session_id: str) -> dict[str, Any]:
         return orchestrator.subagent_status(session_id)
@@ -236,42 +218,19 @@ def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
     return {
         "session_finder": find_session,
         "session_lister": list_sessions,
-        "roster_session_loader": load_roster_session,
-        "events_db_resolver": resolve_events_db,
         "event_storer": store_events,
-        "session_creator": create_session,
-        "resume_session_starter": start_resumed_session,
         "subagent_tracker": in_flight_subagents,
         "subagent_interrupter": interrupt_subagents,
     }
 
 
-def _config_hook_factories(orchestrator: Any) -> dict[str, Any]:
-    """hook 配置、默认 runtime 与全局配置类端口实现。"""
-
-    def write_hook_config(project_dir: Any) -> None:
-        orchestrator.generate_hook_config(project_dir)
-
-    def get_default_runtime() -> str | None:
-        return orchestrator.config.runtime
-
-    def remove_recent_dir(path: str) -> None:
-        # config_api 由组合根在插件装载后注入，调用期惰性读取；
-        # 未注入（boot 中途窗口/测试）时跳过——recent_dirs 同步本就 best-effort
-        ca = getattr(orchestrator, "config_api", None)
-        if ca is None:
-            return
-        ca.remove_recent_dir(path)
+def _global_config_factories(orchestrator: Any) -> dict[str, Any]:
+    """全局配置读端口实现。"""
 
     def get_starting_prompt() -> str | None:
         return orchestrator.config.starting_prompt
 
-    return {
-        "hook_config_writer": write_hook_config,
-        "default_runtime_getter": get_default_runtime,
-        "recent_dir_remover": remove_recent_dir,
-        "starting_prompt_getter": get_starting_prompt,
-    }
+    return {"starting_prompt_getter": get_starting_prompt}
 
 
 def _handoff_factories(orchestrator: Any) -> dict[str, Any]:
@@ -327,7 +286,7 @@ def _build_plugin_services(orchestrator: Any) -> PluginServices:
         _driver_factories,
         _session_flow_factories,
         _session_lookup_factories,
-        _config_hook_factories,
+        _global_config_factories,
         _handoff_factories,
     ):
         services.update(factories(orchestrator))

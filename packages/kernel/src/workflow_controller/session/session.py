@@ -142,9 +142,8 @@ class Session:
         self.birth_handoff_doc: str | None = None
         self.result: str = "fail"
 
-        # Per-plugin metadata (e.g. agent_traceback's birth_traceback: origin
-        # session/checkpoint for fork tracking). Generic dict — plugins own
-        # their sub-keys; the session model is agnostic.
+        # Per-plugin metadata: generic dict — plugins own their sub-keys; the
+        # session model is agnostic.
         self.plugin_metadata: dict[str, dict[str, Any]] = {}
 
         # staged_pipeline per-stage review channel
@@ -438,10 +437,6 @@ class Session:
     def clear_stop_request(self) -> None:
         """清除用户停止请求标记（auth-switch 恢复等继续运行路径用）。"""
         self._stop_requested = False
-
-    def mark_resume_next(self) -> None:
-        """置位「下次 query 续用既有 sdk 会话」（编排预设 / 暂停恢复）。"""
-        self._resume_next = True
 
     def clear_resume_next(self) -> None:
         """清除续会话标记（恢复分支消费后调用）。"""
