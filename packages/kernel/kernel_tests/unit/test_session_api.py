@@ -155,31 +155,17 @@ def test_running_frozen_last_activity_still_counts():
     assert info.elapsed_seconds == pytest.approx(time.time() - created.timestamp(), abs=5)
 
 
-def test_birth_traceback_populated_from_session():
-    """SessionInfo.from_session must expose plugin_metadata (fork origin) for
-    fork visualization (设计 agent-traceback §5.3 / §7.2).
-    """
+def test_plugin_metadata_populated_from_session():
+    """SessionInfo.from_session 原样透出 session 的 plugin_metadata（插件自有子键）。"""
     created = datetime.now(tz=UTC)
     s = _fake_session(SessionState.COMPLETED, created_at=created, last_activity=created)
-    s.plugin_metadata = {
-        "agent_traceback": {
-            "birth_traceback": {
-                "origin_session_id": "abc123",
-                "origin_checkpoint_id": "cp_abc123_001",
-                "forked_at": "2026-07-13T10:00:00",
-            },
-        },
-    }
+    s.plugin_metadata = {"demo_plugin": {"origin_session_id": "abc123"}}
     info = SessionInfo.from_session(s)
-    bt = info.plugin_metadata.get("agent_traceback", {}).get("birth_traceback")
-    assert bt is not None
-    assert bt["origin_session_id"] == "abc123"
-    assert bt["origin_checkpoint_id"] == "cp_abc123_001"
-    assert bt["forked_at"] == "2026-07-13T10:00:00"
+    assert info.plugin_metadata == {"demo_plugin": {"origin_session_id": "abc123"}}
 
 
-def test_birth_traceback_none_when_not_set():
-    """SessionInfo.plugin_metadata is empty for non-fork sessions."""
+def test_plugin_metadata_empty_when_not_set():
+    """SessionInfo.plugin_metadata is empty for sessions without plugin metadata."""
     created = datetime.now(tz=UTC)
     s = _fake_session(SessionState.IDLE, created_at=created, last_activity=created)
     s.plugin_metadata = {}
@@ -584,6 +570,21 @@ def _orch_for_delete(cwd: str, stages: list) -> tuple[MagicMock, MagicMock, Magi
     orch.bus.emit = AsyncMock()  # SessionAPI.delete awaits bus.emit("session_delete")
     orch.reclaim_deleted_session_affiliation = AsyncMock()  # delete 在名册删除同点回收归属
     return orch, pool, er
+
+
+async def test_reviewer_task_goal_update_bypasses_workflow_member_guard():
+    """reviewer 任务目标更新不套用 workflow 成员的写者守卫，原样转调 orchestrator。"""
+    orch = MagicMock()
+    orch.affiliation.resolve.return_value = MagicMock(run_id="workflow-1")
+    orch.run_store.get = AsyncMock(return_value=MagicMock(kind=RunKind.WORKFLOW))
+    orch.set_session_reviewer_task_goal = AsyncMock(return_value="新目标")
+    api = SessionAPI(orch)
+
+    with pytest.raises(WorkflowSessionOperationError, match="workflow-1"):
+        await api.pause("s1")
+    assert await api.set_session_reviewer_task_goal("s1", " 新目标 ") == "新目标"
+
+    orch.set_session_reviewer_task_goal.assert_awaited_once_with("s1", " 新目标 ")
 
 
 async def test_delete_rejects_workflow_member_before_cleanup(tmp_path):

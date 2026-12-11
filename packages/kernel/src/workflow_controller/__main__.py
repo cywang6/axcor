@@ -31,6 +31,7 @@ def _load_app_config(config_path: str) -> AppConfig:
 
 
 @click.group(invoke_without_command=True)
+@click.version_option(package_name="workflow-controller-kernel", prog_name="workflow-controller")
 @click.pass_context
 def cli(ctx: click.Context) -> None:
     """Workflow Controller — headless runner + Web UI."""
@@ -136,6 +137,7 @@ def cmd_provenance_export_audit_evidence(
     help="Hook server port (default: 18765)",
 )
 @click.option("--headless", is_flag=True, help="(default) JSON lines to stdout (CI/scripts)")
+@click.option("--provider-index", type=click.IntRange(min=0), help="Explicit Worker provider index")
 @click.option("--no-reviewer", is_flag=True)
 @click.option(
     "--log-level",
@@ -147,6 +149,7 @@ def cmd_run(
     settings_dir: str | None,
     hook_port: int,
     headless: bool,
+    provider_index: int | None,
     no_reviewer: bool,
     log_level: str | None,
 ) -> None:
@@ -171,6 +174,7 @@ def cmd_run(
         config,
         settings_dir=settings_dir,
         hook_port=hook_port,
+        provider_index=provider_index,
     )
 
     async def run_and_shutdown() -> None:

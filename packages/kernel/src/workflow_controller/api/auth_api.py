@@ -8,7 +8,7 @@
 
 """Auth API — 认证管理面门面。
 
-所有方法返回纯数据结构；rotator 缺席时沿用各端点的空载形状。
+所有方法返回纯数据结构；缺少轮换器时统一抛出 AuthRotatorUnavailableError。
 """
 
 from __future__ import annotations
@@ -16,15 +16,17 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.core.auth_rotator import (
+    ProviderListChangedError as ProviderListChangedError,
+)
+
 if TYPE_CHECKING:
+    from workflow_controller.core.auth_rotator import AuthRotator
     from workflow_controller.core.orchestrator import Orchestrator
 
-_EMPTY_KEY_STATUS: dict[str, Any] = {
-    "mode": "API",
-    "reset_at": None,
-    "providers": [],
-    "active_provider_index": 0,
-}
+
+class AuthRotatorUnavailableError(Exception):
+    """The orchestrator has no authentication rotator."""
 
 
 class ProviderInUseError(ValueError):
@@ -33,6 +35,11 @@ class ProviderInUseError(ValueError):
 
 def _provider_shift_block_ids(pool: Any, provider_index: int, provider_count: int) -> list[str]:
     """引用被删 provider 移位区间的活跃/暂停会话 id 列表（删除拦截面）。"""
+    return _find_blocking_session_ids(pool, set(range(provider_index, provider_count)))
+
+
+def _find_blocking_session_ids(pool: Any, changed_slots: set[int]) -> list[str]:
+    """Find starting, active or paused sessions bound to changed provider slots."""
     from workflow_controller.session.session import SessionState
 
     active_states = {
@@ -59,7 +66,11 @@ def _provider_shift_block_ids(pool: Any, provider_index: int, provider_count: in
         # PAUSED 状态只在 wait_if_paused 竞态窗口短暂出现。必须按
         # pause_requested 判定，否则暂停会话被当历史会话跳过；恢复后
         # play() 置 RUNNING，下一次 query 用旧索引解析即热错绑。
-        if not getattr(session, "pause_requested", False) and session.state not in active_states:
+        if (
+            session.state not in active_states
+            and not getattr(session, "pause_requested", False)
+            and getattr(session, "loop_status", None) != "yes"
+        ):
             continue
         config = session.config
         reviewer_index = config.reviewer.provider_index if config.reviewer is not None else None
@@ -70,7 +81,7 @@ def _provider_shift_block_ids(pool: Any, provider_index: int, provider_count: in
         shifted = [
             index
             for index in (config.provider_index, reviewer_index)
-            if isinstance(index, int) and provider_index <= index < provider_count
+            if isinstance(index, int) and index in changed_slots
         ]
         if shifted:
             blocked_ids.append(session.id)
@@ -126,25 +137,33 @@ class AuthAPI:
 
     def key_status(self) -> dict[str, Any]:
         """key 轮换状态载荷。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return dict(_EMPTY_KEY_STATUS)
-        return rotator.get_key_status_dict()
+        return self._require_rotator().get_key_status_dict()
 
     def keys_for_ui(self) -> dict[str, Any]:
         """UI 展示用的 key 清单。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"keys": []}
-        return {"keys": rotator.get_api_keys_for_ui()}
+        return {"keys": self._require_rotator().get_api_keys_for_ui()}
 
     async def set_keys_validated(self, keys: list[dict[str, str]]) -> dict[str, Any]:
-        """批量写入已验证 key；非法输入抛 ValueError 由路由映射 400。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        """批量写入已验证 key；非法输入抛 ValueError 由路由映射 400。
+
+        与 PUT /auth/settings 共用槽位保护：运行中会话绑定被重排或替换的
+        槽位时抛 ProviderInUseError（路由映射 409），避免首轮 query 按旧
+        索引静默热绑定到同槽位的另一个 key/model。
+        """
+        rotator = self._require_rotator()
+        changed = set(rotator.find_changed_provider_slots(keys))
+        blocked = _find_blocking_session_ids(self._orch.pool, changed) if changed else []
+        if blocked:
+            raise ProviderInUseError(
+                f"以下会话正在使用变更的供应商：{', '.join(blocked)}。请先停止后再修改。"
+            )
         await rotator.set_keys_validated(keys)
         return {"ok": True}
+
+    def save_provider(self, save_token: str, custom_name: str = "") -> dict[str, Any]:
+        """Append the provider associated with a successful test token."""
+        provider_index = self._require_rotator().save_provider(save_token, custom_name)
+        return {"ok": True, "provider_index": provider_index}
 
     async def delete_provider(self, provider_index: int) -> bool:
         """删除 provider；仅活跃会话阻塞，池内非活跃会话清空绑定。
@@ -158,9 +177,7 @@ class AuthAPI:
 
         运行中（含暂停，恢复瞬间会拿旧索引热查）会话仍拒绝，避免热错绑。
         """
-        rotator = self._rotator()
-        if rotator is None:
-            raise RuntimeError("auth rotator not available")
+        rotator = self._require_rotator()
         if not 0 <= provider_index < rotator.get_provider_count():
             return False
 
@@ -189,9 +206,7 @@ class AuthAPI:
 
     def activate_provider(self, index: Any) -> dict[str, Any]:
         """按序号激活 provider。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        rotator = self._require_rotator()
         if not isinstance(index, int) or index < 0:
             return {"ok": False, "error": "invalid index"}
         ok = rotator.activate_provider(index)
@@ -199,9 +214,7 @@ class AuthAPI:
 
     async def test_active(self) -> dict[str, Any]:
         """重跑当前 provider 的 worker/reviewer 校验。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        rotator = self._require_rotator()
         if rotator.get_provider_count() == 0:
             return {"success": False, "error": "No provider configured"}
         return await rotator.validate_provider(
@@ -211,9 +224,7 @@ class AuthAPI:
 
     async def test_provider(self, provider_index: int) -> dict[str, Any]:
         """强制重测指定 provider 的两种能力。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        rotator = self._require_rotator()
         if not 0 <= provider_index < rotator.get_provider_count():
             raise ValueError(f"invalid provider index: {provider_index}")
         return await rotator.validate_provider(provider_index, force=True)
@@ -225,42 +236,49 @@ class AuthAPI:
         base_url: str,
         runtime: str | None,
         model_catalog_path: str = "",
+        *,
+        provider_type: str = "api_key",
     ) -> dict[str, Any]:
         """试测 key/model/base_url/runtime 组合，不写入 provider 列表。
 
         opencode 探测不依赖 project cwd：provider 定义经 OPENCODE_CONFIG_CONTENT
         注入子进程 env，临时目录即可测；探测到的 kind 由后端存 auth_state.json。
         """
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
-        if not key:
+        rotator = self._require_rotator()
+        if provider_type == "api_key" and not key:
             return {"success": False, "error": "Key is required"}
         if not runtime:
             raise ValueError("runtime is required")
-        return await rotator.validate_candidate(
+        return await rotator.test_candidate_for_save(
             key,
             model,
             base_url,
             runtime,
             model_catalog_path=model_catalog_path,
-            force=True,
+            provider_type=provider_type,
         )
 
     def global_settings(self) -> dict[str, Any]:
         """全局认证设置载荷。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {}
-        return rotator.get_global_settings_dict()
+        return self._require_rotator().get_global_settings_dict()
 
     def set_global_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         """更新全局认证设置。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        rotator = self._require_rotator()
+        keys = settings.get("api_keys")
+        if keys is not None:
+            changed = set(rotator.find_changed_provider_slots(keys))
+            blocked = _find_blocking_session_ids(self._orch.pool, changed) if changed else []
+            if blocked:
+                raise ProviderInUseError(
+                    f"以下会话正在使用变更的供应商：{', '.join(blocked)}。请先停止后再修改。"
+                )
         rotator.set_global_settings(**settings)
         return {"ok": True}
 
-    def _rotator(self) -> Any:
-        return getattr(self._orch, "auth_rotator", None)
+    def _require_rotator(self) -> AuthRotator:
+        """Return the configured rotator or raise the shared availability error."""
+        rotator = self._orch.auth_rotator
+        if rotator is None:
+            raise AuthRotatorUnavailableError("auth rotator not available")
+        return rotator

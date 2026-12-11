@@ -112,6 +112,8 @@ class SessionConfig(BaseModel):
         None  # per-session driver runtime（覆盖全局）；None → 用全局 config runtime
     )
     cli_wrapper: str = ""  # 可选命令前缀，当前仅支持 cpx
+    # 内核写入的订阅会话归属，用于续跑与转录定位。
+    codex_subscription_home: str | None = None
     loop: LoopConfig | None = None
     system_prompt: str = ""
     agent_name: str = (
@@ -131,10 +133,8 @@ class SessionConfig(BaseModel):
     context_threshold_pct: float | None = Field(default=None, gt=0, le=100)
     subagent_context_threshold_pct: float | None = Field(default=None, gt=0, le=100)
     context_window: int | None = Field(default=None, gt=0)
-    # 子进程环境变量覆盖（per-session，traceback 重放用）：driver 起 opencode/claude 子进程
-    # 时把这些 key 注入 proc_env（覆盖 os.environ）。traceback 重放靠它把 worker 的
-    # ``XDG_DATA_HOME`` 指向 ``<fork_cwd>/.workflow-controller``，使 opencode.db 落在 fork 独立路径
-    # （隔离 + 嵌套重放友好）。非重放场景留空。
+    # 子进程环境变量覆盖（per-session）：driver 起 opencode/claude 子进程时把这些 key
+    # 注入 proc_env（覆盖 os.environ）。不需要覆盖时留空。
     env_overrides: dict[str, str] = {}
     # run 归属（宿主级 run 记账层，ARCHITECTURE.md「Run 身份」）：解释器起节点
     # session 时传入；内核照存不解析（argv 类比）。None = 不归属任何 run；

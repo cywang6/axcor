@@ -15,6 +15,7 @@ import time
 import traceback
 from datetime import UTC, datetime
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -27,33 +28,9 @@ if TYPE_CHECKING:
     from workflow_controller.core.auth_rotator import AuthRotator
     from workflow_controller.core.loop import LoopStatus
     from workflow_controller.driver.hooks import DriverHooks
-    from workflow_controller.driver.protocol import Driver
+    from workflow_controller.driver.protocol import Driver, SubscriptionBinding
 
 logger = logging.getLogger(__name__)
-
-
-def resolve_query_model(config: SessionConfig, sdk_env: dict[str, str]) -> str:
-    """query 实际使用的 model：opencode 裸名改写为 env 已解析路由，非 codex 再兜底
-    全局默认。探测 fork 等旁路路径必须经同一解析，否则 opencode 会话会以默认
-    provider 而非原会话注入的 provider 起查询。
-    """
-    from workflow_controller.driver.factory import resolve_runtime
-
-    model = config.model or ""
-    # 按 effective runtime 判定（与 create_driver 同规则）：runtime=None 约定
-    # 用全局 runtime，判原始 None 会让全局 opencode 下的裸 model 漏掉改写。
-    if resolve_runtime(getattr(config, "runtime", None)) == "opencode" and "/" not in model:
-        # opencode 只认 provider/model 路由：裸/缺省 model 不会进 -m，会
-        # 回落到 opencode 默认 provider。改用 env 中已解析的路由（provider.model
-        # 或 default_model，池条目注入合成为 workflow-controller-pool/<model>），实际 query
-        # 才会命中注入的 provider。
-        model = sdk_env.get("ANTHROPIC_MODEL") or model
-    runtime = resolve_runtime(getattr(config, "runtime", None))
-    if runtime == "codex_cli":
-        model = model or sdk_env.get("ANTHROPIC_MODEL", "")
-    else:
-        model = model or os.environ.get("ANTHROPIC_MODEL", "")
-    return model
 
 
 class SessionState(Enum):
@@ -109,6 +86,7 @@ class Session:
         self._active_since: float | None = None
 
         self._manual_prompt_queue: asyncio.Queue[str] = asyncio.Queue()
+        self._feedback_prompt_queue: asyncio.Queue[str] = asyncio.Queue()
         self.waiting_for_auto_reply_fallback = False
         self._stop_requested: bool = False
         # 标记下次 query 是暂停后的恢复轮。
@@ -158,9 +136,8 @@ class Session:
         self.birth_handoff_doc: str | None = None
         self.result: str = "fail"
 
-        # Per-plugin metadata (e.g. agent_traceback's birth_traceback: origin
-        # session/checkpoint for fork tracking). Generic dict — plugins own
-        # their sub-keys; the session model is agnostic.
+        # Per-plugin metadata: generic dict — plugins own their sub-keys; the
+        # session model is agnostic.
         self.plugin_metadata: dict[str, dict[str, Any]] = {}
 
         # staged_pipeline per-stage review channel
@@ -273,6 +250,18 @@ class Session:
     ) -> None:
         self._provider_change_callback = callback
 
+    async def prepare_execution(
+        self, driver: Driver, binding: SubscriptionBinding | None, config: SessionConfig
+    ) -> None:
+        """Prepare the same project and effective provider environment used by queries."""
+        _, env = self.prepare_model_and_env(driver, config=config)
+        await driver.prepare_execution(
+            Path(config.cwd) if config.cwd else None,
+            provider_binding=binding,
+            env=env,
+            hooks=self._driver_hooks,
+        )
+
     async def query(self, prompt: str, iteration: int = 1) -> AsyncIterator[Event]:
         if self.pause_requested:
             return
@@ -280,11 +269,13 @@ class Session:
         self.last_activity = datetime.now(tz=UTC)
         self.current_prompt = prompt
 
-        await self._apply_resolved_provider()
-        model, sdk_env = self._resolve_model_and_env()
-        driver = self._create_driver_for_query(iteration)
-
         try:
+            await self._apply_resolved_provider()
+            binding = self.resolve_query_binding()
+            driver = self._create_driver_for_query(iteration)
+            model, driver_env = self.prepare_model_and_env(driver)
+            self._resume_next = False
+            self._driver = driver
             driver_error = ""
             async for event in driver.query(
                 prompt,
@@ -294,10 +285,11 @@ class Session:
                 cwd=self.config.cwd if self.config.cwd else None,
                 max_turns=self.config.max_turns if self.config.max_turns else None,
                 allowed_tools=list(self.config.allowed_tools) if self.config.allowed_tools else [],
-                env=sdk_env,
+                env=driver_env,
                 hooks=self._driver_hooks,
                 system_prompt=self.config.system_prompt,
                 agent_name=getattr(self.config, "agent_name", "") or "",
+                **({"provider_binding": binding} if binding is not None else {}),
             ):
                 driver_error = await self._process_query_event(event, driver_error)
                 yield event
@@ -389,11 +381,24 @@ class Session:
         self._reset_execution_segment()
 
     async def inject_prompt(self, prompt: str) -> None:
+        while not self._feedback_prompt_queue.empty():
+            self._feedback_prompt_queue.get_nowait()
         await self._manual_prompt_queue.put(prompt)
+
+    async def inject_feedback(self, feedback: str) -> None:
+        """程序化反馈入队（FIFO，不释放问句停等）。"""
+        await self._feedback_prompt_queue.put(feedback)
 
     async def poll_manual_prompt(self) -> str | None:
         try:
             return self._manual_prompt_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+
+    async def poll_feedback_prompt(self) -> str | None:
+        """非阻塞读取框架反馈（仅供下一轮 prompt 消费）。"""
+        try:
+            return self._feedback_prompt_queue.get_nowait()
         except asyncio.QueueEmpty:
             return None
 
@@ -426,10 +431,6 @@ class Session:
     def clear_stop_request(self) -> None:
         """清除用户停止请求标记（auth-switch 恢复等继续运行路径用）。"""
         self._stop_requested = False
-
-    def mark_resume_next(self) -> None:
-        """置位「下次 query 续用既有 sdk 会话」（编排预设 / 暂停恢复）。"""
-        self._resume_next = True
 
     def clear_resume_next(self) -> None:
         """清除续会话标记（恢复分支消费后调用）。"""
@@ -479,29 +480,39 @@ class Session:
         # handoff 有累积前提）；iteration 1 冷启动；_resume_next（用户点 Resume）强制续。
         should_resume = self._resume_next or (iteration > 1 and self.native_session_id is not None)
         resume_id = self.native_session_id if should_resume else None
-        driver = create_driver(
+        return create_driver(
             getattr(self.config, "runtime", None),
             cli_wrapper=getattr(self.config, "cli_wrapper", ""),
             permission_mode=getattr(self.config, "permission_mode", "bypassPermissions"),
             resume=resume_id,
         )
-        if self._resume_next:
-            self._resume_next = False
-        self._driver = driver
-        return driver
 
     async def _process_query_event(self, event: Event, driver_error: str) -> str:
         self.last_activity = datetime.now(tz=UTC)
         if event.event_type == EventType.ERROR:
             driver_error = str(event.data.get("error", ""))
-        if (
-            event.event_type == EventType.ITERATION_END
-            and event.data.get("reason") == "gate_failed"
+        elif (
+            self.config.codex_subscription_home
+            and event.event_type == EventType.STEP_FINISH
+            and not event.data.get("is_error")
         ):
-            self.state = SessionState.IDLE
+            driver_error = ""
+        reason = event.data.get("reason")
+        # 用户主动暂停/停止已拥有结局：被它杀掉的 driver 尾部残留的
+        # proc_exit 不得再改写成 failed（否则暂停会话无法按 paused 恢复）。
+        if (
+            reason == "proc_exit"
+            and driver_error
+            and self.config.codex_subscription_home
+            and not self.pause_requested
+            and not self.stop_requested
+        ):
+            reason = "error"
+        if event.event_type == EventType.ITERATION_END and reason in ("gate_failed", "error"):
+            self.state = SessionState.IDLE if reason == "gate_failed" else SessionState.FAILED
             self.loop_status = "no"
-            self.stop_reason = "gate_failed"
-            self.last_error = driver_error or "gate failed"
+            self.stop_reason = reason
+            self.last_error = driver_error or reason.replace("_", " ")
             await self.emit_outcome("failed")
         return driver_error
 
@@ -515,6 +526,7 @@ class Session:
         provider_index = self._auth_rotator.resolve_available_provider(
             self.config.provider_index,
             runtime=getattr(self.config, "runtime", None),
+            recorded_home=self.config.codex_subscription_home,
         )
         if provider_index is None:
             raise RuntimeError("No available provider for session")
@@ -534,24 +546,33 @@ class Session:
             if self._provider_change_callback is not None:
                 await self._provider_change_callback(provider_index, self.config.model or "")
 
-    def _resolve_model_and_env(self) -> tuple[str, dict[str, str]]:
-        """(model, sdk_env)：rotator env 先解析 model，再叠加会话级 env_overrides。"""
-        sdk_env = (
-            self._auth_rotator.env_for_driver(
-                dict(os.environ),
-                getattr(self.config, "provider_index", None),
-            )
-            if self._auth_rotator is not None
-            else {}
+    def prepare_model_and_env(
+        self, driver: Driver, *, config: SessionConfig | None = None
+    ) -> tuple[str, dict[str, str]]:
+        """Prepare the model and environment for a session query or context probe."""
+        config = config or self.config
+        rotator = self._auth_rotator
+        settings = rotator.provider_settings(config.provider_index) if rotator is not None else None
+        return driver.prepare_model_and_env(
+            config.model or "",
+            settings=settings,
+            host_env=dict(os.environ),
+            env_overrides=config.env_overrides,
         )
-        model = resolve_query_model(self.config, sdk_env)
-        # Per-session env_overrides（traceback 重放注入 XDG_DATA_HOME 等）覆盖 auth_rotator
-        # 的 env：env_overrides 是会话级显式配置，应当赢。traceback 的 env_overrides 只含
-        # XDG_DATA_HOME 等 isolation key，不与 auth_rotator 的 API key 冲突。
-        env_overrides = getattr(self.config, "env_overrides", None) or {}
-        if env_overrides:
-            sdk_env = {**sdk_env, **env_overrides}
-        return model, sdk_env
+
+    def resolve_query_binding(self) -> SubscriptionBinding | None:
+        """Resolve and verify the typed provider binding for this session."""
+        binding = (
+            self._auth_rotator.resolve_provider_binding(
+                self.config.provider_index, recorded_home=self.config.codex_subscription_home
+            )
+            if self._auth_rotator is not None and self.config.provider_index is not None
+            else None
+        )
+        home = str(binding.home) if binding is not None else None
+        if home != self.config.codex_subscription_home:
+            raise ValueError("Codex session belongs to a different authentication configuration")
+        return binding
 
     async def _emit_query_error(self, e: Exception, iteration: int) -> AsyncIterator[Event]:
         """driver 异常收尾：置 IDLE、发 failed 结局、补 ERROR + ITERATION_END。"""

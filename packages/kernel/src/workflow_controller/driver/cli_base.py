@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from workflow_controller.driver.hooks import DriverHooks
+    from workflow_controller.driver.protocol import SubscriptionBinding
     from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,7 @@ class QueryOptions(NamedTuple):
     hooks: DriverHooks | None = None
     system_prompt: str = ""
     agent_name: str = ""
+    provider_binding: SubscriptionBinding | None = None
 
 
 def kill_proc_group(proc: asyncio.subprocess.Process) -> None:
@@ -230,10 +232,13 @@ class CLIDriverBase(Driver):
         max_turns: int | None = None,
         model: str = "",
         permission_mode: str = "",
+        provider_binding: SubscriptionBinding | None = None,
         session_id: str = "",
         system_prompt: str = "",
     ) -> AsyncIterator[Event]:
         """统一 query 入口：打包 ``QueryOptions`` 交给子类 ``_query_events``。"""
+        if provider_binding is not None and not self._supports_subscription_binding:
+            raise ValueError("This driver does not support subscription bindings")
         self._stop_event.clear()
         opts = QueryOptions(
             agent_name=agent_name,
@@ -246,6 +251,7 @@ class CLIDriverBase(Driver):
             max_turns=max_turns,
             model=model,
             permission_mode=permission_mode,
+            provider_binding=provider_binding,
             session_id=session_id,
             system_prompt=system_prompt,
         )

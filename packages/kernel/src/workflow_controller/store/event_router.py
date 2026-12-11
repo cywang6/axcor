@@ -18,9 +18,7 @@ loop_results 与 run 键事件同库直写。
 
 from __future__ import annotations
 
-import json
 import logging
-import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -81,13 +79,6 @@ class EventStoreRouter:
     def set_run_stamper(self, stamper: RunStamper | None) -> None:
         """注入归属解析器：session 键事件写库前按归属缓存补 run 维度。"""
         self._run_stamper = stamper
-
-    def known_db_paths(self) -> list[Path]:
-        return [self.db_path]
-
-    def db_path_for(self, session_id: str) -> Path:
-        """守护进程库路径（插件自开连接的寻址面）。"""
-        return self.db_path
 
     def register_session_delete_callback(
         self,
@@ -171,31 +162,6 @@ class EventStoreRouter:
                     exc_info=True,
                 )
 
-    def read_session_birth_traceback(self, session_id: str) -> dict[str, Any] | None:
-        """读 sessions 表行的 birth_traceback（须在该行被删前调用）。"""
-        if not session_id:
-            return None
-        try:
-            con = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
-            try:
-                row = con.execute(
-                    "SELECT plugin_metadata FROM sessions WHERE id = ?",
-                    (session_id,),
-                ).fetchone()
-            finally:
-                con.close()
-            if row and row[0]:
-                try:
-                    pm = json.loads(row[0])
-                except (ValueError, TypeError):
-                    return None
-                bt = (pm.get("agent_traceback") or {}).get("birth_traceback")
-                if isinstance(bt, dict):
-                    return bt
-        except (sqlite3.Error, OSError):
-            return None
-        return None
-
     def snapshot_event_cursor(self) -> str:
         return str(self._store().get_max_event_id_sync())
 
@@ -223,7 +189,7 @@ class EventStoreRouter:
         session_id: str = "",
         limit: int | None = None,
     ) -> tuple[str, list[Event]]:
-        """``id > cursor`` 增量读：limit 省略取单拍上界、非正 = 不限；返回批内高水位作下一游标。"""
+        """``id > cursor`` 增量读：limit 省略取单拍上界、非正 = 不限；返回批内最大 ``id`` 作下一游标。"""
         batch = _EVENTS_PUSH_LIMIT if limit is None else limit
         new_max, events = self._store().get_events_since_sync(_decode_cursor(cursor), limit=batch)
         if session_id:

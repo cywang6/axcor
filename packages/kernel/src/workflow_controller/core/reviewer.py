@@ -211,8 +211,12 @@ class HookDecisionEmitter:
                 data["block_count"] = decision["block_count"]
             if "n_questions" in decision:
                 data["n_questions"] = decision["n_questions"]
+            if "truncated" in decision:
+                data["truncated"] = decision["truncated"]
             if "subagents" in decision:
                 data["subagents"] = decision["subagents"]
+            if "background_tasks" in decision:
+                data["background_tasks"] = decision["background_tasks"]
             if questions:
                 data["questions"] = self._summarize_questions(questions)
         else:
@@ -342,7 +346,7 @@ class ReviewerInterceptor:
         return InterceptResult(action="block", feedback=result.get("reason", ""))
 
     def _in_flight_wait_stop(self, event: Event, mig_session_id: str) -> InterceptResult | None:
-        """在途后台任务/子代理非空时放行本次 Stop（None = 无在途任务，继续走 reviewer 判定）。
+        """处理中的后台任务/子代理非空时放行本次 Stop（None = 无处理中任务，继续走 reviewer 判定）。
 
         主 agent 只是在等子代理结果，原查询仍在运行，不经 reviewer 判定。
         检查必须先于疑问句分支，否则带疑问句的等待会被误路由到提问路径造成刷屏。
@@ -384,6 +388,7 @@ class ReviewerInterceptor:
                 "feedback": decision.feedback,
                 "rationale": decision.rationale,
                 "n_questions": len(questions),
+                "truncated": decision.truncated,
             },
             questions=questions,
         )
@@ -547,7 +552,7 @@ class ReviewerInterceptor:
 
         session_obj = self._host.get_session(mig_session_id)
         if session_obj is not None and decision.feedback:
-            await session_obj.inject_prompt(decision.feedback)
+            await session_obj.inject_feedback(decision.feedback)
             logger.info(
                 "stop_hook: injected reviewer feedback for %s (len=%d)",
                 mig_session_id[:12],
@@ -594,6 +599,6 @@ class ReviewerInterceptor:
             self._host.bump_stop_block_count(block_key)
             session_obj = self._host.get_session(mig_session_id)
             if session_obj is not None and decision.feedback:
-                await session_obj.inject_prompt(decision.feedback)
+                await session_obj.inject_feedback(decision.feedback)
             return {"decision": "block", "reason": decision.feedback}
         return None

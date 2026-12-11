@@ -138,6 +138,7 @@ class APIKeyStore:
 
 class AuthProviderType(Enum):
     API_KEY = "api_key"
+    CHATGPT_SUBSCRIPTION = "chatgpt_subscription"
 
 
 class KeyStatus(Enum):

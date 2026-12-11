@@ -19,6 +19,7 @@ import pytest
 from workflow_controller.api.session_api import SessionAPI
 from workflow_controller.config.settings import SessionConfig
 from workflow_controller.core.runs import (
+    SCHEMA_VERSION,
     RunKind,
     RunNotFoundError,
     RunRecord,
@@ -497,7 +498,7 @@ class TestImplicitMint:
         assert await store.list_session_ids(run_id) == ["sess-1"]
 
     async def test_mint_implicit_roster_upsert_keeps_unlisted_columns(self, tmp_path):
-        """名册行已在账：铸号时的名册写只更新传入列，不把 last_stop_reason 清回 NULL。"""
+        """session 行已存在：铸号时的 session 行写只更新传入列，不把 last_stop_reason 清回 NULL。"""
         import sqlite3
 
         from workflow_controller.store.event_store import EventStore
@@ -675,7 +676,7 @@ class TestEventsDbCoexistence:
             }
             assert {"runs", "run_sessions", "events", "run_events", "sessions"} <= tables
             # user_version 唯一写者 = RunStore：EventStore 初始化后不得改档
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert (await store.get(rec.run_id)).run_id == rec.run_id
 
     async def test_event_store_first_then_run_store(self, tmp_path):
@@ -692,7 +693,7 @@ class TestEventsDbCoexistence:
                 r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
             assert {"runs", "run_sessions", "events", "run_events", "sessions"} <= tables
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
             assert mode == "wal"
         assert (await store.get(rec.run_id)).status == "running"
@@ -830,7 +831,7 @@ class TestSchemaV2Migration:
         assert (await store.get(rec.run_id)).max_parallel == 3
 
         with sqlite3.connect(db) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
             runs_cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
             assert {"pause_reason", "max_parallel"} <= runs_cols
             assert "max_budget_usd" not in runs_cols and "spent_usd" not in runs_cols
@@ -905,7 +906,7 @@ class TestSchemaV3DriverState:
         rec = await store.create("p", "dag-yaml@1")
         await store.save_driver_state(rec.run_id, {"schema_version": 1})
         with sqlite3.connect(db) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
             tables = {
                 r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
@@ -969,12 +970,12 @@ class TestSchemaV3DriverState:
         await store.save_driver_projection(rec.run_id, {"schema_version": 2})
         assert (await store.load_driver_projection(rec.run_id)) == {"schema_version": 2}
         with sqlite3.connect(db) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
         reopened = RunStore(db)  # 重放幂等：档位与数据不漂
         assert (await reopened.load_driver_projection(rec.run_id)) == {"schema_version": 2}
         with sqlite3.connect(db) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
     async def test_snapshot_history_hash_dedup(self, tmp_path):
         """同 blob 哈希去重不重复入行；变化后按 seq 递增追加。"""
@@ -1138,10 +1139,10 @@ def _runs_row_count(tmp_path) -> int:
 
 
 class TestRosterPersistence:
-    """名册字段跨重启回填。"""
+    """session 行字段跨重启回填。"""
 
     async def test_stop_reason_survives_restart(self, orch, tmp_path, monkeypatch):
-        """last_stop_reason 随名册持久化：auth_switch 停止的 session 重启后不再回落 user_stop。"""
+        """last_stop_reason 随 session 行持久化：auth_switch 停止的 session 重启后不再回落 user_stop。"""
         _fake_activate(orch, monkeypatch)
         session = await orch.start_session_with_config(SessionConfig(name="n", cwd=str(tmp_path)))
         session.last_stop_reason = "auth_switch"

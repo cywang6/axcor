@@ -8,9 +8,6 @@
 
 """共享 pytest 配置."""
 
-import sys
-from pathlib import Path
-
 import pytest
 
 from tests.support.pytest_fixtures import (
@@ -20,10 +17,6 @@ from tests.support.pytest_fixtures import (
 )
 
 pytest_plugins = ("tests.support.pytest_hermetic", "pytester")
-
-_SRC = Path(__file__).parent.parent / "src"
-if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
 
 
 @pytest.fixture(autouse=True)
