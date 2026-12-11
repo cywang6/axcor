@@ -23,10 +23,11 @@ uv run lint-imports --no-cache
 uv run ruff check . && uv run ruff format --check .
 ```
 
-仅安装内核（不含开发依赖）：
+单独安装 `workflow-controller` 命令时，从 [GitHub Releases](https://github.com/guixu-labs/axcor/releases) 下载内核 wheel，在下载目录运行：
 
 ```bash
-uv pip install workflow-controller-kernel
+uv tool install ./workflow_controller_kernel-*.whl
+workflow-controller --version
 workflow-controller --help
 ```
 
@@ -93,6 +94,7 @@ examples/  conf/  docs/
 - [docs/watchdog.md](docs/watchdog.md) — 故障检测
 - [docs/develop-workflows-guide.md](docs/develop-workflows-guide.md) — 工作流开发指南
 - [docs/specs/hook-server-port.md](docs/specs/hook-server-port.md) — Hook Server 端口 CLI 设计
+- [docs/specs/reviewer-task-goal-live-update.md](docs/specs/reviewer-task-goal-live-update.md) — Reviewer 任务目标会话内更新设计
 - [docs/release-process.md](docs/release-process.md) — 发布流程与版本策略
 - [docs/opencode-file-provenance.md](docs/opencode-file-provenance.md) — OpenCode 文件归因指南
 

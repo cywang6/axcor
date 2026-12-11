@@ -78,6 +78,7 @@ Options:
                             (default: ~/.config/workflow-controller/)
   -p, --port INTEGER        Hook server port (default: 18765)
   --headless                (default) JSON lines to stdout (CI/scripts)
+  --provider-index INTEGER  Explicit Worker provider index
   --no-reviewer             Disable reviewer
   --help                    Show this message and exit.
 ```
@@ -99,6 +100,47 @@ Options:
 | `ANTHROPIC_BASE_URL` | 第三方端点（GLM: `https://open.bigmodel.cn/api/anthropic`） |
 | `ANTHROPIC_AUTH_TOKEN` | Bearer token（GLM 鉴权走它，非 `x-api-key`） |
 | `ANTHROPIC_MODEL` | 模型名（如 `glm-5.2`） |
+
+### Codex CLI 使用 ChatGPT 订阅
+
+订阅 Worker 默认复用启动 Workflow Controller 的系统用户在 `~/.codex` 中的 Codex CLI 登录。若服务启动环境设置了 `CODEX_HOME`，新会话和供应商探测使用该目录。可以用同一用户和同一环境检查或建立登录。
+
+```bash
+codex login status
+codex login  # 仅在尚未以 ChatGPT 登录时执行
+```
+
+无浏览器的主机可使用 `codex login --device-auth`。目录内的用户配置、登录凭证和会话转录由 Codex CLI 管理。恢复已有会话继续使用其记录的目录。若要让新会话也使用旧版独立登录目录，启动服务时将 `CODEX_HOME` 设为 `<服务配置目录>/codex-subscription`。
+
+把以下条目添加到 `settings.conf` 已有的 `api_keys` 列表，每个服务配置目录限一个订阅条目。将示例模型换成订阅可用的模型 ID。订阅条目只填写类型、运行时、模型和可选的显示名。
+
+```yaml
+api_keys:
+  - type: chatgpt_subscription
+    runtime: codex_cli
+    model: gpt-5.3-codex
+    custom_name: Codex 订阅
+```
+
+启动带同一 `--settings-dir` 的 HTTP 服务后，可以先验证候选配置，再从状态响应找到该 provider 的 `index`。候选验证会执行一次只读推理。
+
+```bash
+curl -s -X POST http://127.0.0.1:18600/api/v1/auth/test-key \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"chatgpt_subscription","runtime":"codex_cli","model":"gpt-5.3-codex"}'
+curl -s http://127.0.0.1:18600/api/v1/auth/status
+```
+
+使用 Headless CLI 时，在应用配置中设置 `runtime: codex_cli`，并通过 `--provider-index` 选择对应条目。下面的命令适用于订阅条目位于列表首位的单 Worker 任务。
+
+```bash
+workflow-controller run --config workflow-controller.yaml --settings-dir "$settings_dir" \
+  --provider-index 0 --no-reviewer
+```
+
+通过 HTTP 新建会话时，显式传入 `runtime: codex_cli` 和订阅条目的 `provider_index`。订阅 Worker 直接调用 Codex CLI，`cli_wrapper` 留空。需要评审时请单独绑定 API provider。
+
+Codex Worker 启动或恢复时会在实际使用的配置目录内检查项目信任与受管 hooks，并补齐允许首次授予的权限。每轮执行前只读复查。显式禁用或移除已确认的授权后，会话将报错。若要恢复执行，可用同一个 `CODEX_HOME` 打开项目中的 Codex CLI，重新确认项目信任和 `/hooks` 中的授权。CLI 须支持 app-server 的 `hooks/list` 和配置接口。 [Driver 执行准备与查询生命周期](docs/specs/driver-execution-lifecycle.md) · [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks)
 
 ## 适用于 CI/CD
 
