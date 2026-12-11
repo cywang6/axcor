@@ -20,7 +20,8 @@
 导出结果可直接 ``uv sync && uv run pytest``。fake-driver 是内核声明的
 测试依赖（headless 验收驱动），对所有子集强制随附；hookserver 与 npm
 子包不入子集。可选 ``--profile cannbot``：按冻结裁剪清单剔除 axcor 开发
-门禁与深度回归测试、不带开发工具脚本，产物即 cannbot 导入源。
+门禁与深度回归测试、不带开发工具脚本，再重放只保留在 cannbot 的源码补丁，
+产物即 cannbot 导入源。
 """
 
 from __future__ import annotations
@@ -119,6 +120,9 @@ CANNBOT_EXCLUDED_DOCS = (
     "packages/plugins/graph/graph-runner.md",
     "packages/plugins/graph/pause-resume.md",
 )
+# cannbot 档导出后应用的源码补丁：承载只保留在 cannbot、不进 main 的差异，
+# 每次构建快照重放一遍；不适用即失败，提示先在补丁分支上 rebase
+CANNBOT_PATCHES = ("scripts/cannbot_patches/0001-retire-agent-traceback.patch",)
 # 退役名称（含不再交付的插件名）：cannbot 模块内字面零命中（大小写不敏感）
 _RETIRED_NAME_RE = re.compile(rb"opsbot|cannbay|agent[-_]traceback", re.IGNORECASE)
 
@@ -194,6 +198,22 @@ def _validate_cannbot_trim(target: Path) -> None:
     provider_leftover = sorted(path.name for path in unit_dir.glob("test_provider_*.py"))
     if provider_leftover:
         raise ExportError(f"unit 残留 provider 深度用例（须并入冻结清单）：{provider_leftover}")
+
+
+def apply_cannbot_patches(target: Path) -> None:
+    """按顺序把 cannbot 补丁应用到导出目录；任一补丁不适用即失败。"""
+    for relative in CANNBOT_PATCHES:
+        proc = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", str(ROOT / relative)],
+            cwd=target,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise ExportError(
+                f"cannbot 补丁不适用（上游改到同一处，先在补丁分支上 rebase）：{relative}\n"
+                f"{proc.stderr.strip()}"
+            )
 
 
 def validate_cannbot_naming(target: Path) -> None:
@@ -362,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
         trim_pyproject(args.output, members, args.profile)
         if args.profile == CANNBOT_PROFILE:
             apply_cannbot_profile(args.output)
+            apply_cannbot_patches(args.output)
         write_readme(args.output, selected, args.profile)
         run_uv_lock(args.output)
         if args.profile == CANNBOT_PROFILE:

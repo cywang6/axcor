@@ -196,10 +196,11 @@ def commit_snapshot_tree(source: Path, parent: str | None, message: str) -> str:
 
 
 def build_manifest(
-    source_sha: str, main_sha: str, plugins: list[str], stats: dict[str, int]
+    source_sha: str, main_sha: str, plugins: list[str], stats: dict[str, int], patches: list[str]
 ) -> str:
-    """tag 附注即 manifest：来源、插件、规模与 license 模式。"""
+    """tag 附注即 manifest：来源、插件、补丁、规模与 license 模式。"""
     branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=ROOT).strip()
+    patch_names = ", ".join(Path(patch).name for patch in patches) or "（无）"
     return "\n".join(
         [
             "profile: cannbot",
@@ -207,6 +208,7 @@ def build_manifest(
             f"source-sha: {source_sha}",
             f"upstream-main: {main_sha}",
             f"plugins: {', '.join(plugins)}（另含 kernel 与 fake-driver）",
+            f"patches: {patch_names}",
             f"files: {stats['files']}（py {stats['py']}）",
             "license: CANN Open Software License Agreement Version 2.0"
             "（py 头 + 包 pyproject LicenseRef-CANN-2.0；模块不携带 LICENSE，与仓根一致）",
@@ -287,7 +289,9 @@ def main(argv: list[str] | None = None) -> int:
             commit = commit_snapshot_tree(target, parent, message)
 
         run_git(["update-ref", f"refs/heads/{SNAPSHOT_BRANCH}", commit], cwd=ROOT)
-        manifest = build_manifest(source_sha, main_sha, plugins, stats)
+        manifest = build_manifest(
+            source_sha, main_sha, plugins, stats, list(export_module.CANNBOT_PATCHES)
+        )
         run_git(["tag", "-a", tag_name, "-m", manifest, commit], cwd=ROOT)
     except SnapshotError as error:
         print(f"快照构建失败：{error}", file=sys.stderr)

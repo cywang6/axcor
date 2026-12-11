@@ -1,0 +1,869 @@
+diff --git a/packages/kernel/kernel_tests/unit/run_plane/test_event_router.py b/packages/kernel/kernel_tests/unit/run_plane/test_event_router.py
+index e8c1a0a..2cc71ec 100644
+--- a/packages/kernel/kernel_tests/unit/run_plane/test_event_router.py
++++ b/packages/kernel/kernel_tests/unit/run_plane/test_event_router.py
+@@ -130,12 +130,6 @@ async def test_get_recent_returns_last_n(tmp_path: Path) -> None:
+     ]
+ 
+ 
+-def test_db_path_for_returns_daemon_db(tmp_path: Path) -> None:
+-    r = _make_router(tmp_path)
+-    assert r.db_path_for("any-session") == r.db_path
+-    assert r.known_db_paths() == [r.db_path]
+-
+-
+ async def test_store_run_event_lands_in_run_events(tmp_path: Path) -> None:
+     """run 键事件（无 session 身份）落 run_events 表，不混入 events。"""
+     import sqlite3
+diff --git a/packages/kernel/kernel_tests/unit/test_recent_dirs.py b/packages/kernel/kernel_tests/unit/test_recent_dirs.py
+index 81fcc44..d6366c7 100644
+--- a/packages/kernel/kernel_tests/unit/test_recent_dirs.py
++++ b/packages/kernel/kernel_tests/unit/test_recent_dirs.py
+@@ -88,45 +88,6 @@ def _sess(cwd: str) -> SimpleNamespace:
+     return SimpleNamespace(config=SimpleNamespace(cwd=cwd))
+ 
+ 
+-def _fork_sess(cwd: str, origin_cwd: str = "/real/proj") -> SimpleNamespace:
+-    """模拟检查点重放 fork session（带 birth_traceback.fork_root + origin_cwd）。"""
+-    return SimpleNamespace(
+-        config=SimpleNamespace(cwd=cwd),
+-        plugin_metadata={
+-            "agent_traceback": {
+-                "birth_traceback": {
+-                    "fork_root": "/tmp/workflow-controller-tb-abcd",
+-                    "fork_cwd": cwd,
+-                    "origin_cwd": origin_cwd,
+-                },
+-            },
+-        },
+-    )
+-
+-
+-def _reconstruct_sess(cwd: str) -> SimpleNamespace:
+-    """模拟从 cannbot db 重建的 session（用 reconstructed_from 标记，无 fork_root）。"""
+-    return SimpleNamespace(
+-        config=SimpleNamespace(cwd=cwd),
+-        plugin_metadata={
+-            "agent_traceback": {
+-                "birth_traceback": {
+-                    "reconstructed_from": "/tmp/cannbot.db",
+-                    "fork_cwd": cwd,
+-                },
+-            },
+-        },
+-    )
+-
+-
+-def _fork_sess_no_metadata(cwd: str) -> SimpleNamespace:
+-    """模拟 metadata 丢失的 fork session（cwd 在临时区内）。"""
+-    return SimpleNamespace(
+-        config=SimpleNamespace(cwd=cwd),
+-        plugin_metadata={},
+-    )
+-
+-
+ # ── 卫生谓词 ────────────────────────────────────────────────────────────────
+ 
+ 
+@@ -163,68 +124,27 @@ def test_is_transient_dir_real_gettempdir(tmp_path):
+ 
+ 
+ def test_get_recent_dirs_merges_user_and_session_cwds_dedup(tmp_path, monkeypatch):
+-    """用户手选 + 非 fork session cwd（普通/重建）合并：用户目录在前、追加在后、去重。"""
++    """用户手选 + session cwd 合并：用户目录在前、追加在后、去重；临时区 cwd 不并入。"""
+     sb = Sandbox(tmp_path, monkeypatch)
+     a, b = sb.proj("proj/a"), sb.proj("proj/b")
+-    s_only, recon = sb.proj("session-only"), sb.proj("reconstructed-proj")
+-    tb = sb.transient_dir("workflow-controller-tb-x/cwd")
++    s_only, second = sb.proj("session-only"), sb.proj("session-second")
++    tdir = sb.transient_dir("session-tmp/cwd")
+     sb.write_json([a, b])
+     orch = _orch_with_cfg(
+         tmp_path,
+         sessions=[
+-            _sess(b),  # 普通 session：与 json 的 b 去重
++            _sess(b),  # 与 json 的 b 去重
+             _sess(s_only),  # session-only：追加在 json 之后
+-            _reconstruct_sess(recon),  # 重建 session（无 fork_root）：并入顶层
+-            _fork_sess(tb),  # fork：tempdir cwd 不并入顶层
+-        ],
+-    )
+-    api = ConfigAPI(orch, tmp_path / "saved.yaml")
+-
+-    assert api.get_recent_dirs() == [a, b, s_only, recon]
+-
+-
+-# ── fork / ghost session 的临时区与死 cwd 不进顶层 ──────────────────────────
+-
+-
+-def test_get_recent_dirs_excludes_traceback_fork_sessions(tmp_path, monkeypatch):
+-    """fork 的 tempdir cwd 不并入顶层（metadata 判定，与目录卫生正交）。"""
+-    sb = Sandbox(tmp_path, monkeypatch)
+-    proj = sb.proj("real/proj")
+-    tb_a = sb.transient_dir("workflow-controller-tb-aaa/cwd")
+-    tb_b = sb.transient_dir("workflow-controller-tb-bbb/cwd")
+-    sb.write_json([proj])
+-    orch = _orch_with_cfg(
+-        tmp_path,
+-        sessions=[
+-            _sess(proj),
+-            _fork_sess(tb_a, origin_cwd=proj),
+-            _fork_sess(tb_b, origin_cwd=proj),
++            _sess(second),
++            _sess(tdir),  # 临时区 cwd 不并入顶层
+         ],
+     )
+     api = ConfigAPI(orch, tmp_path / "saved.yaml")
+ 
+-    result = api.get_recent_dirs()
+-
+-    assert tb_a not in result and tb_b not in result
+-    assert result == [proj]
+-
++    assert api.get_recent_dirs() == [a, b, s_only, second]
+ 
+-def test_get_recent_dirs_excludes_fork_with_lost_metadata(tmp_path, monkeypatch):
+-    """metadata 丢失的 fork session：cwd 在临时区 → 被卫生谓词兜底（不再靠形状）。"""
+-    sb = Sandbox(tmp_path, monkeypatch)
+-    proj = sb.proj("real/proj")
+-    leaked = sb.transient_dir("workflow-controller-tb-leaked/cwd")
+-    sb.write_json([proj])
+-    orch = _orch_with_cfg(
+-        tmp_path,
+-        sessions=[
+-            _fork_sess_no_metadata(leaked),
+-            _sess(proj),
+-        ],
+-    )
+-    api = ConfigAPI(orch, tmp_path / "saved.yaml")
+ 
+-    assert api.get_recent_dirs() == [proj]
++# ── ghost session 的临时区与死 cwd 不进顶层 ──────────────────────────────────
+ 
+ 
+ def test_get_recent_dirs_excludes_dead_and_transient_ghost_cwds(tmp_path, monkeypatch):
+@@ -379,7 +299,7 @@ def test_get_config_dict_includes_recent_dirs(tmp_path, monkeypatch):
+     proj = sb.proj("proj/a")
+     tdir = sb.transient_dir("workflow-controller-tb-z/cwd")
+     sb.write_json([proj, tdir])
+-    orch = _orch_with_cfg(tmp_path, sessions=[_fork_sess(tdir)])
++    orch = _orch_with_cfg(tmp_path, sessions=[_sess(tdir)])
+     api = ConfigAPI(orch, tmp_path / "saved.yaml")
+ 
+     d = api.get_config_dict()
+diff --git a/packages/kernel/kernel_tests/unit/test_session_api.py b/packages/kernel/kernel_tests/unit/test_session_api.py
+index 66f6fc4..f047d72 100644
+--- a/packages/kernel/kernel_tests/unit/test_session_api.py
++++ b/packages/kernel/kernel_tests/unit/test_session_api.py
+@@ -161,31 +161,17 @@ def test_running_frozen_last_activity_still_counts():
+     assert info.elapsed_seconds == pytest.approx(time.time() - created.timestamp(), abs=5)
+ 
+ 
+-def test_birth_traceback_populated_from_session():
+-    """SessionInfo.from_session must expose plugin_metadata (fork origin) for
+-    fork visualization (设计 agent-traceback §5.3 / §7.2).
+-    """
++def test_plugin_metadata_populated_from_session():
++    """SessionInfo.from_session 原样透出 session 的 plugin_metadata（插件自有子键）。"""
+     created = datetime.now(tz=UTC)
+     s = _fake_session(SessionState.COMPLETED, created_at=created, last_activity=created)
+-    s.plugin_metadata = {
+-        "agent_traceback": {
+-            "birth_traceback": {
+-                "origin_session_id": "abc123",
+-                "origin_checkpoint_id": "cp_abc123_001",
+-                "forked_at": "2026-07-13T10:00:00",
+-            },
+-        },
+-    }
++    s.plugin_metadata = {"demo_plugin": {"origin_session_id": "abc123"}}
+     info = SessionInfo.from_session(s)
+-    bt = info.plugin_metadata.get("agent_traceback", {}).get("birth_traceback")
+-    assert bt is not None
+-    assert bt["origin_session_id"] == "abc123"
+-    assert bt["origin_checkpoint_id"] == "cp_abc123_001"
+-    assert bt["forked_at"] == "2026-07-13T10:00:00"
++    assert info.plugin_metadata == {"demo_plugin": {"origin_session_id": "abc123"}}
+ 
+ 
+-def test_birth_traceback_none_when_not_set():
+-    """SessionInfo.plugin_metadata is empty for non-fork sessions."""
++def test_plugin_metadata_empty_when_not_set():
++    """SessionInfo.plugin_metadata is empty for sessions without plugin metadata."""
+     created = datetime.now(tz=UTC)
+     s = _fake_session(SessionState.IDLE, created_at=created, last_activity=created)
+     s.plugin_metadata = {}
+diff --git a/packages/kernel/src/workflow_controller/api/config_api.py b/packages/kernel/src/workflow_controller/api/config_api.py
+index 531c9a1..561024b 100644
+--- a/packages/kernel/src/workflow_controller/api/config_api.py
++++ b/packages/kernel/src/workflow_controller/api/config_api.py
+@@ -71,16 +71,6 @@ class _BlockLiteralDumper(yaml.SafeDumper):
+ _BlockLiteralDumper.add_representer(str, _str_representer)
+ 
+ 
+-def _is_traceback_fork_session(session: Any) -> bool:
+-    """是否为检查点重放 fork session（据 birth_traceback.fork_root 判定）。"""
+-    try:
+-        pm = getattr(session, "plugin_metadata", None) or {}
+-        bt = (pm.get("agent_traceback") or {}).get("birth_traceback") or {}
+-        return bool(bt.get("fork_root"))
+-    except Exception:
+-        return False
+-
+-
+ def _transient_roots() -> tuple[Path, ...]:
+     """系统临时区根集合（resolved 去重）。
+ 
+@@ -330,7 +320,7 @@ class ConfigAPI:
+         self.save()
+ 
+     def get_recent_dirs(self) -> list[str]:
+-        """合并 recent_dirs.json（用户手选，recency 优先）+ pool 中非 fork session 的
++        """合并 recent_dirs.json（用户手选，recency 优先）+ pool 中 session 的
+         ``config.cwd``，去重返回统一列表。
+ 
+         用户手选目录在前、session 目录去重补充在后；session 目录不挤占
+@@ -616,18 +606,17 @@ class ConfigAPI:
+         )
+ 
+     def _collect_session_cwds(self) -> list[str]:
+-        """收集 pool 中非 fork session 的持久项目目录 cwd（去重、保留顺序）。
++        """收集 pool 中 session 的持久项目目录 cwd（去重、保留顺序）。
+ 
+-        fork session（birth_traceback.fork_root）的隔离 cwd 不并入顶层——这是
+-        session 级语义判定；其余 cwd 一律经卫生谓词过滤（绝对、真实存在、非系统
+-        临时区——ghost session 指向已被删除/清理的目录时不再污染「最近项目」）。
++        cwd 一律经卫生谓词过滤（绝对、真实存在、非系统临时区——ghost session
++        指向已被删除/清理的目录时不再污染「最近项目」）。
+         """
+         out: list[str] = []
+         seen: set[str] = set()
+         try:
+             for s in self._orch.pool.list_sessions():
+                 cwd = getattr(getattr(s, "config", None), "cwd", "") or ""
+-                if _is_traceback_fork_session(s) or not _is_persistent_project_dir(cwd):
++                if not _is_persistent_project_dir(cwd):
+                     continue
+                 if cwd not in seen:
+                     seen.add(cwd)
+diff --git a/packages/kernel/src/workflow_controller/api/core_api.py b/packages/kernel/src/workflow_controller/api/core_api.py
+index 78cd9cc..cdecc41 100644
+--- a/packages/kernel/src/workflow_controller/api/core_api.py
++++ b/packages/kernel/src/workflow_controller/api/core_api.py
+@@ -167,9 +167,6 @@ async def boot(
+         # run 平面关停接入 orchestrator 关停序（session 运行时与池停止之前）
+         orch.register_shutdown_step(coordinator.shutdown)
+         api = create_core_api(orch, config_path, coordinator)
+-        # 把 ConfigAPI 注入 orchestrator，供插件按需取用（如删除重建 session 时
+-        # 同步 recent_dirs.json），注入方式与 cfg_dir、auth_rotator 相同。
+-        orch.config_api = api.config  # type: ignore[attr-defined]
+         return orch, api
+     except BaseException:
+         # 恢复/装配阶段失败时，start() 已启动的资源（bus、Hook Server、插件与
+diff --git a/packages/kernel/src/workflow_controller/api/session_api.py b/packages/kernel/src/workflow_controller/api/session_api.py
+index 7bb88ca..5de9594 100644
+--- a/packages/kernel/src/workflow_controller/api/session_api.py
++++ b/packages/kernel/src/workflow_controller/api/session_api.py
+@@ -1511,27 +1511,6 @@ class SessionAPI:
+         if run.kind == RunKind.WORKFLOW:
+             raise WorkflowSessionOperationError(session_id, aff.run_id)
+ 
+-    def _session_birth_traceback(
+-        self, session_id: str, session: object | None
+-    ) -> dict[str, Any] | None:
+-        """删除时取 birth_traceback：pool 命中直接取；否则扫 sessions 表预解析
+-        （须在 delete_session 删行前完成；读失败仅记日志，不阻断删除）。
+-        """
+-        if session is not None:
+-            pm = getattr(session, "plugin_metadata", None) or {}
+-            bt = (pm.get("agent_traceback") or {}).get("birth_traceback")
+-            if isinstance(bt, dict):
+-                return bt
+-        try:
+-            return self._orch.event_router.read_session_birth_traceback(session_id)
+-        except Exception:
+-            logger.debug(
+-                "delete: read_session_birth_traceback(%s) failed (non-fatal)",
+-                session_id[:12],
+-                exc_info=True,
+-            )
+-            return None
+-
+     async def _delete_one(
+         self,
+         session_id: str,
+@@ -1539,11 +1518,7 @@ class SessionAPI:
+         clean_reconstruct: str | None = None,
+         deleted: list[str],
+     ) -> None:
+-        """删单个 session。``deleted`` 收集已删 id 供响应体聚合。
+-
+-        session 不在 pool 时（重启孤儿），从 event_router 预解析 birth_traceback
+-        （须在 sessions 行被删除前），注入事件 data 让插件清理能拿到 fork_root。
+-        """
++        """删单个 session。``deleted`` 收集已删 id 供响应体聚合。"""
+         session = self._orch.pool.get(session_id)
+         # 先停 worker（完整 stop 路径 reap 整个进程组），再清它的产物。
+         await self._orch.stop_session(session_id)
+@@ -1559,17 +1534,13 @@ class SessionAPI:
+                         session_id[:12],
+                         removed,
+                     )
+-        birth = self._session_birth_traceback(session_id, session)
+         self._orch.pool.remove(session_id)
+         # sessions 表行已删，归属随行回收——隐式连 run 行，显式成员行保留。
+         await self._orch.reclaim_deleted_session_affiliation(session_id)
+         # 必须在 delete_session 之前 emit：bus.emit 会落盘事件，若放在 delete_session
+         # 之后，事件会重新写回刚清空的 DB 留下孤儿行。先 emit 再 delete_session：
+         # 事件落入正确项目库，随即被清掉。插件以拦截器（而非观察者）内联清理
+-        # fork_root / checkpoint 等 own 状态，保证同步返回前清理完成。
+-        #
+-        # birth_traceback 经事件 data 直接透传：session 此时已从 pool 移除，
+-        # 插件无法再经 pool.get 拿到它。
++        # 各自的落盘状态，保证同步返回前清理完成。
+         await self._orch.bus.emit(
+             Event.create(
+                 session_id=session_id,
+@@ -1577,7 +1548,6 @@ class SessionAPI:
+                 event_type="session_delete",
+                 data={
+                     "session_id": session_id,
+-                    "birth_traceback": birth,
+                     "clean_reconstruct": clean_reconstruct,
+                 },
+             )
+diff --git a/packages/kernel/src/workflow_controller/config/settings.py b/packages/kernel/src/workflow_controller/config/settings.py
+index 3133dbf..04076f5 100644
+--- a/packages/kernel/src/workflow_controller/config/settings.py
++++ b/packages/kernel/src/workflow_controller/config/settings.py
+@@ -139,10 +139,8 @@ class SessionConfig(BaseModel):
+     context_threshold_pct: float | None = Field(default=None, gt=0, le=100)
+     subagent_context_threshold_pct: float | None = Field(default=None, gt=0, le=100)
+     context_window: int | None = Field(default=None, gt=0)
+-    # 子进程环境变量覆盖（per-session，traceback 重放用）：driver 起 opencode/claude 子进程
+-    # 时把这些 key 注入 proc_env（覆盖 os.environ）。traceback 重放靠它把 worker 的
+-    # ``XDG_DATA_HOME`` 指向 ``<fork_cwd>/.workflow-controller``，使 opencode.db 落在 fork 独立路径
+-    # （隔离 + 嵌套重放友好）。非重放场景留空。
++    # 子进程环境变量覆盖（per-session）：driver 起 opencode/claude 子进程时把这些 key
++    # 注入 proc_env（覆盖 os.environ）。不需要覆盖时留空。
+     env_overrides: dict[str, str] = {}
+     # run 归属（宿主级 run 记账层，ARCHITECTURE.md「Run 身份」）：解释器起节点
+     # session 时传入；内核照存不解析（argv 类比）。None = 不归属任何 run；
+diff --git a/packages/kernel/src/workflow_controller/core/orchestrator.py b/packages/kernel/src/workflow_controller/core/orchestrator.py
+index 27ff645..6dea367 100644
+--- a/packages/kernel/src/workflow_controller/core/orchestrator.py
++++ b/packages/kernel/src/workflow_controller/core/orchestrator.py
+@@ -57,7 +57,6 @@ from workflow_controller.core.orchestrator_helpers import (
+     _build_reviewer_runtime_config,
+     _build_reviewer_task_goal_updated_event,
+     _build_run_attached_event,
+-    _build_session_auto_event,
+     _build_session_complete_event,
+     _build_session_end_event,
+     _build_session_failed_event,
+@@ -71,7 +70,6 @@ from workflow_controller.core.orchestrator_helpers import (
+     _last_assistant_digest,
+     _limit_rotation_args,
+     _list_project_agent_types,
+-    _preset_resume_session,
+     _resolve_evaluator,
+     _running_loop_sessions,
+     _session_has_stages,
+@@ -329,7 +327,6 @@ class Orchestrator:
+ 
+     list_project_agent_types = staticmethod(_list_project_agent_types)
+     _limit_rotation_args = staticmethod(_limit_rotation_args)
+-    _preset_resume_session = staticmethod(_preset_resume_session)
+ 
+     def register_evaluator(self, name: str, evaluator: Evaluator) -> None:
+         self._evaluators[name] = evaluator
+@@ -524,7 +521,7 @@ class Orchestrator:
+     ) -> Session:
+         """Create a session and start its independent runtime.
+ 
+-        ``plugin_metadata`` 在入 pool 前设好（与 resume 变体相同），调用方
++        ``plugin_metadata`` 在入 pool 前设好，调用方
+         无需事后直改并回写列表。``compose_prompt=False`` 保留调用方
+         initial_prompt 原样、不改写传入对象——精确 prompt 入口（程序化
+         交接）用，跳过插件 prefix 聚合。
+@@ -543,57 +540,6 @@ class Orchestrator:
+ 
+         return await self._activate_or_discard(session)
+ 
+-    async def start_session_with_resume(
+-        self,
+-        config: SessionConfig,
+-        *,
+-        resume_native_session_id: str | None = None,
+-        plugin_metadata: dict[str, dict[str, Any]] | None = None,
+-        start_action: str = "session_started",
+-        inherit_overlays_from: str | None = None,
+-        initial_current_iteration: int | None = None,
+-    ) -> Session:
+-        """Start a session, optionally resuming a seeded SDK session and carrying
+-        plugin metadata (e.g. agent_traceback's fork origin).
+-
+-        Like :meth:`start_session_with_config` but, BEFORE activation, pre-sets the
+-        SDK session id to resume (the seeded session) and merges ``plugin_metadata``
+-        onto the session, so the first query resumes the seeded session.
+-
+-        ``inherit_overlays_from`` (optional source session id) copies that
+-        session's session-scoped subagent hints + global instructions into the new
+-        session's buckets BEFORE activation, so the driver's first query round
+-        picks them up. Used by checkpoint replay: a hint registered on the origin
+-        session before the replay must reach the new replay session (otherwise the
+-        re-called subagent's system prompt would lose the user's diagnostic).
+-
+-        ``initial_current_iteration`` (optional) pre-sets ``session.current_iteration``
+-        BEFORE activation so the loop's first iteration number aligns with the
+-        origin's progress at the checkpoint (transparent replay: the Jinja template's
+-        ``{{ iteration }}`` matches the LLM's self-perceived progress). Used by
+-        traceback replay; ``None`` leaves the default 0.
+-        """
+-        config.initial_prompt = compose_initial_prompt(self.plugins, config)
+-        # plugin_metadata 在入 pool 前设好，避免读端看到空 metadata。
+-        session = await self.pool.create(config, plugin_metadata=plugin_metadata)
+-        if self.auth_rotator is not None:
+-            session.set_auth_rotator(self.auth_rotator)
+-        self._overlays.transfer_project_overlays(session.id, getattr(config, "cwd", ""))
+-        if inherit_overlays_from is not None:
+-            self._overlays.transfer_session_overlays(session.id, inherit_overlays_from)
+-        # Set resume + plugin metadata BEFORE activation so the first query
+-        # resumes the seeded session.
+-        self._preset_resume_session(session, resume_native_session_id, initial_current_iteration)
+-        # 再次落库：native_session_id / _resume_next / current_iteration 在 create 之后才设。
+-        await self.pool.persist(session)
+-        await self._emit_session_auto_event(
+-            session.id,
+-            start_action,
+-            config,
+-            resume_native_session_id or "",
+-        )
+-        return await self._activate_or_discard(session)
+-
+     # ------------------------------------------------------------------
+     # run 归属基础设施（记录与归属服务的中立持有者）
+     # ------------------------------------------------------------------
+@@ -2572,18 +2518,6 @@ class Orchestrator:
+         self.file_changes = FileChangeRegistry()
+         self.file_changes.bind(self.bus)
+ 
+-    async def _emit_session_auto_event(
+-        self,
+-        session_id: str,
+-        action: str,
+-        config: SessionConfig,
+-        resume_native_session_id: str,
+-    ) -> None:
+-        """session 出生审计事件（start_action 与 resume 标识参数化）。"""
+-        await self.event_router.store(
+-            _build_session_auto_event(session_id, action, config, resume_native_session_id)
+-        )
+-
+     async def _await_loop_task_registration(
+         self,
+         session: Session,
+diff --git a/packages/kernel/src/workflow_controller/core/orchestrator_helpers.py b/packages/kernel/src/workflow_controller/core/orchestrator_helpers.py
+index 4c832b7..ac8b86c 100644
+--- a/packages/kernel/src/workflow_controller/core/orchestrator_helpers.py
++++ b/packages/kernel/src/workflow_controller/core/orchestrator_helpers.py
+@@ -151,21 +151,6 @@ def _limit_rotation_args(event: Event) -> tuple[str, datetime | None, str]:
+     return scope, reset_at, str(signal.get("source") or "")
+ 
+ 
+-def _preset_resume_session(
+-    session: Session,
+-    resume_native_session_id: str | None,
+-    initial_current_iteration: int | None,
+-) -> None:
+-    """激活前预设 resume 位与迭代计数（首轮 query 恢复种子会话）。"""
+-    if resume_native_session_id:
+-        session.native_session_id = resume_native_session_id
+-        session.mark_resume_next()
+-    if initial_current_iteration is not None:
+-        # Transparent replay: align iteration counter with origin's checkpoint
+-        # so Jinja {{ iteration }} matches the LLM's self-perceived progress.
+-        session.current_iteration = int(initial_current_iteration)
+-
+-
+ def _resolve_evaluator(
+     session_config: SessionConfig,
+     evaluators: dict[str, Evaluator],
+@@ -413,25 +398,6 @@ def _build_gate_question_event(session_id: str, tool_input: dict[str, Any]) -> E
+     )
+ 
+ 
+-def _build_session_auto_event(
+-    session_id: str,
+-    action: str,
+-    config: SessionConfig,
+-    resume_native_session_id: str,
+-) -> Event:
+-    return Event.create(
+-        session_id=session_id,
+-        iteration=0,
+-        event_type=EventType.LOG_AUTO,
+-        data={
+-            "action": action,
+-            "name": config.name,
+-            "role": config.role,
+-            "resume_native_session_id": resume_native_session_id,
+-        },
+-    )
+-
+-
+ def _build_file_change_context(
+     config: AppConfig,
+     session: Session,
+diff --git a/packages/kernel/src/workflow_controller/core/overlay_registry.py b/packages/kernel/src/workflow_controller/core/overlay_registry.py
+index 5485873..5eab5a9 100644
+--- a/packages/kernel/src/workflow_controller/core/overlay_registry.py
++++ b/packages/kernel/src/workflow_controller/core/overlay_registry.py
+@@ -260,28 +260,6 @@ class OverlayRegistry:
+         if instructions:
+             self._session_instructions.setdefault(session_id, []).extend(instructions)
+ 
+-    def transfer_session_overlays(
+-        self,
+-        new_session_id: str,
+-        source_session_id: str,
+-    ) -> None:
+-        """Copy a source session's hints + instructions into a new session
+-        (deep-copied so the source stays intact; no-op if none). Used by
+-        checkpoint replay so a hint registered on the origin session before
+-        the replay reaches the new session's first query round.
+-        """
+-        src_hints = self._session_hints.get(source_session_id)
+-        if src_hints:
+-            target = self._session_hints.setdefault(new_session_id, {})
+-            for stype, hints in src_hints.items():
+-                target.setdefault(stype, []).extend(hints)
+-        src_instr = self._session_instructions.get(source_session_id)
+-        if src_instr:
+-            self._session_instructions.setdefault(
+-                new_session_id,
+-                [],
+-            ).extend(src_instr)
+-
+     # ── driver query seam ──────────────────────────────────────────────
+ 
+     def get_overlays(self, session_id: str) -> dict[str, Any]:
+diff --git a/packages/kernel/src/workflow_controller/core/run_coordinator.py b/packages/kernel/src/workflow_controller/core/run_coordinator.py
+index 7ee38e8..dea72e6 100644
+--- a/packages/kernel/src/workflow_controller/core/run_coordinator.py
++++ b/packages/kernel/src/workflow_controller/core/run_coordinator.py
+@@ -1664,9 +1664,6 @@ class RunCoordinator:
+             event_type="session_delete",
+             data={
+                 "session_id": session_id,
+-                # run × traceback 特性叠加未开发：不带谱系payload，agent_traceback
+-                # 按自身回退链处理（fork_root 由 boot reaper 回退）。
+-                "birth_traceback": None,
+                 "clean_reconstruct": None,
+             },
+         )
+diff --git a/packages/kernel/src/workflow_controller/plugin/context.py b/packages/kernel/src/workflow_controller/plugin/context.py
+index 3b89c62..8acfd82 100644
+--- a/packages/kernel/src/workflow_controller/plugin/context.py
++++ b/packages/kernel/src/workflow_controller/plugin/context.py
+@@ -44,7 +44,6 @@ class PluginServices:
+     get_events_project_dir: Callable[[], str] | None = None
+     # 稳定能力端口：由组合根装配 driver 创建能力，插件不依赖具体 driver 工厂模块。
+     create_driver: Callable[..., Any] | None = None
+-    runtime_resolver: Callable[[str | None], str] | None = None
+     # 驱动工厂按名解析当前活跃插件实例（toggle 重载换实例所迫）
+     find_plugin: Callable[[str], Plugin | None] | None = None
+     get_provider_model: Callable[[int | None], str | None] | None = None
+@@ -70,19 +69,11 @@ class PluginServices:
+     subagent_context_reader: Callable[..., int] | None = None
+     main_source_snapshotter: Callable[..., bool] | None = None
+     subagent_source_snapshotter: Callable[..., bool] | None = None
+-    # session/事件面只读与编排端口：插件（如 agent_traceback 检查点重放）需要查
+-    # 宿主 session、持久化记录与事件库——经端口逐能力委托，不直访 orchestrator
++    # session/事件面端口：插件需要查宿主 session、写事件库——经端口逐能力
++    # 委托，不直访 orchestrator
+     session_finder: Callable[[str], Any] | None = None
+     session_lister: Callable[[], list[Any]] | None = None
+-    roster_session_loader: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None
+-    events_db_resolver: Callable[[str], Any] | None = None
+     event_storer: Callable[[list[Any]], Awaitable[None]] | None = None
+-    session_creator: Callable[..., Awaitable[Any]] | None = None
+-    resume_session_starter: Callable[..., Awaitable[Any]] | None = None
+-    hook_config_writer: Callable[[Any], None] | None = None
+-    default_runtime_getter: Callable[[], str | None] | None = None
+-    # 最近项目清单维护（删除 fork/重建 session 时同步侧边栏）
+-    recent_dir_remover: Callable[[str], None] | None = None
+     # 交接链端口：handoff 谱系读写、CLI session ID 反解与全局起始 prompt
+     cli_session_id_resolver: Callable[[str], str | None] | None = None
+     session_successor_lister: Callable[[str], list[dict[str, Any]]] | None = None
+@@ -136,11 +127,6 @@ class PluginServices:
+             )
+         return self.reviewer_max_tokens_resolver(project_dir, max_tokens)
+ 
+-    def resolve_runtime(self, runtime: str | None) -> str:
+-        if self.runtime_resolver is None:
+-            raise RuntimeError("runtime resolver service is not available")
+-        return self.runtime_resolver(runtime)
+-
+     async def start_session(self, config: Any, *, compose_prompt: bool = True) -> Any:
+         if self.session_starter is None:
+             raise RuntimeError("session start service is not available")
+@@ -278,53 +264,12 @@ class PluginServices:
+             return []
+         return self.session_lister()
+ 
+-    async def load_roster_session(self, session_id: str) -> dict[str, Any] | None:
+-        """读持久化的 session 记录（含 config_json 与 plugin_metadata）；未命中返回 None。"""
+-        if self.roster_session_loader is None:
+-            raise RuntimeError("roster session service is not available")
+-        return await self.roster_session_loader(session_id)
+-
+-    def events_db_path(self, session_id: str) -> Any:
+-        """解析 session 所属事件库路径（插件自开连接的寻址面）。"""
+-        if self.events_db_resolver is None:
+-            raise RuntimeError("events db service is not available")
+-        return self.events_db_resolver(session_id)
+-
+     async def store_events(self, events: list[Any]) -> None:
+         """批量写事件到事件库（单条事件用单元素列表）。"""
+         if self.event_storer is None:
+             raise RuntimeError("event store service is not available")
+         await self.event_storer(events)
+ 
+-    async def create_session(self, config: Any, **kwargs: Any) -> Any:
+-        """创建 session 并入池持久化（不激活运行）。"""
+-        if self.session_creator is None:
+-            raise RuntimeError("session create service is not available")
+-        return await self.session_creator(config, **kwargs)
+-
+-    async def start_resumed_session(self, config: Any, **kwargs: Any) -> Any:
+-        """起一个可 resume 预制 SDK 会话的 session（携带插件溯源元数据）。"""
+-        if self.resume_session_starter is None:
+-            raise RuntimeError("session resume service is not available")
+-        return await self.resume_session_starter(config, **kwargs)
+-
+-    def write_hook_config(self, project_dir: Any) -> None:
+-        """在项目目录写 hook 配置（fork 工作目录接上 worker 钩子）。"""
+-        if self.hook_config_writer is None:
+-            raise RuntimeError("hook config service is not available")
+-        self.hook_config_writer(project_dir)
+-
+-    def default_runtime(self) -> str | None:
+-        """全局默认 runtime；未装配返回 None，调用方按无注入回落。"""
+-        if self.default_runtime_getter is None:
+-            return None
+-        return self.default_runtime_getter()
+-
+-    def remove_recent_dir(self, path: str) -> None:
+-        """从最近项目清单移除目录（best-effort；未装配时静默跳过）。"""
+-        if self.recent_dir_remover is not None:
+-            self.recent_dir_remover(path)
+-
+     def resolve_cli_session_id(self, cli_session_id: str) -> str | None:
+         """把 CLI/SDK session ID 反解为宿主 session ID；未命中返回 None。"""
+         if self.cli_session_id_resolver is None:
+diff --git a/packages/kernel/src/workflow_controller/plugin/registry.py b/packages/kernel/src/workflow_controller/plugin/registry.py
+index 697475f..579d00e 100644
+--- a/packages/kernel/src/workflow_controller/plugin/registry.py
++++ b/packages/kernel/src/workflow_controller/plugin/registry.py
+@@ -82,18 +82,13 @@ def _event_query_factories(orchestrator: Any) -> dict[str, Any]:
+ 
+ 
+ def _driver_factories(orchestrator: Any) -> dict[str, Any]:
+-    """driver 创建/解析与 reviewer 配置端口实现。"""
++    """driver 创建与 reviewer 配置端口实现。"""
+ 
+     def create_driver(*args: Any, **kwargs: Any) -> Any:
+         from workflow_controller.driver.factory import create_driver as _create_driver
+ 
+         return _create_driver(*args, **kwargs)
+ 
+-    def resolve_runtime(runtime: str | None) -> str:
+-        from workflow_controller.driver.factory import resolve_runtime as _resolve_runtime
+-
+-        return _resolve_runtime(runtime)
+-
+     def find_plugin(name: str) -> Plugin | None:
+         # 驱动工厂经端口解析当前活跃实例——toggle 重载换新实例后，构造期
+         # 引用会留在已 uninstall 的旧实例上。按名扫描单一实现收敛在
+@@ -129,7 +124,6 @@ def _driver_factories(orchestrator: Any) -> dict[str, Any]:
+ 
+     return {
+         "create_driver": create_driver,
+-        "runtime_resolver": resolve_runtime,
+         "find_plugin": find_plugin,
+         "get_provider_model": get_provider_model,
+         "reviewer_thinking_resolver": reviewer_thinking,
+@@ -201,7 +195,7 @@ def _session_flow_factories(orchestrator: Any) -> dict[str, Any]:
+ 
+ 
+ def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
+-    """session/事件面端口（agent_traceback 检查点重放与重建消费）与 subagent 端口。"""
++    """session/事件面与 subagent 端口实现。"""
+ 
+     def find_session(session_id: str) -> Any:
+         return orchestrator.pool.get(session_id)
+@@ -209,21 +203,9 @@ def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
+     def list_sessions() -> list[Any]:
+         return orchestrator.pool.list_sessions()
+ 
+-    async def load_roster_session(session_id: str) -> dict[str, Any] | None:
+-        return await orchestrator.event_router.get_session(session_id)
+-
+-    def resolve_events_db(session_id: str) -> Any:
+-        return orchestrator.event_router.db_path_for(session_id)
+-
+     async def store_events(events: list[Any]) -> None:
+         await orchestrator.event_router.store_many(events)
+ 
+-    async def create_session(config: Any, **kwargs: Any) -> Any:
+-        return await orchestrator.pool.create(config, **kwargs)
+-
+-    async def start_resumed_session(config: Any, **kwargs: Any) -> Any:
+-        return await orchestrator.start_session_with_resume(config, **kwargs)
+-
+     def in_flight_subagents(session_id: str) -> dict[str, Any]:
+         return orchestrator.subagent_status(session_id)
+ 
+@@ -236,42 +218,19 @@ def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
+     return {
+         "session_finder": find_session,
+         "session_lister": list_sessions,
+-        "roster_session_loader": load_roster_session,
+-        "events_db_resolver": resolve_events_db,
+         "event_storer": store_events,
+-        "session_creator": create_session,
+-        "resume_session_starter": start_resumed_session,
+         "subagent_tracker": in_flight_subagents,
+         "subagent_interrupter": interrupt_subagents,
+     }
+ 
+ 
+-def _config_hook_factories(orchestrator: Any) -> dict[str, Any]:
+-    """hook 配置、默认 runtime 与全局配置类端口实现。"""
+-
+-    def write_hook_config(project_dir: Any) -> None:
+-        orchestrator.generate_hook_config(project_dir)
+-
+-    def get_default_runtime() -> str | None:
+-        return orchestrator.config.runtime
+-
+-    def remove_recent_dir(path: str) -> None:
+-        # config_api 由组合根在插件装载后注入，调用期惰性读取；
+-        # 未注入（boot 中途窗口/测试）时跳过——recent_dirs 同步本就 best-effort
+-        ca = getattr(orchestrator, "config_api", None)
+-        if ca is None:
+-            return
+-        ca.remove_recent_dir(path)
++def _global_config_factories(orchestrator: Any) -> dict[str, Any]:
++    """全局配置读端口实现。"""
+ 
+     def get_starting_prompt() -> str | None:
+         return orchestrator.config.starting_prompt
+ 
+-    return {
+-        "hook_config_writer": write_hook_config,
+-        "default_runtime_getter": get_default_runtime,
+-        "recent_dir_remover": remove_recent_dir,
+-        "starting_prompt_getter": get_starting_prompt,
+-    }
++    return {"starting_prompt_getter": get_starting_prompt}
+ 
+ 
+ def _handoff_factories(orchestrator: Any) -> dict[str, Any]:
+@@ -327,7 +286,7 @@ def _build_plugin_services(orchestrator: Any) -> PluginServices:
+         _driver_factories,
+         _session_flow_factories,
+         _session_lookup_factories,
+-        _config_hook_factories,
++        _global_config_factories,
+         _handoff_factories,
+     ):
+         services.update(factories(orchestrator))
+diff --git a/packages/kernel/src/workflow_controller/session/session.py b/packages/kernel/src/workflow_controller/session/session.py
+index 0f65ea3..2efaff7 100644
+--- a/packages/kernel/src/workflow_controller/session/session.py
++++ b/packages/kernel/src/workflow_controller/session/session.py
+@@ -142,9 +142,8 @@ class Session:
+         self.birth_handoff_doc: str | None = None
+         self.result: str = "fail"
+ 
+-        # Per-plugin metadata (e.g. agent_traceback's birth_traceback: origin
+-        # session/checkpoint for fork tracking). Generic dict — plugins own
+-        # their sub-keys; the session model is agnostic.
++        # Per-plugin metadata: generic dict — plugins own their sub-keys; the
++        # session model is agnostic.
+         self.plugin_metadata: dict[str, dict[str, Any]] = {}
+ 
+         # staged_pipeline per-stage review channel
+@@ -439,10 +438,6 @@ class Session:
+         """清除用户停止请求标记（auth-switch 恢复等继续运行路径用）。"""
+         self._stop_requested = False
+ 
+-    def mark_resume_next(self) -> None:
+-        """置位「下次 query 续用既有 sdk 会话」（编排预设 / 暂停恢复）。"""
+-        self._resume_next = True
+-
+     def clear_resume_next(self) -> None:
+         """清除续会话标记（恢复分支消费后调用）。"""
+         self._resume_next = False
+diff --git a/packages/kernel/src/workflow_controller/store/event_router.py b/packages/kernel/src/workflow_controller/store/event_router.py
+index bcbaafb..f093b3d 100644
+--- a/packages/kernel/src/workflow_controller/store/event_router.py
++++ b/packages/kernel/src/workflow_controller/store/event_router.py
+@@ -24,9 +24,7 @@ loop_results 与 run 键事件同库直写。
+ 
+ from __future__ import annotations
+ 
+-import json
+ import logging
+-import sqlite3
+ from pathlib import Path
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -88,13 +86,6 @@ class EventStoreRouter:
+         """注入归属解析器：session 键事件写库前按归属缓存补 run 维度。"""
+         self._run_stamper = stamper
+ 
+-    def known_db_paths(self) -> list[Path]:
+-        return [self.db_path]
+-
+-    def db_path_for(self, session_id: str) -> Path:
+-        """守护进程库路径（插件自开连接的寻址面）。"""
+-        return self.db_path
+-
+     def register_session_delete_callback(
+         self,
+         cb: Callable[[str], None],
+@@ -177,31 +168,6 @@ class EventStoreRouter:
+                     exc_info=True,
+                 )
+ 
+-    def read_session_birth_traceback(self, session_id: str) -> dict[str, Any] | None:
+-        """读 sessions 表行的 birth_traceback（须在该行被删前调用）。"""
+-        if not session_id:
+-            return None
+-        try:
+-            con = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+-            try:
+-                row = con.execute(
+-                    "SELECT plugin_metadata FROM sessions WHERE id = ?",
+-                    (session_id,),
+-                ).fetchone()
+-            finally:
+-                con.close()
+-            if row and row[0]:
+-                try:
+-                    pm = json.loads(row[0])
+-                except (ValueError, TypeError):
+-                    return None
+-                bt = (pm.get("agent_traceback") or {}).get("birth_traceback")
+-                if isinstance(bt, dict):
+-                    return bt
+-        except (sqlite3.Error, OSError):
+-            return None
+-        return None
+-
+     def snapshot_event_cursor(self) -> str:
+         return str(self._store().get_max_event_id_sync())
+ 

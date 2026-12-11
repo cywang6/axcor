@@ -124,3 +124,13 @@ def test_switch_license_rejects_stray_mit_word(tmp_path: Path) -> None:
 
     with pytest.raises(snapshot_tool.SnapshotError, match="MIT 字样"):
         snapshot_tool.switch_license(tmp_path, ["packages/kernel"])
+
+
+def test_build_manifest_records_plugins_and_patches() -> None:
+    manifest = snapshot_tool.build_manifest(
+        "source-sha", "main-sha", ["graph"], {"files": 1, "py": 1}, ["scripts/p/0001-sample.patch"]
+    )
+
+    assert "upstream-main: main-sha" in manifest
+    assert "plugins: graph（" in manifest
+    assert "patches: 0001-sample.patch" in manifest
