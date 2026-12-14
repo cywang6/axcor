@@ -808,6 +808,30 @@ class InnerGitStore:
         raw = await self._outer(["cat-file", "blob", f"{snapshot}:{_MANIFEST_ENTRY}"])
         return decode_manifest(raw.decode("utf-8"))
 
+    async def index_entries(self, git_dir: Path, *, work_tree: Path) -> str:
+        """读取暂存区的逻辑条目，忽略 stat 缓存与索引文件编码差异。"""
+        return await self._inner(
+            ["ls-files", "--stage", "-z"], git_dir=git_dir, work_tree=work_tree
+        )
+
+    async def snapshot_index_entries(self, snapshot: str) -> str:
+        """按快照中的原始暂存区求逻辑条目；无原始索引时以 HEAD 树或空索引为准。"""
+        state = await self.manifest(snapshot)
+        index = await self._blob(snapshot, _INDEX_ENTRY)
+        if index is None and state.head.commit is None:
+            return ""
+        temp_index = self.repo_dir / f"index.compare-{uuid.uuid4().hex}"
+        try:
+            if index is not None:
+                await asyncio.to_thread(temp_index.write_bytes, index)
+            else:
+                await self._outer(["read-tree", state.head.commit], index_file=temp_index)
+            return (await self._outer(["ls-files", "--stage", "-z"], index_file=temp_index)).decode(
+                "utf-8", "surrogateescape"
+            )
+        finally:
+            temp_index.unlink(missing_ok=True)
+
     async def _blob(self, snapshot: str, entry: str) -> bytes | None:
         """读内层快照里的一个文件；快照里没有返回 None。"""
         proc = await start_git(["cat-file", "blob", f"{snapshot}:{entry}"], git_dir=self.repo_dir)
@@ -987,7 +1011,22 @@ class InnerGitStore:
             await self._inner(
                 ["read-tree", state.head.commit], git_dir=git_dir, work_tree=work_tree
             )
-        script = [f"update {ref.name} {ref.object}" for ref in state.refs]
+        existing = parse_for_each_ref(
+            await self._inner(
+                ["for-each-ref", f"--format={_REF_FORMAT}"], git_dir=git_dir, work_tree=work_tree
+            )
+        )
+        existing_by_name = {ref.name: ref for ref in existing}
+        desired_names = {ref.name for ref in state.refs}
+        script = [
+            f"update {ref.name} {ref.object} {existing_by_name[ref.name].object}"
+            if ref.name in existing_by_name
+            else f"update {ref.name} {ref.object}"
+            for ref in state.refs
+        ]
+        script.extend(
+            f"delete {ref.name} {ref.object}" for ref in existing if ref.name not in desired_names
+        )
         if script:
             await self.update_refs(script, git_dir=git_dir)
         head = state.head

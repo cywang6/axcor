@@ -276,6 +276,33 @@ async def test_integration_crash_after_transaction_completes_ledger_on_recovery(
     assert (await tree.repository.inner.manifest(inner_line)).head.commit == commit
 
 
+async def test_inner_only_integration_crash_before_new_head_completes_on_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """外层空集成、内层线已前进时，按内层快照补记未变化的外层头并落账。"""
+    tree = _ManagedTree(tmp_path)
+    await tree.build()
+    workspace = await tree.prepare("node-a")
+    node_git(["commit", "-q", "--allow-empty", "-m", "inner only"], workspace)
+    await tree.manager.commit_scope_terminal("node-a")
+    settled = await tree.line_facts()
+
+    operation = await tree.crash_at(
+        monkeypatch,
+        tree.runtime.oplog,
+        "record_new_head",
+        lambda: tree.integrate("node-a", terminal=False),
+    )
+
+    outer_head, inner_line = await tree.line_facts()
+    assert outer_head == settled[0] and inner_line != settled[1]
+    await tree.reopen()
+    assert tree.completed() == [operation.client_op_id]
+    assert await tree.state_of("node-a") is ScopeState.INTEGRATED
+    assert await tree.line_facts() == (outer_head, inner_line)
+    assert await _integration_row_ids(tree) == [f"{_ROOT_SCOPE}:integration:{outer_head}"]
+
+
 # ── 回退与废弃 ──────────────────────────────────────────────────
 
 

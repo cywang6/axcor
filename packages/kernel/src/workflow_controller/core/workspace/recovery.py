@@ -279,6 +279,26 @@ async def _reconcile_oplog(
             root_scope_id=root_scope_id,
             scope_branches=scope_branches,
         )
+        if operation.op_kind == _INTEGRATE_OP_KIND and operation.phase is OperationPhase.PREPARED:
+            expected_inner = str(operation.metadata.get("expected_inner_head") or "")
+            new_inner = str(operation.metadata.get("inner_snapshot") or "")
+            if expected_inner and new_inner:
+                current_inner = await repository.resolve_ref(INNER_LINE_REF)
+                if current_head == operation.expected_old_head:
+                    if current_inner != expected_inner:
+                        if new_inner != expected_inner and current_inner == new_inner:
+                            # 外层空集成：事务只推进内层线，外层旧头就是已生效的新头
+                            await oplog.record_new_head(
+                                operation.client_op_id, operation.expected_old_head
+                            )
+                        else:
+                            raise WorkspaceRecoveryError(
+                                f"集成 {operation.client_op_id} 的内层线与操作意图对不上账"
+                            )
+                elif current_inner != new_inner:
+                    raise WorkspaceRecoveryError(
+                        f"集成 {operation.client_op_id} 的外层头已变化但内层线未同事务落定"
+                    )
         decision = await oplog.resolve(
             operation.client_op_id,
             current_head=current_head,

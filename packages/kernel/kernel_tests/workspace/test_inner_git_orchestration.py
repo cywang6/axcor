@@ -452,6 +452,56 @@ async def test_publish_is_pending_while_user_repo_drifted(tmp_path: Path) -> Non
     assert node_git(["rev-parse", "HEAD"], root).strip() == user_head
 
 
+async def test_publish_is_pending_while_user_index_drifted(tmp_path: Path) -> None:
+    """运行期间用户改变暂存区：发布置 pending，不覆盖用户的暂存内容。"""
+    root, _repository, manager = build_workspace(tmp_path, inner_git=True)
+    await manager.initialize_root(scope_id=_ROOT_SCOPE)
+    node_a = await _prepare(manager, "node-a")
+    _commit(node_a, {"design/a.md": "from-dev\n"}, "dev: add design")
+    await _integrated(manager, "node-a")
+    user_head = node_git(["rev-parse", "HEAD"], root).strip()
+    node_git(["add", "design/a.md"], root)
+    staged_before = node_git(["diff", "--cached", "--name-only"], root)
+
+    assert await manager.publish_inner_git() == PUBLISH_PENDING
+
+    assert node_git(["rev-parse", "HEAD"], root).strip() == user_head
+    assert node_git(["diff", "--cached", "--name-only"], root) == staged_before
+
+
+async def test_publish_propagates_branch_and_tag_deletions(tmp_path: Path) -> None:
+    """工作流删除的分支与标签在发布时从用户仓同步删除。"""
+    root, _repository, manager = build_workspace(tmp_path, inner_git=True)
+    node_git(["branch", "obsolete"], root)
+    node_git(["tag", "obsolete-tag"], root)
+    await manager.initialize_root(scope_id=_ROOT_SCOPE)
+    node_a = await _prepare(manager, "node-a")
+    node_git(["branch", "-D", "obsolete"], node_a)
+    node_git(["tag", "-d", "obsolete-tag"], node_a)
+    await _integrated(manager, "node-a")
+
+    assert await manager.publish_inner_git() == "published"
+
+    assert node_git(["branch", "--list", "obsolete"], root) == ""
+    assert node_git(["tag", "--list", "obsolete-tag"], root) == ""
+
+
+async def test_publish_is_pending_when_any_user_ref_drifted(tmp_path: Path) -> None:
+    """运行期间用户新增非分支、非标签引用：发布置 pending，不覆盖用户引用。"""
+    root, _repository, manager = build_workspace(tmp_path, inner_git=True)
+    await manager.initialize_root(scope_id=_ROOT_SCOPE)
+    node_a = await _prepare(manager, "node-a")
+    _commit(node_a, {"design/a.md": "from-dev\n"}, "dev: add design")
+    await _integrated(manager, "node-a")
+    node_git(["update-ref", "refs/remotes/origin/user-work", "HEAD"], root)
+    user_head = node_git(["rev-parse", "HEAD"], root).strip()
+
+    assert await manager.publish_inner_git() == PUBLISH_PENDING
+
+    assert node_git(["rev-parse", "HEAD"], root).strip() == user_head
+    assert node_git(["rev-parse", "refs/remotes/origin/user-work"], root).strip() == user_head
+
+
 async def test_publish_accepts_the_state_published_before(tmp_path: Path) -> None:
     """发布后回滚节点重跑：用户仓停在本 Run 上次发布的状态上，第二次发布照常成功。"""
     root, _repository, manager = build_workspace(tmp_path, inner_git=True)

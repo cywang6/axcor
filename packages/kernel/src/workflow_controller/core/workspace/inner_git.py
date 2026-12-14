@@ -129,7 +129,7 @@ class InnerGitState:
 
     @property
     def key(self) -> tuple[object, ...]:
-        """HEAD 与分支、标签的指向：漂移判定与单写者规则比较的状态。"""
+        """HEAD 与分支、标签的指向：单写者规则比较的状态。"""
         return (
             self.head.symref,
             self.head.commit,
@@ -139,6 +139,11 @@ class InnerGitState:
                 if ref.name.startswith(_STATE_REF_PREFIXES)
             ),
         )
+
+    @property
+    def publication_key(self) -> tuple[object, ...]:
+        """HEAD 与全部引用的指向：发布前的用户仓漂移判定。"""
+        return (self.head, tuple((ref.name, ref.object) for ref in self.refs))
 
 
 def _unique(ids: Iterable[str | None]) -> tuple[str, ...]:

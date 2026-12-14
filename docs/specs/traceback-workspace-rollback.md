@@ -4,7 +4,7 @@ title: "工作区隔离与节点回滚技术规格（git worktree 写者作用�
 status: Implemented
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-12-10
+updated: 2026-12-14
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 ---
@@ -426,9 +426,9 @@ nodes:
 
 运行期间用户仓零修改，用户仓只在发布这一刻被写。自动发布只在 Run 以 `completed` 收尾时尝试一次，入口收敛在 `RunCoordinator.finish_run`（驱动的 `FinishRun` 与终态序列的 `completed` 落账都经它）。
 
-发布条件：用户仓当前的内层状态（HEAD 与 `refs/heads/*`、`refs/tags/*`）等于基线内层快照、本 Run 上次发布的快照（`refs/inner-git/published`）或目标快照三者之一。三者都是合法起点：发布之后回滚节点重跑的 Run 再次发布时，用户仓停在上次发布的状态上。运行期间用户在根目录提交、切分支即视为漂移。线上快照是「没有仓」时发布跳过（`status=skipped`），不在用户目录初始化仓库。
+发布条件：用户仓当前的内层状态（HEAD、全部引用与暂存区条目）等于基线内层快照、本 Run 上次发布的快照（`refs/inner-git/published`）或目标快照三者之一。三者都是合法起点：发布之后回滚节点重跑的 Run 再次发布时，用户仓停在上次发布的状态上。暂存区按 `ls-files --stage` 的模式、对象、阶段与路径比较，忽略刷新 stat 缓存造成的字节变化。运行期间用户在根目录提交、切分支、增删改任意引用或改变暂存区即视为漂移。线上快照是「没有仓」时发布跳过（`status=skipped`），不在用户目录初始化仓库。
 
-发布步骤与建区恢复是同一套：根目录没有 `.git` 就 `git init` → 以基线快照的 HEAD 与各引用为排除基准，把目标快照的 HEAD 与各引用可达的对象经 `index-pack` 导入用户仓（只传新对象）→ 按目标快照恢复引用与 HEAD → 写回暂存区并刷新 stat 缓存 → `refs/inner-git/published` 指向目标快照 → 发 `workspace.inner_git_publish` 事件。发布不进操作日志：重复发布时用户仓状态已是目标，各步无副作用。
+发布步骤与建区恢复是同一套：根目录没有 `.git` 就 `git init` → 以基线快照的 HEAD 与各引用为排除基准，把目标快照的 HEAD 与各引用可达的对象经 `index-pack` 导入用户仓（只传新对象）→ 按目标快照恢复引用与 HEAD（目标中已删除的引用同步删除）→ 写回暂存区并刷新 stat 缓存 → `refs/inner-git/published` 指向目标快照 → 发 `workspace.inner_git_publish` 事件。发布不进操作日志：重复发布时用户仓状态已是目标，各步无副作用。
 
 | 情况 | 行为 |
 |---|---|
@@ -481,6 +481,8 @@ sequenceDiagram
 6. **暂停期推进**：节点回滚链（未合并、已合并、批量）不依赖 resume——Run 暂停时协调器在暂停轮跑「维护 decide」：登记态请求照常发出废弃 / 回退动作，工作区回执照常落账；维护 decide 只消费回滚链回执（`ScopeAbandoned`、`IntegrationLineRetracted`、`WorkspaceActionFailed`），成员事件与不属于回滚链的回执仍滞留到 resume 后处理，也不调度、不复位成员、不评估终局。维护 decide 只在驱动确认暂停语境后运行（PAUSED 控制已送达，或重启恢复时按持久化状态恢复），置档与控制送达之间的窗口里驱动会按运行态调度。Run 保持暂停直到外部 resume，任一步失败时 Run 仍是暂停态、操作置 failed 留因，不会出现「只回滚了一半的 Run 在跑」。图状态在暂停期落账后保持 paused（有失败节点保持 failed）。**链未落账的显式未合并目标不被调度**：链的废弃动作进行中目标若被调度（他者把它重排为 pending），重试路径的欠账清理会抢先废弃同一作用域、链自己的废弃按代次失败；目标须等切片落账（映射已清）后再由常规调度起步。
 7. **完成判据分两态**：运行中完成 = 目标新工作区就绪（或编排终态化）；暂停态完成 = 编排落账完成（旧写入已停止、旧作用域已废弃或集成线已回退、失效任务已重置到新代、旧 session 绑定已解除、状态已持久化），新工作区在 resume 后节点起步时自当前集成头建立。回执以 `rebuild` 字段区分：`ready`（新工作区已就绪）、`deferred`（暂停态完成，工作区待 resume 后建立，建立后回写为 `ready`）、`terminalized`（目标被编排终态化，无新工作区）。两态下「succeeded」都表示回滚本身已完成，外部据此刻决定 resume。
 8. **内层 git 一并回到建区时刻**（内层 git 托管）：移除工作区前，该代次还没有内层快照且工作区里有仓时先捕获一次。`refs/inner-git/scopes/<转义作用域键>/<代次>/head` 永不删除，就是回滚备份引用，被撤销的提交可据此找回；`workspace.inner_git_rollback` 事件给出引用。新工作区的内层仓自当前内层线恢复：`git log` 不含被撤销的提交。
+9. **运行态受理即推进**：Run 运行中经应答通道登记回滚，操作改变了驱动状态即算本轮活动，协调器当轮跑 decide——与暂停轮以同一事实触发维护 decide 对齐，链的登记态推进不等无关事件。
+10. **重置节点活动时结束在跑进程**：运行态回滚（未合并、已合并、批量、验收失败）落账重置节点活动时，对 reset 集中仍在跑 bash 进程的节点发 `KillProcesses`；同一轮动作按序派发，旧进程退出先于新一轮建区与启动进程。暂停期不发该动作，免挂起到 resume 后误杀新一轮进程。
 
 ### 9.1.1 动态子图（generator）目标的回滚特例
 
@@ -516,9 +518,10 @@ PREPARED(expected_root_head, expected_root_epoch)
 → 失效集作用域废弃（scope_epoch+1）；保留者作用域不动
   （其分支/worktree/检查点引用自有分支提交，不受线提交重写影响）
 → IntegrationLineRetracted 通知 → graph 失效集任务重跑、保留者不重跑 → 新代重建 → 操作日志收尾
+  （graph 按在册映射对回失效节点；建区回执未到的节点按作用域键对回，其迟到建区回执作废）
 ```
 
-旧 root epoch 的完成回执、集成请求、回滚请求一律拒绝（换序省的是重跑，不是代次纪律）。各路径策略按 §4 恢复（checkpointed 随检查点、rebuildable 留空且不重跑脚本、shared_* 与 external 不在恢复范围）。
+旧 root epoch 的回滚请求与失效基线集成请求一律拒绝（换序省的是重跑，不是代次纪律）；基线谱系未失效的活动写者在集成时若 `integration_base_commit` 仍是当前父头的祖先则照常放行（不改其 `root_epoch` 字段），验收通过后以原基线做三方合并集成。各路径策略按 §4 恢复（checkpointed 随检查点、rebuildable 留空且不重跑脚本、shared_* 与 external 不在恢复范围）。
 
 **内层 git 托管下回退是双线的**：回退点的内层快照取自回退点所属目标的建区快照（即其 `scope_start` 检查点行的 `inner_git_commit`），保留者按原集成序逐个套用 §8.4 的单写者规则——写者没改内层 git 则跳过，改了且建区状态等于当前线则接管；任一保留者改了内层 git 而建区状态不等于当前线时拒绝整个回退（零改动，点名保留者）。外层新线与内层线算定后记新头，把两条线的引用放进同一个 `update-ref` 事务，随后根检出同步、`integration` 检查点行（`status=retracted`）、失效作用域废弃（移除工作区前按 §9.1 第 8 条补捕获）。外层线不动时内层线也不动。
 
@@ -550,6 +553,7 @@ PREPARED(expected_root_head, expected_root_epoch)
 | root_epoch | 照样 +1：语义基线变了，旧 epoch 的回执 / 集成 / 回滚请求照旧拒绝——换序省的是重跑，不是代次纪律 |
 | 多个保留者 | 按原集成顺序重放（顺序本身任意，取原序最忠实，冲突检查序列可复现） |
 | B 尚未集成 | 不涉及换序——那是未合并回滚（§9.1），线不动，B 之后正常集成即可 |
+| B 尚未集成而 A 已集成 | 不重跑、不换序：B 的作用域与记录行不变，集成时其基线仍是回退后集成头的祖先，照常以原基线三方合并集成 |
 | 语义纠缠但文本干净 | 不存在：B 的 worktree 里没有 A 的内容，B 不可能引用 A 新增的函数 / 文件；「文本干净但语义依赖 A」的状态在 B 的验证环境里组装不出来 |
 
 谱系判据的数据源 `integration_base_commit` 已随作用域记录落表（§7），无需预留字段。
@@ -667,7 +671,7 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 
 | 操作 | 顺序 | 崩溃恢复 |
 |---|---|---|
-| 集成 | 引用事务 → 记新头 → 根检出同步、`integration` 检查点行 → 落账 | 事务未落：两条线都在旧头，意图放弃、同号可重试；事务已落、新头未记：按上表的提交判据核验补记新头；之后只补账（根检出同步与 `integration` 行按操作日志里的快照落定） |
+| 集成 | 引用事务 → 记新头 → 根检出同步、`integration` 检查点行 → 落账 | 事务未落：两条线都在旧头，意图放弃、同号可重试；事务已落、新头未记：外层头变化时按上表的提交判据核验补记新头；外层空集成但内层线前进时，按 metadata 的内层旧、新快照确认事务已落，补记未变化的外层头；之后只补账（根检出同步与 `integration` 行按操作日志里的快照落定）。两条线必须与「事务未落」或「事务已落」的一种组合精确一致，否则报告分叉 |
 | 集成线回退 | 记新头 → 引用事务 → 根检出同步、`integration` 检查点行、根代次、失效作用域废弃 → 落账 | 新头已记而事务未落：补账用同一个发布函数把两条线移到已记新头——已是目标值的引用跳过，各引用仍取旧值才移动，出现第三方值即停止并报告分叉；其余同现有的补账路径 |
 
 发布不进操作日志：它的各步在用户仓状态已是目标时无副作用（规则见 §8.5）。
@@ -873,7 +877,8 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 | 单元 | 作用域记录、闸门、两档冲突判定（strict 全事件对、git_merge 可合并性）、按路径集成树、四组合路径策略、claims、两层 epoch 幂等、操作日志崩溃恢复、集成线回退、树运行时 | `packages/kernel/kernel_tests/workspace/`、`packages/kernel/kernel_tests/checkpoints/` |
 | 单元：内层 git | 快照 manifest、前置校验、快照仓储（`test_inner_git.py`）；节点用原项目 git、单写者接管、并行写者拒绝、两类回滚、发布（`test_inner_git_orchestration.py`）；引用事务前后的崩溃恢复（`test_inner_git_recovery.py`）；托管档的树运行时装配（`test_tree_runtime.py`） | `packages/kernel/kernel_tests/workspace/` |
 | 执行桥 | 真实 git 的建区 / 终态 / 集成 / 废弃 / 回退、检查点落账、树不在内存时重建、故障事件（`test_workspace_bridge.py`）；带内层快照的检查点行、冲突类型透传、回滚备份事件、运行结束发布（`test_inner_git_bridge.py`） | `packages/kernel/kernel_tests/unit/run_plane/` |
-| 引擎与 run 平面 | 未合并 / 已合并 / 批量回滚链、暂停期推进、换序重放冲突、定义重载、崩溃恢复、修复闭环协议端到端；工作流自建仓、分支 / 标签 / 合并、发布到用户仓与两类回滚的内层一致性（`test_inner_git_run_plane.py`） | `packages/plugins/graph/tests/`（`driver/`、`test_rollback_run_plane.py`、`test_batch_rollback_run_plane.py`、`test_reload_run_plane.py`、`test_rsi_repair_loop_e2e.py`） |
+| 引擎与 run 平面 | 未合并 / 已合并 / 批量回滚链、暂停期推进、换序重放冲突、定义重载、崩溃恢复、修复闭环协议端到端；工作流自建仓、分支 / 标签 / 合并、发布到用户仓与两类回滚的内层一致性（`test_inner_git_run_plane.py`） | `packages/plugins/graph/tests/`（`driver/`、`test_rollback_run_plane.py`、`test_reload_run_plane.py`、`test_rsi_repair_loop_e2e.py`） |
+| 回滚语义场景 | 在统一示例世界上按情形讲回滚语义：未合并 / 已合并 / 混合批量、目标归并、验收失败回滚与运行态回滚；世界 YAML、时间轴导演与导读见目录内 README | `packages/plugins/graph/tests/traceback_scenarios/` |
 | 架构门禁 | 受保护成员访问、git 子进程出口、core 不 import 插件、工作区与检查点核心只经 RunCoordinator | `tests/architecture/` |
 | 冒烟 | claude_sdk 节点级冒烟（真实模型 3 例 + 离线 3 例） | `packages/kernel/kernel_tests/regression/traceback_live/` |
 
@@ -920,6 +925,10 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 39. **并行写者拒绝**：两个并行节点都改了内层 git 时后到者的集成以 `conflict_kind=inner_git` 拒绝，外层线头与内层线零变化；只改文件不改内层 git 的并行节点照常集成。
 40. **未合并回滚的内层一致性**：目标工作区 `git log` 不含被撤销的提交，被撤销的提交在该代次的内层快照引用下可找回，`workspace.inner_git_rollback` 事件给出引用。
 41. **已合并回滚的双线回退**：外层线头与内层线同时回退；改了内层 git 的保留者按原集成序接管内层线，原提交对象 ID 不变；保留者依赖被回滚节点的提交时整个回退被拒。
-42. **运行结束发布**：`completed` 的 Run 把内层线发布到用户仓，根目录的 HEAD、分支、标签与最后一个节点留下的仓一致；运行期间用户在根目录提交或切分支时发布 `pending`、不覆盖；发布后回滚重跑的 Run 再次发布照常成功；`stopped` / `failed` 不发布。
+42. **运行结束发布**：`completed` 的 Run 把内层线发布到用户仓，根目录的 HEAD、全部引用与暂存区条目和最后一个节点留下的仓一致，目标中删除的引用同步删除；运行期间用户在根目录提交、切分支、增删改引用或改变暂存区时发布 `pending`、不覆盖；发布后回滚重跑的 Run 再次发布照常成功；`stopped` / `failed` 不发布。
 43. **托管目录不进用户提交**：`.workflow-controller/.gitignore` 使根目录 `git add -A` 不带入托管目录；用户仓已跟踪该路径时建树被拒。
-44. **两条线的引用同批移动**：集成在引用事务之后崩溃（新头已记或未记）重启后补账收尾（作用域转已集成、根检出同步、`integration` 检查点行）；集成线回退在引用事务之前崩溃时补账把两条线移到已记新头；引用出现第三方值即停止并报告分叉。
+44. **两条线的引用同批移动**：集成在引用事务之后崩溃（新头已记或未记）重启后补账收尾（作用域转已集成、根检出同步、`integration` 检查点行）；外层空集成、仅内层线前进时也按内层快照补账；集成线回退在引用事务之前崩溃时补账把两条线移到已记新头；引用出现第三方值即停止并报告分叉。
+45. **运行态受理即推进**：运行中（未暂停）登记回滚后不等无关事件，链立即推进到完成（§9.1 第 9 条）。
+46. **回滚停止被替换进程**：运行态回滚重置节点活动时结束仍在跑的 bash 进程，旧进程退出早于新一轮建区；暂停期不发该动作（§9.1 第 10 条）。
+47. **未失效活动写者照常集成**：回退已合并目标后，基线仍是当前集成头祖先的活动写者不重跑、集成照常受理；基线失效者仍按旧根代次拒绝（§9.2）。
+48. **建区窗口的节点进 reset 集**：建区回执晚于回退回执到达的节点按作用域键对回节点并进 reset 集；其迟到的建区回执作废（§9.2）。
