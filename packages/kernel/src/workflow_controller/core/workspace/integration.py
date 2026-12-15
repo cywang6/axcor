@@ -23,6 +23,17 @@ git 子进程的环境、公共参数与启停取自私有仓模块（``reposito
 
 from __future__ import annotations
 
+__all__ = [
+    "MERGE_TREE_MIN_GIT_VERSION",
+    "ConflictPolicy",
+    "IntegrationConflict",
+    "IntegrationCoordinator",
+    "IntegrationCoordinatorError",
+    "IntegrationSuccess",
+    "ReplayStep",
+    "WorkspaceTarget",
+]
+
 import re
 import uuid
 from dataclasses import dataclass
@@ -43,17 +54,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from workflow_controller.core.workspace.repository import WorkspaceRepository
-
-__all__ = [
-    "MERGE_TREE_MIN_GIT_VERSION",
-    "ConflictPolicy",
-    "IntegrationConflict",
-    "IntegrationCoordinator",
-    "IntegrationCoordinatorError",
-    "IntegrationSuccess",
-    "ReplayStep",
-    "WorkspaceTarget",
-]
 
 # 新式三方合并写法要求的最低 git 版本
 MERGE_TREE_MIN_GIT_VERSION = (2, 38)
@@ -127,6 +127,25 @@ class IntegrationCoordinator:
         self._repository = repository
         self._conflict_policy = conflict_policy
         self._git_version_verified = False
+
+    @staticmethod
+    def _conflict(
+        conflict_paths: tuple[str, ...],
+        writer_scope_id: str,
+        parent_scope_id: str,
+        base_commit: str,
+        writer_head: str,
+        parent_head: str,
+    ) -> IntegrationConflict:
+        """组装冲突 payload：路径、双方身份、双侧提交与共同基准。"""
+        return IntegrationConflict(
+            conflict_paths=conflict_paths,
+            writer_scope_id=writer_scope_id,
+            parent_scope_id=parent_scope_id,
+            base_commit=base_commit,
+            writer_head=writer_head,
+            parent_head=parent_head,
+        )
 
     async def require_git_version(self) -> None:
         """核验 git 版本满足三方合并写法，每个实例只探测一次；不满足即抛错。
@@ -206,25 +225,6 @@ class IntegrationCoordinator:
         new_head = await self._advance_target_to_tree(parent_target, merged_tree, commit_message)
         return IntegrationSuccess(new_head=new_head, integrated_paths=tuple(writer_paths))
 
-    def _conflict(
-        self,
-        conflict_paths: tuple[str, ...],
-        writer_scope_id: str,
-        parent_scope_id: str,
-        base_commit: str,
-        writer_head: str,
-        parent_head: str,
-    ) -> IntegrationConflict:
-        """组装冲突 payload：路径、双方身份、双侧提交与共同基准。"""
-        return IntegrationConflict(
-            conflict_paths=conflict_paths,
-            writer_scope_id=writer_scope_id,
-            parent_scope_id=parent_scope_id,
-            base_commit=base_commit,
-            writer_head=writer_head,
-            parent_head=parent_head,
-        )
-
     async def changed_paths(self, base: str, head: str, pathspecs: Sequence[str]) -> list[str]:
         """求 base..head 限定路径集的变更路径（重命名按旧删新增计）。"""
         out = await self._run_repo_git(
@@ -286,16 +286,6 @@ class IntegrationCoordinator:
         if any(position is None for position in positions):
             return None
         return commits[max(range(len(commits)), key=lambda index: positions[index])]
-
-    async def _first_parent_subjects(self, head: str) -> list[tuple[str, str]]:
-        """首父链的 (提交, 主题) 对，按时间倒序（新在前）。"""
-        out = await self._run_repo_git(["log", "--first-parent", "--pretty=%H%x00%s", head])
-        pairs: list[tuple[str, str]] = []
-        for line in out.splitlines():
-            commit, _, subject = line.partition("\0")
-            if commit:
-                pairs.append((commit, subject))
-        return pairs
 
     async def root_status_clean(
         self, root_checkout: Path, exclude_pathspecs: Sequence[str]
@@ -370,16 +360,14 @@ class IntegrationCoordinator:
         """把目标工作区未提交状态按排除规格落成提交，返回当前头。
 
         排除规格须为 git 就绪形态（带魔法前缀）；清单外的内容全部视
-        为该工作区的真实写入并落账，无未提交变更或暂存后索引无差异时
-        不产生空提交（status 可因嵌套仓内部的未跟踪文件报脏）。根检出
-        另固定排除用户仓与托管目录。
+        为该工作区的真实写入并落账（含被 .gitignore 忽略但按清单应
+        保留到检查点的新增文件），暂存后索引无差异时不产生空提交（嵌
+        套仓内部的未跟踪文件不会改动外层索引）。根检出另固定排除用户
+        仓与托管目录。
         """
         restriction = [".", *exclude_pathspecs]
         if target.separated_env:
             restriction = [".", *_ROOT_RESERVED_EXCLUDES, *exclude_pathspecs]
-        status = await self._run_target_git(target, ["status", "--porcelain", "--", *restriction])
-        if not status.strip():
-            return (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
         await self._run_target_git(target, ["add", "-A", "--force", "--", *restriction])
         staged = await self._run_target_git(
             target, ["diff", "--cached", "--name-only", "--ignore-submodules=none", "-z"]
@@ -391,6 +379,16 @@ class IntegrationCoordinator:
     async def release_worktree(self, workspace_path: Path) -> None:
         """释放作用域工作区：移除工作树与登记元数据，分支保留。"""
         await self._run_repo_git(["worktree", "remove", "--force", str(workspace_path)])
+
+    async def _first_parent_subjects(self, head: str) -> list[tuple[str, str]]:
+        """首父链的 (提交, 主题) 对，按时间倒序（新在前）。"""
+        out = await self._run_repo_git(["log", "--first-parent", "--pretty=%H%x00%s", head])
+        pairs: list[tuple[str, str]] = []
+        for line in out.splitlines():
+            commit, _, subject = line.partition("\0")
+            if commit:
+                pairs.append((commit, subject))
+        return pairs
 
     async def _build_restricted_commit(
         self, *, base_commit: str, head: str, merge_pathspecs: Sequence[str], message: str

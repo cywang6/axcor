@@ -220,9 +220,6 @@ class EventStoreRouter:
         fields["id"] = session_id
         await self._store().upsert_roster(fields)
 
-    async def get_session(self, session_id: str) -> dict[str, Any] | None:
-        return await self._store().get_session(session_id)
-
     def get_session_sync(self, session_id: str) -> dict[str, Any] | None:
         return self._store().get_session_sync(session_id)
 

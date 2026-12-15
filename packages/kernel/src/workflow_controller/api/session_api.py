@@ -874,12 +874,7 @@ class SessionAPI:
         await self.emit_outcome_for_reason(session_id, session.stop_reason)
         return {"ok": True}
 
-    async def delete(
-        self,
-        session_id: str,
-        *,
-        clean_reconstruct: str | None = None,
-    ) -> dict[str, Any]:
+    async def delete(self, session_id: str) -> dict[str, Any]:
         """删除 session：stop( reap worker) → 清声明的 stage 产物 → 移出 pool → 清 events。
 
         workflow 成员（归属 RunKind.WORKFLOW 的 run）在停止/清理前被拒绝，抛
@@ -898,28 +893,11 @@ class SessionAPI:
         旧产物不会把进度顶到完成态、也不会让新 session 秒完成跳过真实门禁/reviewer 循环。
         未声明的文件(用户自己的源码等)不动;逃出 cwd 的 artifact 路径跳过(``_clean_stage_artifacts``)。
 
-        Args:
-            clean_reconstruct: 重建 session 磁盘清理范围。
-                ``"workflow_controller"`` = 清 .workflow-controller，以及仅当重建创建时的 .opencode/.git；
-                ``"all"`` = rmtree 整个 target_cwd（前端须二次确认）；
-                ``None`` = 不清。recent_dirs.json 同步不受此影响。非法值抛 ValueError。
-
         Returns: ``{"ok": bool, "deleted_session_ids": [session_id]}``。
         """
-        if clean_reconstruct is not None and clean_reconstruct not in (
-            "workflow_controller",
-            "all",
-        ):
-            raise ValueError(
-                f"clean_reconstruct must be 'workflow_controller', 'all', or None; got {clean_reconstruct!r}"
-            )
         await self._assert_session_writable(session_id)
         deleted: list[str] = []
-        await self._delete_one(
-            session_id,
-            clean_reconstruct=clean_reconstruct,
-            deleted=deleted,
-        )
+        await self._delete_one(session_id, deleted=deleted)
         return {"ok": True, "deleted_session_ids": deleted}
 
     async def import_opencode_session(self, opencode_session_id: str) -> str:
@@ -1505,13 +1483,7 @@ class SessionAPI:
         if run.kind == RunKind.WORKFLOW:
             raise WorkflowSessionOperationError(session_id, aff.run_id)
 
-    async def _delete_one(
-        self,
-        session_id: str,
-        *,
-        clean_reconstruct: str | None = None,
-        deleted: list[str],
-    ) -> None:
+    async def _delete_one(self, session_id: str, *, deleted: list[str]) -> None:
         """删单个 session。``deleted`` 收集已删 id 供响应体聚合。"""
         session = self._orch.pool.get(session_id)
         # 先停 worker（完整 stop 路径 reap 整个进程组），再清它的产物。
@@ -1540,10 +1512,7 @@ class SessionAPI:
                 session_id=session_id,
                 iteration=0,
                 event_type="session_delete",
-                data={
-                    "session_id": session_id,
-                    "clean_reconstruct": clean_reconstruct,
-                },
+                data={"session_id": session_id},
             )
         )
         # 清事件 + metadata（含刚由 bus.emit 落盘的 session_delete 事件行）。
@@ -2077,7 +2046,8 @@ def _append_claude_usage_event(
     event_objs: list[Event], lines: list[dict[str, Any]], oid: str
 ) -> None:
     """尾部 usage 数据 → STEP_FINISH 事件（Phase B 瘦身 RESULT 不带 usage，
-    usage 只在 STEP_FINISH，见 docs/result-event-analysis.md §10 / §11）。"""
+    usage 只在 STEP_FINISH，见 docs/result-event-analysis.md §10 / §11）。
+    """
     import uuid as _uuid
     from datetime import UTC
     from datetime import datetime as _dt

@@ -10,12 +10,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import pytest
 
 from workflow_controller.driver import factory
 
+from . import live_plane
 from .scripted_gateway import ScriptedGateway
 from .smoke_scenarios import SCRIPTS
 
@@ -24,11 +26,17 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+@pytest.fixture(autouse=True)
+def _evidence_log_level(caplog: pytest.LogCaptureFixture) -> None:
+    """report() 以 INFO 记录实跑证据；放开该级别，让证据出现在失败报告的捕获日志里。"""
+    caplog.set_level(logging.INFO, logger=live_plane.__name__)
+
+
 @pytest.fixture
 def project_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """内核存储锚定的项目目录：启动入口以当前工作目录为锚，测试内切过去。"""
     # 启动入口会改驱动工厂的全局 runtime，登记当前值让测试后还原
-    monkeypatch.setattr(factory, "_config_runtime", factory._config_runtime)
+    monkeypatch.setattr(factory, "_config_runtime", getattr(factory, "_config_runtime"))
     directory = tmp_path / "project"
     directory.mkdir()
     monkeypatch.chdir(directory)

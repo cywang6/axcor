@@ -708,14 +708,6 @@ def test_delete_skips_out_of_cwd_artifact(tmp_path):
     assert secret.exists()  # 逃逸路径被 skip,没删
 
 
-@pytest.mark.parametrize("bad", ["bogus", "OPS", "all2", ""])
-def test_delete_rejects_invalid_clean_reconstruct(bad, tmp_path):
-    """clean_reconstruct 仅接受 None|'workflow_controller'|"all"；非法值抛 ValueError（直调保护）。"""
-    orch, _pool, _er = _orch_for_delete(str(tmp_path), [])
-    with pytest.raises(ValueError):
-        asyncio.run(SessionAPI(orch, None).delete("s1", clean_reconstruct=bad))
-
-
 def test_session_info_exposes_run_id_projection():
     """SessionInfo 增 run_id 投影：消费面免 join 看到 run 归属。"""
     s = _fake_session(
