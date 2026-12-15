@@ -152,7 +152,7 @@ index 81fcc44..d6366c7 100644
  
      d = api.get_config_dict()
 diff --git a/packages/kernel/kernel_tests/unit/test_session_api.py b/packages/kernel/kernel_tests/unit/test_session_api.py
-index 66f6fc4..f047d72 100644
+index 66f6fc4..f1decd6 100644
 --- a/packages/kernel/kernel_tests/unit/test_session_api.py
 +++ b/packages/kernel/kernel_tests/unit/test_session_api.py
 @@ -161,31 +161,17 @@ def test_running_frozen_last_activity_still_counts():
@@ -193,6 +193,21 @@ index 66f6fc4..f047d72 100644
      created = datetime.now(tz=UTC)
      s = _fake_session(SessionState.IDLE, created_at=created, last_activity=created)
      s.plugin_metadata = {}
+@@ -728,14 +714,6 @@ def test_delete_skips_out_of_cwd_artifact(tmp_path):
+     assert secret.exists()  # 逃逸路径被 skip,没删
+ 
+ 
+-@pytest.mark.parametrize("bad", ["bogus", "OPS", "all2", ""])
+-def test_delete_rejects_invalid_clean_reconstruct(bad, tmp_path):
+-    """clean_reconstruct 仅接受 None|'workflow_controller'|"all"；非法值抛 ValueError（直调保护）。"""
+-    orch, _pool, _er = _orch_for_delete(str(tmp_path), [])
+-    with pytest.raises(ValueError):
+-        asyncio.run(SessionAPI(orch, None).delete("s1", clean_reconstruct=bad))
+-
+-
+ def test_session_info_exposes_run_id_projection():
+     """SessionInfo 增 run_id 投影：消费面免 join 看到 run 归属。"""
+     s = _fake_session(
 diff --git a/packages/kernel/src/workflow_controller/api/config_api.py b/packages/kernel/src/workflow_controller/api/config_api.py
 index 531c9a1..561024b 100644
 --- a/packages/kernel/src/workflow_controller/api/config_api.py
@@ -261,10 +276,54 @@ index 78cd9cc..cdecc41 100644
      except BaseException:
          # 恢复/装配阶段失败时，start() 已启动的资源（bus、Hook Server、插件与
 diff --git a/packages/kernel/src/workflow_controller/api/session_api.py b/packages/kernel/src/workflow_controller/api/session_api.py
-index 7bb88ca..5de9594 100644
+index 19ea636..061b90c 100644
 --- a/packages/kernel/src/workflow_controller/api/session_api.py
 +++ b/packages/kernel/src/workflow_controller/api/session_api.py
-@@ -1511,27 +1511,6 @@ class SessionAPI:
+@@ -880,12 +880,7 @@ class SessionAPI:
+         await self.emit_outcome_for_reason(session_id, session.stop_reason)
+         return {"ok": True}
+ 
+-    async def delete(
+-        self,
+-        session_id: str,
+-        *,
+-        clean_reconstruct: str | None = None,
+-    ) -> dict[str, Any]:
++    async def delete(self, session_id: str) -> dict[str, Any]:
+         """删除 session：stop( reap worker) → 清声明的 stage 产物 → 移出 pool → 清 events。
+ 
+         workflow 成员（归属 RunKind.WORKFLOW 的 run）在停止/清理前被拒绝，抛
+@@ -904,28 +899,11 @@ class SessionAPI:
+         旧产物不会把进度顶到完成态、也不会让新 session 秒完成跳过真实门禁/reviewer 循环。
+         未声明的文件(用户自己的源码等)不动;逃出 cwd 的 artifact 路径跳过(``_clean_stage_artifacts``)。
+ 
+-        Args:
+-            clean_reconstruct: 重建 session 磁盘清理范围。
+-                ``"workflow_controller"`` = 清 .workflow-controller，以及仅当重建创建时的 .opencode/.git；
+-                ``"all"`` = rmtree 整个 target_cwd（前端须二次确认）；
+-                ``None`` = 不清。recent_dirs.json 同步不受此影响。非法值抛 ValueError。
+-
+         Returns: ``{"ok": bool, "deleted_session_ids": [session_id]}``。
+         """
+-        if clean_reconstruct is not None and clean_reconstruct not in (
+-            "workflow_controller",
+-            "all",
+-        ):
+-            raise ValueError(
+-                f"clean_reconstruct must be 'workflow_controller', 'all', or None; got {clean_reconstruct!r}"
+-            )
+         await self._assert_session_writable(session_id)
+         deleted: list[str] = []
+-        await self._delete_one(
+-            session_id,
+-            clean_reconstruct=clean_reconstruct,
+-            deleted=deleted,
+-        )
++        await self._delete_one(session_id, deleted=deleted)
+         return {"ok": True, "deleted_session_ids": deleted}
+ 
+     async def import_opencode_session(self, opencode_session_id: str) -> str:
+@@ -1511,39 +1489,8 @@ class SessionAPI:
          if run.kind == RunKind.WORKFLOW:
              raise WorkflowSessionOperationError(session_id, aff.run_id)
  
@@ -289,23 +348,24 @@ index 7bb88ca..5de9594 100644
 -            )
 -            return None
 -
-     async def _delete_one(
-         self,
-         session_id: str,
-@@ -1539,11 +1518,7 @@ class SessionAPI:
-         clean_reconstruct: str | None = None,
-         deleted: list[str],
-     ) -> None:
+-    async def _delete_one(
+-        self,
+-        session_id: str,
+-        *,
+-        clean_reconstruct: str | None = None,
+-        deleted: list[str],
+-    ) -> None:
 -        """删单个 session。``deleted`` 收集已删 id 供响应体聚合。
 -
 -        session 不在 pool 时（重启孤儿），从 event_router 预解析 birth_traceback
 -        （须在 sessions 行被删除前），注入事件 data 让插件清理能拿到 fork_root。
 -        """
++    async def _delete_one(self, session_id: str, *, deleted: list[str]) -> None:
 +        """删单个 session。``deleted`` 收集已删 id 供响应体聚合。"""
          session = self._orch.pool.get(session_id)
          # 先停 worker（完整 stop 路径 reap 整个进程组），再清它的产物。
          await self._orch.stop_session(session_id)
-@@ -1559,17 +1534,13 @@ class SessionAPI:
+@@ -1559,27 +1506,19 @@ class SessionAPI:
                          session_id[:12],
                          removed,
                      )
@@ -324,14 +384,17 @@ index 7bb88ca..5de9594 100644
          await self._orch.bus.emit(
              Event.create(
                  session_id=session_id,
-@@ -1577,7 +1548,6 @@ class SessionAPI:
+                 iteration=0,
                  event_type="session_delete",
-                 data={
-                     "session_id": session_id,
+-                data={
+-                    "session_id": session_id,
 -                    "birth_traceback": birth,
-                     "clean_reconstruct": clean_reconstruct,
-                 },
+-                    "clean_reconstruct": clean_reconstruct,
+-                },
++                data={"session_id": session_id},
              )
+         )
+         # 清事件 + metadata（含刚由 bus.emit 落盘的 session_delete 事件行）。
 diff --git a/packages/kernel/src/workflow_controller/config/settings.py b/packages/kernel/src/workflow_controller/config/settings.py
 index 3133dbf..04076f5 100644
 --- a/packages/kernel/src/workflow_controller/config/settings.py
@@ -350,10 +413,10 @@ index 3133dbf..04076f5 100644
      # run 归属（宿主级 run 记账层，ARCHITECTURE.md「Run 身份」）：解释器起节点
      # session 时传入；内核照存不解析（argv 类比）。None = 不归属任何 run；
 diff --git a/packages/kernel/src/workflow_controller/core/orchestrator.py b/packages/kernel/src/workflow_controller/core/orchestrator.py
-index 27ff645..6dea367 100644
+index f05dfeb..c0d4dff 100644
 --- a/packages/kernel/src/workflow_controller/core/orchestrator.py
 +++ b/packages/kernel/src/workflow_controller/core/orchestrator.py
-@@ -57,7 +57,6 @@ from workflow_controller.core.orchestrator_helpers import (
+@@ -56,7 +56,6 @@ from workflow_controller.core.orchestrator_helpers import (
      _build_reviewer_runtime_config,
      _build_reviewer_task_goal_updated_event,
      _build_run_attached_event,
@@ -361,15 +424,15 @@ index 27ff645..6dea367 100644
      _build_session_complete_event,
      _build_session_end_event,
      _build_session_failed_event,
-@@ -71,7 +70,6 @@ from workflow_controller.core.orchestrator_helpers import (
-     _last_assistant_digest,
-     _limit_rotation_args,
-     _list_project_agent_types,
+@@ -84,7 +83,6 @@ from workflow_controller.core.orchestrator_helpers import (
+     _notify_subagent_progress,
+     _persist_reviewer_provider,
+     _pop_file_change_context,
 -    _preset_resume_session,
+     _reclaim_stranded_runtime_tasks,
+     _release_instance_lock,
      _resolve_evaluator,
-     _running_loop_sessions,
-     _session_has_stages,
-@@ -329,7 +327,6 @@ class Orchestrator:
+@@ -316,7 +314,6 @@ class Orchestrator:
  
      list_project_agent_types = staticmethod(_list_project_agent_types)
      _limit_rotation_args = staticmethod(_limit_rotation_args)
@@ -377,7 +440,7 @@ index 27ff645..6dea367 100644
  
      def register_evaluator(self, name: str, evaluator: Evaluator) -> None:
          self._evaluators[name] = evaluator
-@@ -524,7 +521,7 @@ class Orchestrator:
+@@ -477,7 +474,7 @@ class Orchestrator:
      ) -> Session:
          """Create a session and start its independent runtime.
  
@@ -386,7 +449,7 @@ index 27ff645..6dea367 100644
          无需事后直改并回写列表。``compose_prompt=False`` 保留调用方
          initial_prompt 原样、不改写传入对象——精确 prompt 入口（程序化
          交接）用，跳过插件 prefix 聚合。
-@@ -543,57 +540,6 @@ class Orchestrator:
+@@ -496,57 +493,6 @@ class Orchestrator:
  
          return await self._activate_or_discard(session)
  
@@ -444,7 +507,7 @@ index 27ff645..6dea367 100644
      # ------------------------------------------------------------------
      # run 归属基础设施（记录与归属服务的中立持有者）
      # ------------------------------------------------------------------
-@@ -2572,18 +2518,6 @@ class Orchestrator:
+@@ -2400,18 +2346,6 @@ class Orchestrator:
          self.file_changes = FileChangeRegistry()
          self.file_changes.bind(self.bus)
  
@@ -460,14 +523,14 @@ index 27ff645..6dea367 100644
 -            _build_session_auto_event(session_id, action, config, resume_native_session_id)
 -        )
 -
-     async def _await_loop_task_registration(
-         self,
-         session: Session,
+     async def _shield_wait_outcome(self, session: Session, task: asyncio.Task[None]) -> bool:
+         """无预算等待：shield 依附 task；取消/异常按 loop_status 下结论。"""
+         try:
 diff --git a/packages/kernel/src/workflow_controller/core/orchestrator_helpers.py b/packages/kernel/src/workflow_controller/core/orchestrator_helpers.py
-index 4c832b7..ac8b86c 100644
+index 6476e57..6130453 100644
 --- a/packages/kernel/src/workflow_controller/core/orchestrator_helpers.py
 +++ b/packages/kernel/src/workflow_controller/core/orchestrator_helpers.py
-@@ -151,21 +151,6 @@ def _limit_rotation_args(event: Event) -> tuple[str, datetime | None, str]:
+@@ -521,21 +521,6 @@ def _limit_rotation_args(event: Event) -> tuple[str, datetime | None, str]:
      return scope, reset_at, str(signal.get("source") or "")
  
  
@@ -489,7 +552,7 @@ index 4c832b7..ac8b86c 100644
  def _resolve_evaluator(
      session_config: SessionConfig,
      evaluators: dict[str, Evaluator],
-@@ -413,25 +398,6 @@ def _build_gate_question_event(session_id: str, tool_input: dict[str, Any]) -> E
+@@ -790,25 +775,6 @@ def _build_gate_question_event(session_id: str, tool_input: dict[str, Any]) -> E
      )
  
  
@@ -548,20 +611,25 @@ index 5485873..5eab5a9 100644
      # ── driver query seam ──────────────────────────────────────────────
  
      def get_overlays(self, session_id: str) -> dict[str, Any]:
-diff --git a/packages/kernel/src/workflow_controller/core/run_coordinator.py b/packages/kernel/src/workflow_controller/core/run_coordinator.py
-index 7ee38e8..dea72e6 100644
---- a/packages/kernel/src/workflow_controller/core/run_coordinator.py
-+++ b/packages/kernel/src/workflow_controller/core/run_coordinator.py
-@@ -1664,9 +1664,6 @@ class RunCoordinator:
-             event_type="session_delete",
-             data={
-                 "session_id": session_id,
--                # run × traceback 特性叠加未开发：不带谱系payload，agent_traceback
--                # 按自身回退链处理（fork_root 由 boot reaper 回退）。
--                "birth_traceback": None,
-                 "clean_reconstruct": None,
-             },
-         )
+diff --git a/packages/kernel/src/workflow_controller/core/run_coordinator_helpers.py b/packages/kernel/src/workflow_controller/core/run_coordinator_helpers.py
+index c71e6b2..c029239 100644
+--- a/packages/kernel/src/workflow_controller/core/run_coordinator_helpers.py
++++ b/packages/kernel/src/workflow_controller/core/run_coordinator_helpers.py
+@@ -626,13 +626,7 @@ def build_session_delete_event(session_id: str) -> Event:
+         session_id=session_id,
+         iteration=0,
+         event_type="session_delete",
+-        data={
+-            "session_id": session_id,
+-            # run × traceback 特性叠加未开发：不带谱系 payload，agent_traceback
+-            # 按自身回退链处理（fork_root 由 boot reaper 回退）。
+-            "birth_traceback": None,
+-            "clean_reconstruct": None,
+-        },
++        data={"session_id": session_id},
+     )
+ 
+ 
 diff --git a/packages/kernel/src/workflow_controller/plugin/context.py b/packages/kernel/src/workflow_controller/plugin/context.py
 index 3b89c62..8acfd82 100644
 --- a/packages/kernel/src/workflow_controller/plugin/context.py
@@ -781,7 +849,7 @@ index 697475f..579d00e 100644
      ):
          services.update(factories(orchestrator))
 diff --git a/packages/kernel/src/workflow_controller/session/session.py b/packages/kernel/src/workflow_controller/session/session.py
-index 0f65ea3..2efaff7 100644
+index 4a1ee1d..a40dc75 100644
 --- a/packages/kernel/src/workflow_controller/session/session.py
 +++ b/packages/kernel/src/workflow_controller/session/session.py
 @@ -142,9 +142,8 @@ class Session:
@@ -808,7 +876,7 @@ index 0f65ea3..2efaff7 100644
          """清除续会话标记（恢复分支消费后调用）。"""
          self._resume_next = False
 diff --git a/packages/kernel/src/workflow_controller/store/event_router.py b/packages/kernel/src/workflow_controller/store/event_router.py
-index bcbaafb..f093b3d 100644
+index bcbaafb..2bc55e0 100644
 --- a/packages/kernel/src/workflow_controller/store/event_router.py
 +++ b/packages/kernel/src/workflow_controller/store/event_router.py
 @@ -24,9 +24,7 @@ loop_results 与 run 键事件同库直写。
@@ -866,4 +934,14 @@ index bcbaafb..f093b3d 100644
 -
      def snapshot_event_cursor(self) -> str:
          return str(self._store().get_max_event_id_sync())
+ 
+@@ -260,9 +226,6 @@ class EventStoreRouter:
+         fields["id"] = session_id
+         await self._store().upsert_roster(fields)
+ 
+-    async def get_session(self, session_id: str) -> dict[str, Any] | None:
+-        return await self._store().get_session(session_id)
+-
+     def get_session_sync(self, session_id: str) -> dict[str, Any] | None:
+         return self._store().get_session_sync(session_id)
  
