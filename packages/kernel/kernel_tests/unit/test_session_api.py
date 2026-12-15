@@ -161,31 +161,17 @@ def test_running_frozen_last_activity_still_counts():
     assert info.elapsed_seconds == pytest.approx(time.time() - created.timestamp(), abs=5)
 
 
-def test_birth_traceback_populated_from_session():
-    """SessionInfo.from_session must expose plugin_metadata (fork origin) for
-    fork visualization (设计 agent-traceback §5.3 / §7.2).
-    """
+def test_plugin_metadata_populated_from_session():
+    """SessionInfo.from_session 原样透出 session 的 plugin_metadata（插件自有子键）。"""
     created = datetime.now(tz=UTC)
     s = _fake_session(SessionState.COMPLETED, created_at=created, last_activity=created)
-    s.plugin_metadata = {
-        "agent_traceback": {
-            "birth_traceback": {
-                "origin_session_id": "abc123",
-                "origin_checkpoint_id": "cp_abc123_001",
-                "forked_at": "2026-07-13T10:00:00",
-            },
-        },
-    }
+    s.plugin_metadata = {"demo_plugin": {"origin_session_id": "abc123"}}
     info = SessionInfo.from_session(s)
-    bt = info.plugin_metadata.get("agent_traceback", {}).get("birth_traceback")
-    assert bt is not None
-    assert bt["origin_session_id"] == "abc123"
-    assert bt["origin_checkpoint_id"] == "cp_abc123_001"
-    assert bt["forked_at"] == "2026-07-13T10:00:00"
+    assert info.plugin_metadata == {"demo_plugin": {"origin_session_id": "abc123"}}
 
 
-def test_birth_traceback_none_when_not_set():
-    """SessionInfo.plugin_metadata is empty for non-fork sessions."""
+def test_plugin_metadata_empty_when_not_set():
+    """SessionInfo.plugin_metadata is empty for sessions without plugin metadata."""
     created = datetime.now(tz=UTC)
     s = _fake_session(SessionState.IDLE, created_at=created, last_activity=created)
     s.plugin_metadata = {}
@@ -726,14 +712,6 @@ def test_delete_skips_out_of_cwd_artifact(tmp_path):
     orch, _pool, _er = _orch_for_delete(str(work), stages)
     asyncio.run(SessionAPI(orch, None).delete("s1"))
     assert secret.exists()  # 逃逸路径被 skip,没删
-
-
-@pytest.mark.parametrize("bad", ["bogus", "OPS", "all2", ""])
-def test_delete_rejects_invalid_clean_reconstruct(bad, tmp_path):
-    """clean_reconstruct 仅接受 None|'workflow_controller'|"all"；非法值抛 ValueError（直调保护）。"""
-    orch, _pool, _er = _orch_for_delete(str(tmp_path), [])
-    with pytest.raises(ValueError):
-        asyncio.run(SessionAPI(orch, None).delete("s1", clean_reconstruct=bad))
 
 
 def test_session_info_exposes_run_id_projection():

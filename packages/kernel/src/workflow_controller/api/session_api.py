@@ -880,12 +880,7 @@ class SessionAPI:
         await self.emit_outcome_for_reason(session_id, session.stop_reason)
         return {"ok": True}
 
-    async def delete(
-        self,
-        session_id: str,
-        *,
-        clean_reconstruct: str | None = None,
-    ) -> dict[str, Any]:
+    async def delete(self, session_id: str) -> dict[str, Any]:
         """删除 session：stop( reap worker) → 清声明的 stage 产物 → 移出 pool → 清 events。
 
         workflow 成员（归属 RunKind.WORKFLOW 的 run）在停止/清理前被拒绝，抛
@@ -904,28 +899,11 @@ class SessionAPI:
         旧产物不会把进度顶到完成态、也不会让新 session 秒完成跳过真实门禁/reviewer 循环。
         未声明的文件(用户自己的源码等)不动;逃出 cwd 的 artifact 路径跳过(``_clean_stage_artifacts``)。
 
-        Args:
-            clean_reconstruct: 重建 session 磁盘清理范围。
-                ``"workflow_controller"`` = 清 .workflow-controller，以及仅当重建创建时的 .opencode/.git；
-                ``"all"`` = rmtree 整个 target_cwd（前端须二次确认）；
-                ``None`` = 不清。recent_dirs.json 同步不受此影响。非法值抛 ValueError。
-
         Returns: ``{"ok": bool, "deleted_session_ids": [session_id]}``。
         """
-        if clean_reconstruct is not None and clean_reconstruct not in (
-            "workflow_controller",
-            "all",
-        ):
-            raise ValueError(
-                f"clean_reconstruct must be 'workflow_controller', 'all', or None; got {clean_reconstruct!r}"
-            )
         await self._assert_session_writable(session_id)
         deleted: list[str] = []
-        await self._delete_one(
-            session_id,
-            clean_reconstruct=clean_reconstruct,
-            deleted=deleted,
-        )
+        await self._delete_one(session_id, deleted=deleted)
         return {"ok": True, "deleted_session_ids": deleted}
 
     async def import_opencode_session(self, opencode_session_id: str) -> str:
@@ -1511,39 +1489,8 @@ class SessionAPI:
         if run.kind == RunKind.WORKFLOW:
             raise WorkflowSessionOperationError(session_id, aff.run_id)
 
-    def _session_birth_traceback(
-        self, session_id: str, session: object | None
-    ) -> dict[str, Any] | None:
-        """删除时取 birth_traceback：pool 命中直接取；否则扫 sessions 表预解析
-        （须在 delete_session 删行前完成；读失败仅记日志，不阻断删除）。
-        """
-        if session is not None:
-            pm = getattr(session, "plugin_metadata", None) or {}
-            bt = (pm.get("agent_traceback") or {}).get("birth_traceback")
-            if isinstance(bt, dict):
-                return bt
-        try:
-            return self._orch.event_router.read_session_birth_traceback(session_id)
-        except Exception:
-            logger.debug(
-                "delete: read_session_birth_traceback(%s) failed (non-fatal)",
-                session_id[:12],
-                exc_info=True,
-            )
-            return None
-
-    async def _delete_one(
-        self,
-        session_id: str,
-        *,
-        clean_reconstruct: str | None = None,
-        deleted: list[str],
-    ) -> None:
-        """删单个 session。``deleted`` 收集已删 id 供响应体聚合。
-
-        session 不在 pool 时（重启孤儿），从 event_router 预解析 birth_traceback
-        （须在 sessions 行被删除前），注入事件 data 让插件清理能拿到 fork_root。
-        """
+    async def _delete_one(self, session_id: str, *, deleted: list[str]) -> None:
+        """删单个 session。``deleted`` 收集已删 id 供响应体聚合。"""
         session = self._orch.pool.get(session_id)
         # 先停 worker（完整 stop 路径 reap 整个进程组），再清它的产物。
         await self._orch.stop_session(session_id)
@@ -1559,27 +1506,19 @@ class SessionAPI:
                         session_id[:12],
                         removed,
                     )
-        birth = self._session_birth_traceback(session_id, session)
         self._orch.pool.remove(session_id)
         # sessions 表行已删，归属随行回收——隐式连 run 行，显式成员行保留。
         await self._orch.reclaim_deleted_session_affiliation(session_id)
         # 必须在 delete_session 之前 emit：bus.emit 会落盘事件，若放在 delete_session
         # 之后，事件会重新写回刚清空的 DB 留下孤儿行。先 emit 再 delete_session：
         # 事件落入正确项目库，随即被清掉。插件以拦截器（而非观察者）内联清理
-        # fork_root / checkpoint 等 own 状态，保证同步返回前清理完成。
-        #
-        # birth_traceback 经事件 data 直接透传：session 此时已从 pool 移除，
-        # 插件无法再经 pool.get 拿到它。
+        # 各自的落盘状态，保证同步返回前清理完成。
         await self._orch.bus.emit(
             Event.create(
                 session_id=session_id,
                 iteration=0,
                 event_type="session_delete",
-                data={
-                    "session_id": session_id,
-                    "birth_traceback": birth,
-                    "clean_reconstruct": clean_reconstruct,
-                },
+                data={"session_id": session_id},
             )
         )
         # 清事件 + metadata（含刚由 bus.emit 落盘的 session_delete 事件行）。
