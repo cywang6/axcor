@@ -136,7 +136,7 @@ from workflow_controller.watchdog.fault import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
-    from concurrent.futures import Future, ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor
     from pathlib import Path
 
     from workflow_controller.core.orchestrator import Orchestrator, SessionFacts
@@ -153,7 +153,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-DECIDE_TIMEOUT_S = 60.0  # 单轮驱动调用（decide/snapshot 等）的超时上界
+DECIDE_TIMEOUT_S = 60.0  # 单轮驱动调用（decide/snapshot 等）的执行时长上界（不含分片池排队）
 _OP_DRIVER_WAIT_S = (
     75.0  # 操作通道软调上界：高于 decide 守护（60s），慢操作的真实落点先于本层超时回执
 )
@@ -167,6 +167,7 @@ STATE_PROJECTION_TIMEOUT_S = 2.0  # /state 投影请求短超时（忙时降级�
 _FINAL_PROJECTION_TIMEOUT_S = (
     10.0  # 收尾投影档：与代办快照同界（宽于投影短超时、紧于 decide 守护），不因卡死驱动拖住任务退出
 )
+_QUEUE_TIMEOUT_FACTOR = 10  # 排队上界 = 执行守护 × 本系数：排队是宿主侧争用不该误杀 run，上界只防分片池被卡死调用占满后无限等待
 _DECIDE_POOL_PER_FORMAT = 2  # 每 format 分片的 decide 线程池 worker 数
 
 
@@ -593,6 +594,7 @@ class RunCoordinator:
         self._driver_factories: dict[str, RunDriverFactory] = dict(driver_factories)
         self._affiliation = affiliation
         self._decide_timeout_s = decide_timeout_s
+        self._queue_timeout_s = decide_timeout_s * _QUEUE_TIMEOUT_FACTOR
         self._host = RunHost(
             orchestrator,
             run_store,
@@ -1155,11 +1157,13 @@ class RunCoordinator:
         return _rc_helpers.resolve_frozen_program(self.run_data_root(run_id), run_id)
 
     async def _guarded_factory_call(self, fmt: str, fn: Any, *args: Any) -> Any:
-        """工厂调用相同有界线程池 + 超时守护（与驱动调用一致）。"""
-        loop = asyncio.get_running_loop()
-        return await asyncio.wait_for(
-            loop.run_in_executor(self._driver_pools.pool(fmt), functools.partial(fn, *args)),
-            timeout=self._decide_timeout_s,
+        """工厂调用与驱动调用同池、同一守护口径：只计执行时长，排队另受排队上界。"""
+        call = self._driver_pools.submit(fmt, fn, *args)
+        return await _rc_helpers.await_pool_call(
+            call,
+            timeout_s=self._decide_timeout_s,
+            queue_timeout_s=self._queue_timeout_s,
+            label=f"驱动工厂调用（{fmt}）",
         )
 
     async def _broadcast_session_delete(self, session_id: str) -> None:
@@ -1649,10 +1653,14 @@ class RunCoordinator:
                 await self._dispatch(rt, act)
 
     async def _call_driver_soft(self, rt: RunRuntime, method: str, *args: Any) -> Any:
-        """有界线程池调用但不因异常收尾 run（操作通道专用，见 _serve_ops）。"""
+        """有界线程池调用但不因异常收尾 run（操作通道专用，见 _serve_ops）。
+
+        等待上界含排队（与决策面的只计执行不同）：它不收尾 run，而调用方
+        可能早已超时离场，含排队让这类已放弃的请求最多占用 run 任务这一段时长。
+        """
         fn = getattr(rt.driver, method)
         return await asyncio.wait_for(
-            asyncio.wrap_future(self._submit_driver_call(rt, fn, *args)),
+            asyncio.wrap_future(self._submit_driver_call(rt, fn, *args).future),
             timeout=_OP_DRIVER_WAIT_S,
         )
 
@@ -2117,12 +2125,13 @@ class RunCoordinator:
         )
 
     async def _call_driver(self, rt: RunRuntime, method: str, *args: Any) -> Any:
-        """有界线程池 + 超时守护；超时/异常即中毒弃用并按驱动失败收尾。"""
+        """有界线程池 + 执行时长守护（排队不计）；超时/异常即中毒弃用并按驱动失败收尾。"""
         return await _rc_helpers.call_driver_guarded(
             rt,
             method,
             args,
             decide_timeout_s=self._decide_timeout_s,
+            queue_timeout_s=self._queue_timeout_s,
             submit_call=self._submit_driver_call,
             fail_run=self._fail_run,
         )
@@ -2131,12 +2140,12 @@ class RunCoordinator:
         """按 format 分片的有界线程池（驱动调用与工厂调用共用）。"""
         return self._driver_pools.pool(fmt)
 
-    def _submit_driver_call(self, rt: RunRuntime, fn: Any, *args: Any) -> Future[Any]:
+    def _submit_driver_call(self, rt: RunRuntime, fn: Any, *args: Any) -> _rc_helpers.PoolCall:
         """驱动调用入 format 分片池并登记在途：cf.Future 完成即线程已返回。"""
-        fut = self._driver_pools.submit(rt.format, fn, *args)
-        rt.driver_calls.add(fut)
-        fut.add_done_callback(rt.driver_calls.discard)
-        return fut
+        call = self._driver_pools.submit(rt.format, fn, *args)
+        rt.driver_calls.add(call.future)
+        call.future.add_done_callback(rt.driver_calls.discard)
+        return call
 
     async def _fail_run(self, rt: RunRuntime, code: str, detail: str) -> None:
         """驱动失败收尾：实例中毒弃用 + 成员尽力扫掠 + run 落 failed + run 事件留痕。"""

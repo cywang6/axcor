@@ -164,6 +164,32 @@ class _DriverError(Exception):
     """驱动失败已处理（记录已落 failed），循环应退出。"""
 
 
+class DriverQueueTimeoutError(TimeoutError):
+    """驱动调用排队超限：到上界仍未开始执行（宿主侧线程池不足，不是驱动失效）。"""
+
+
+@dataclass(frozen=True)
+class PoolCall:
+    """一次分片池提交的计时凭据：结果、提交时刻与执行起点（池线程经事件循环回传；None = 未执行即结束）。"""
+
+    future: Future[Any]
+    submitted_at: float
+    started: asyncio.Future[float | None]
+
+    def queued_s(self) -> float | None:
+        """排队时长（提交 → 池线程开始执行）；尚未开始或未执行即结束时为 None。"""
+        if not self.started.done():
+            return None
+        started_at = self.started.result()
+        return None if started_at is None else max(0.0, started_at - self.submitted_at)
+
+
+def _post_to_loop(loop: asyncio.AbstractEventLoop, fn: Any, *args: Any) -> None:
+    """池线程向事件循环投递回调；循环已关闭（关停后迟到的池线程）则丢弃。"""
+    if not loop.is_closed():
+        loop.call_soon_threadsafe(fn, *args)
+
+
 @dataclass
 class RunRuntime:
     """per-run 运行时（仅 workflow run 有）；paused 是持久状态的派生缓存。"""
@@ -957,9 +983,23 @@ class DriverCallPools:
                     self._pools[fmt] = pool
         return pool
 
-    def submit(self, fmt: str, fn: Any, *args: Any) -> Future[Any]:
-        """把调用提交到 format 分片池。"""
-        return self.pool(fmt).submit(fn, *args)
+    def submit(self, fmt: str, fn: Any, *args: Any) -> PoolCall:
+        """把调用提交到 format 分片池，带回计时凭据（须在事件循环内调用）。"""
+        loop = asyncio.get_running_loop()
+        submitted_at = time.monotonic()
+        started: asyncio.Future[float | None] = loop.create_future()
+
+        def mark(value: float | None) -> None:  # 事件循环线程执行：等待方已离场则丢弃
+            if not started.done():
+                started.set_result(value)
+
+        def timed() -> Any:
+            _post_to_loop(loop, mark, time.monotonic())  # 起点先于结果入队（同一回调队列保序）
+            return fn(*args)
+
+        future = self.pool(fmt).submit(timed)
+        future.add_done_callback(lambda _future: _post_to_loop(loop, mark, None))
+        return PoolCall(future=future, submitted_at=submitted_at, started=started)
 
     def shutdown(self) -> None:
         """关停全部分片池。
@@ -1117,37 +1157,76 @@ async def persist_final_projection(
             await save_driver_projection(rt.run_id, projection)
 
 
+async def await_pool_call(
+    call: PoolCall, *, timeout_s: float, queue_timeout_s: float, label: str
+) -> Any:
+    """等分片池调用：排队段只受排队上界约束，timeout_s 只计池线程开始执行之后的时长。"""
+    wrapped = asyncio.wrap_future(call.future)
+    try:
+        done, _ = await asyncio.wait(
+            {call.started, wrapped}, timeout=queue_timeout_s, return_when=asyncio.FIRST_COMPLETED
+        )
+        if wrapped in done:
+            return wrapped.result()  # 抢在起点回传前结束：极快的调用，或排队中被撤销
+        if call.started not in done:
+            raise DriverQueueTimeoutError(
+                f"{label}排队 {time.monotonic() - call.submitted_at:.1f}s 未开始执行"
+                f"（上界 {queue_timeout_s:g}s）：format 线程池线程全忙"
+                "（卡死的驱动调用占着线程，或并发 run 过多），不是驱动执行超时"
+            )
+        started_at = call.started.result()
+        if started_at is None:
+            return wrapped.result()
+        waited_s = started_at - call.submitted_at
+        if waited_s >= timeout_s:
+            logger.warning("%s排队 %.1fs 才开始执行（分片池繁忙；排队不计入超时）", label, waited_s)
+        return await asyncio.wait_for(
+            wrapped, timeout=max(0.0, timeout_s - (time.monotonic() - started_at))
+        )
+    except BaseException:
+        call.future.cancel()  # 尚在排队的提交不再执行；执行中的照常跑完，结果无人消费
+        raise
+
+
 async def call_driver_guarded(
     rt: RunRuntime,
     method: str,
     args: tuple[Any, ...],
     *,
     decide_timeout_s: float,
-    submit_call: Callable[..., Future[Any]],
+    queue_timeout_s: float,
+    submit_call: Callable[..., PoolCall],
     fail_run: Callable[[RunRuntime, str, str], Awaitable[None]],
 ) -> Any:
-    """有界线程池与超时守护的驱动调用；超时或异常即触发失败收尾。"""
+    """有界线程池与执行时长守护的驱动调用；超时或异常即触发失败收尾。
+
+    排队不计入超时：守护从池线程开始执行起算，分片池繁忙只让调用变慢；
+    排队到上界仍未开始执行则按排队超限收尾——宿主侧容量问题，与驱动执行超时分账。
+    """
     if rt.poisoned:
         raise _DriverError(rt.format)
     fn = getattr(rt.driver, method)
+    where = f"驱动 {rt.format} 第 {rt.rounds} 轮 {method}"
     try:
-        return await asyncio.wait_for(
-            asyncio.wrap_future(submit_call(rt, fn, *args)),
-            timeout=decide_timeout_s,
+        call = submit_call(rt, fn, *args)
+        return await await_pool_call(
+            call,
+            timeout_s=decide_timeout_s,
+            queue_timeout_s=queue_timeout_s,
+            label=f"run {rt.run_id} {where} ",
         )
+    except DriverQueueTimeoutError as e:
+        await fail_run(rt, f"driver_{method}_queue_timeout", str(e))
+        raise _DriverError(rt.format) from None
     except TimeoutError:
         await fail_run(
             rt,
             f"driver_{method}_timeout",
-            f"驱动 {rt.format} 第 {rt.rounds} 轮 {method} 超时（>{decide_timeout_s}s）",
+            f"{where} 执行超时（>{decide_timeout_s}s；排队 {call.queued_s() or 0.0:.1f}s 不计）",
         )
         raise _DriverError(rt.format) from None
     except Exception as e:
-        await fail_run(
-            rt,
-            f"driver_{method}_error",
-            f"驱动 {rt.format} 第 {rt.rounds} 轮 {method} 异常：{e}",
-        )
+        await fail_run(rt, f"driver_{method}_error", f"{where} 异常：{e}")
         raise _DriverError(rt.format) from e
 
 

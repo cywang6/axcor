@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
 import time
 from types import SimpleNamespace
 from typing import ClassVar
@@ -27,6 +28,7 @@ from typing import ClassVar
 import pytest
 
 from workflow_controller.core.run_coordinator import LoopState, RunHost, next_loop_state
+from workflow_controller.core.run_coordinator_helpers import _DECIDE_POOL_PER_FORMAT
 from workflow_controller.core.runs import RunStatus, RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
 from workflow_controller.plugin.run_driver import (
@@ -562,6 +564,32 @@ class TestProgramFreezeFace:
 # ── 守护：超时/中毒/分片 ──────────────────────────────────────────
 
 
+class QuickFinishDriver(FakeDriver):
+    """首轮即裁决完成的驱动：不出生成员，只考察守护口径。"""
+
+    def decide(self, world, notifications):
+        self.rounds += 1
+        return [FinishRun(FinishOutcome.COMPLETED)]
+
+
+def _hold_pool_thread(entered: threading.Semaphore, gate: threading.Event) -> None:
+    """占住一个分片池线程直到放行（上限 30s：用例失败时线程不永久外泄）。"""
+    entered.release()
+    gate.wait(30)
+
+
+async def _occupy_decide_pool(h: Harness, fmt: str) -> threading.Event:
+    """占满 format 分片池的全部线程，返回放行闸（用例结束必须 set）。"""
+    gate = threading.Event()
+    entered = threading.Semaphore(0)
+    pool = getattr(h.coord, "_decide_pool")(fmt)
+    for _ in range(_DECIDE_POOL_PER_FORMAT):
+        pool.submit(_hold_pool_thread, entered, gate)
+    for _ in range(_DECIDE_POOL_PER_FORMAT):
+        assert await asyncio.to_thread(entered.acquire, True, 5.0), "分片池线程未全部就位"
+    return gate
+
+
 class TestDriverGuards:
     async def test_decide_timeout_fails_run_and_poisons(self, tmp_path):
         h = Harness(
@@ -596,6 +624,51 @@ class TestDriverGuards:
         slow_run = await h.store.get(slow_a)
         assert slow_run.finished_at is None  # fast 不被 slow 拖累
         await h.await_terminal(slow_b, timeout_s=10.0)
+
+    async def test_pool_queue_wait_is_not_counted_as_decide_timeout(self, tmp_path):
+        """分片池被占满时调用在队列里等：排队不算 decide 超时，池一空出照常跑完。"""
+        # 排队上界是执行守护的 10 倍（此处 2s）：排队时长须远超守护、又远低于上界
+        h = Harness(tmp_path, FakeFactory("busy@1", QuickFinishDriver()), decide_timeout_s=0.2)
+        gate = await _occupy_decide_pool(h, "busy@1")
+        try:
+            run_id = await h.start("busy@1")
+            await asyncio.sleep(0.6)
+            assert (await h.store.get(run_id)).finished_at is None  # 排队 3 个守护周期未被误判
+        finally:
+            gate.set()
+        assert await h.await_terminal(run_id) == "completed"
+        assert h.factories["busy@1"].driver.rounds == 1
+
+    async def test_pool_queue_timeout_fails_run_before_driver_runs(self, tmp_path):
+        """排队到上界仍未开始执行：按排队超限收尾而非冒充驱动执行超时，未开始的调用撤销。"""
+        h = Harness(tmp_path, FakeFactory("busy@1", QuickFinishDriver()), decide_timeout_s=0.05)
+        gate = await _occupy_decide_pool(h, "busy@1")
+        try:
+            run_id = await h.start("busy@1")
+            assert await h.await_terminal(run_id) == "failed"
+        finally:
+            gate.set()
+        await asyncio.sleep(0.05)  # 给「本应撤销」的排队调用一个执行窗口
+        run = await h.store.get(run_id)
+        assert "driver_decide_queue_timeout" in run.error
+        assert "driver_decide_timeout" not in run.error
+        assert h.factories["busy@1"].driver.rounds == 0
+
+    async def test_pool_queue_wait_is_not_counted_for_factory_call(self, tmp_path):
+        """分片池繁忙时重开 run：工厂调用排队不算超时，不把 run 判成 unrecoverable。"""
+        h = Harness(tmp_path, FakeFactory("busy@1", QuickFinishDriver()), decide_timeout_s=0.1)
+        run_id = await h.start("busy@1")
+        assert await h.await_terminal(run_id) == "completed"
+        gate = await _occupy_decide_pool(h, "busy@1")
+        try:
+            restarted = asyncio.create_task(h.coord.restart_run(run_id))
+            await asyncio.sleep(0.3)
+            assert not restarted.done()  # 排队 3 个守护周期：重开仍在等，未被判失败
+            assert (await h.store.get(run_id)).error is None
+        finally:
+            gate.set()
+        await asyncio.wait_for(restarted, 5.0)
+        assert await h.await_terminal(run_id) == "completed"
 
     async def test_unsupported_action_fails_run(self, tmp_path):
         from workflow_controller.plugin.run_driver import SetRunLabel
