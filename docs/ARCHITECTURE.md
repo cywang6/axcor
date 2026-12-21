@@ -555,7 +555,7 @@ class RunRecord:
 **RunCoordinator（run 平面）14 条**：
 
 1. run 任务唯一 spawn 口——`_tasks` 注册表之外的 run 任务不存在，shutdown 可 cancel/collect 全部；
-2. 决策纯度——驱动 decide 与 on_control、handle_op、projection、snapshot、restore 全部发生在 run 任务（或恢复路径的守护包裹）内，控制/op 通知经 FIFO 投递、不跨协程直调（op/projection 经 OpRequest 应答通道回传结果）；全部经超时守护，超时按驱动异常收尾；
+2. 决策纯度——驱动 decide 与 on_control、handle_op、projection、snapshot、restore 全部发生在 run 任务（或恢复路径的守护包裹）内，控制/op 通知经 FIFO 投递、不跨协程直调（op/projection 经 OpRequest 应答通道回传结果）；全部经超时守护，超时按驱动异常收尾。守护只计**执行时长**——决策面调用（decide/on_control/snapshot）与工厂调用（restore/create/reload_definition、导出贡献）同走按 format 分片的有界线程池，守护从池线程开始执行起算、不计池队列里的排队时长：同 format 的 run 共用一个分片，池繁忙时的排队是宿主侧争用而非驱动失效，不得把健康的 run 判成驱动超时；排队另受独立上界（执行守护的 10 倍）约束，到上界仍未开始执行的提交被撤销——决策面按 `driver_<方法>_queue_timeout` 收尾（与 `driver_<方法>_timeout` 分账，报错点名排队），工厂调用抛超时，分片被卡死调用占满时仍有界收尾、不静默挂死；应答通道（projection/handle_op）的等待上界含排队不变——它不收尾 run，且让调用方已放弃的请求最多占用 run 任务这一段时长；
 3. 终态唯一写口——`RunStore.finish` 的唯一生产调用者是 RunCoordinator（FinishResult.was_applied 显式表达终态裁决权三态）；implicit run 永不 finish/reopen；stopped 控制受理后拥有终态优先权；
 4. 组操作幂等与序——pause 跳过已结束成员绝不覆盖 stop_reason；stop 先杀进程组后停 session；AwaitSessions 超时返回前必已停该 session；
 5. 准入公平且事件驱动——Start 类动作超 max_parallel 并发进挂起 FIFO，驱动不感知（world in-flight 计数一致，以激活回执——含失败回执——为界回收）；挂起等待以容量释放事件唤醒，不忙等；终态收尾轮不 pump、清空挂起队列（冻结新出生）；组控/终态受理在成员扫掠/落终态前排空在途激活回执、用户暂停的冻结谓词下沉到每个派发点（批内派发循环/挂起泵对 Start 类与 StartProcess（仅暂停窗）复检 paused——挂起 FIFO、resume 后 pump），迟到出生不逃逸组控与终态；pause_run 杀 run 键进程前、run 任务退出后置杀前均排空在途 spawn 任务（注册表对已派发 StartProcess 全量，无「已派发未落定」窗口）——**手动 pause_run 窗内 run 键进程零存活（终止不是挂起）**，迟到进程 spawn 不逃逸、孤儿零残留；驱动自暂停（`PauseRun`→`driver_pause_run`）为不杀在途的受理分道——成员不挂起、run 键进程放行跑完、回执照常入队滞留 FIFO 到恢复轮，消费方不得由 paused(user) 推断「无在途」；
