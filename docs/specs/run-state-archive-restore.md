@@ -47,7 +47,7 @@ related_adrs:
 | 2 定工作目录 | 目录不存在或为空；否则 409（显式 `reset` 才覆盖） | 同上 |
 | 3 铸新身份 | `uuid4().hex[:12]`；`labels` 加 `parent_run_id`、`origin: restored` | `_restore` |
 | 4 重定位并物化 | 私有仓 `init --bare` → 配置同 `repository._init_bare_repo`（`core.hooksPath` 空、`core.autocrlf false`、`info/attributes`、`HEAD` 指集成线）→ `fetch <bundle> refs/*:refs/*`；`tree-config.json`（`root_dir` 改写）、`oplog.json` 落树目录；`read-tree -u --reset` 出根检出；`program/`、`definition/`、`agents/` 到 run 根；`user_prompt.md` 到 `<work_dir>/.workflow/<新 run_id>/`；`status.json` 按 §7 处理；与新 `user_prompt.md` 一并提交到集成线；活动作用域 `git worktree add <路径> <分支>` 后 `read-tree -u --reset <wip>` + `reset`（WIP 留作未提交改动） | `_import_workspace` |
-| 5 写记录并恢复运行时 | `BEGIN IMMEDIATE` 单事务写 8 张表并改键（§5）；`recover_at_boot` 重建驱动、登记成员、停在暂停态 | `_import_ledger`、`_rekey`、`_restore` 末尾的 `env.recover()` |
+| 5 写记录并恢复运行时 | `BEGIN IMMEDIATE` 单事务写 8 张表并改键（§5）；`recover_at_boot` 重建驱动、登记成员、停在暂停态 | 产品入口 `RunStore.export_ledger_slice` / `import_ledger_slice`（B1）；B0 原型 `_import_ledger`、`_rekey`、`_restore` 末尾的 `env.recover()` |
 
 ## 5. 改写表（以 B0 实测为准）
 
@@ -55,20 +55,24 @@ related_adrs:
 
 | # | 位置 | 改写为 | 说明 |
 |---|---|---|---|
-| 1 | `runs.work_dir`、`runs.program_ref` | 新 `work_dir`；有 `definition/` 时 `<run 根>/definition/<入口 skill 名>/workflows/<entry>`，否则 `<run 根>/program/<entry>` | 与设计稿一致 |
-| 2 | `run_driver_state.blob` 的 `yaml_path`、`work_dir`、`agents_dir_base`、`user_prompt_path` | `<run 根>/program/<entry>`、新 `work_dir`、`Path(新 program_ref).parent`、`<新 work_dir>/.workflow/<新 run_id>/user_prompt.md` | **修正**：`agents_dir_base` 是相对 `agents_dir` 的解析基准（`plugin.py:267`、`translator.py:276-286`），必须随 `program_ref` 的目录走；设计稿写的 `<run 根>/agents` 会让 `../../../agents` 解析失败。实测改对后 `driver.agents_dir == <run 根>/agents` |
-| 3 | `blob.state.nodes[*].workspace_path`（`retired_instances[*]` 同理） | `<新 work_dir>/.workflow-controller/scopes/<新 run_id>/workspaces/<作用域名>` | **新增**：节点作用域工作区的绝对路径（`state.py:61`），续跑时作 `RestartSession` 的 cwd（`resume_ops.py:172`）。设计稿七处里没有 |
-| 4 | `scopes.workspace_ref` | 路径段按 `work_dir` / 树目录前缀改写，分支段不动 | 根行的值就是 `work_dir`；子行是 `<树目录>/workspaces/<作用域>|scope/<作用域>`。活动作用域的目录必须在盘上（`recovery.py:151-166`） |
-| 5 | `sessions.config_json.cwd` | 新 `work_dir` 或节点作用域路径 | 本次无成员会话，未实测 |
+| 1 | `runs.work_dir`、`runs.program_ref` | 新 `work_dir`；有 `definition/` 时 `<run 根>/definition/<入口 skill 名>/workflows/<entry>`，否则 `<run 根>/program/<entry>` | 由 `import_ledger_slice` 按 `path_map`（旧前缀 → 新前缀，最长前缀优先、须落在路径段边界）改写 |
+| 2 | `run_driver_state.blob` 的 `yaml_path`、`work_dir`、`agents_dir_base`、`user_prompt_path` | `<run 根>/program/<entry>`、新 `work_dir`、`Path(新 program_ref).parent`、`<新 work_dir>/.workflow/<新 run_id>/user_prompt.md` | **修正**：`agents_dir_base` 是相对 `agents_dir` 的解析基准（`plugin.py:267`、`translator.py:276-286`），必须随 `program_ref` 的目录走；设计稿写的 `<run 根>/agents` 会让 `../../../agents` 解析失败。实测改对后 `driver.agents_dir == <run 根>/agents`。B1 只把 blob 原样写回，这几处由 B3 的 `rebase_snapshot` 钩子改 |
+| 3 | `blob.state.nodes[*].workspace_path`（`retired_instances[*]` 同理） | `<新 work_dir>/.workflow-controller/scopes/<新 run_id>/workspaces/<作用域名>` | **新增**：节点作用域工作区的绝对路径（`state.py:61`），续跑时作 `RestartSession` 的 cwd（`resume_ops.py:172`）。设计稿七处里没有；同上由 B3 的钩子改 |
+| 4 | `sessions.config_json.cwd` | 新 `work_dir` 或节点作用域路径 | 按 `path_map` 改写；同一列里的旁证 `run_id` 换成新 run_id。B0 无成员会话，B5 的假会话夹具覆盖 |
+| 5 | `scopes.workspace_ref`、`scopes.root_scope_id` / 根行 `scope_id` / 子行 `parent_scope_id` | 路径段按 `work_dir` / 树目录前缀改写，分支段不动；标识换 `<新 run_id>-root` | 根行的值就是 `work_dir`；子行是 `<树目录>/workspaces/<作用域>\|scope/<作用域>`。活动作用域的目录必须在盘上（`recovery.py:151-166`） |
 | 6 | `tree-config.json.root_dir` | `str(Path(blob.work_dir))` | 必须与驱动携带的配置**字符串相等**（`tree_runtime.py:213`），否则树重建拒绝 |
-| 7 | `.workflow/status.json` 的 `workflow`、`work_dir`、`user_prompt` | 见 §7 | |
-| — | 驱动快照 `variables.WORK_DIR` / `USER_PROMPT` | 调用方传过才改写 | **修正**：快照的 `variables` 只是入参（`engine.py:445`），`WORK_DIR` / `USER_PROMPT` 在重载定义时由 `work_dir` / `user_prompt_path` 现算（`plugin.py:317-321`），不是独立的一处 |
+| 7 | `.workflow/status.json` 的 `workflow`、`work_dir`、`user_prompt` | 见 §7 | 工作区文件，不在记录切片里 |
+| 8 | `.workflow/<run_id>/user_prompt.md` | 拷到 `<新 work_dir>/.workflow/<新 run_id>/user_prompt.md`，旧的删除 | 目录名嵌 run_id；随第 7 处一并提交到集成线（落账），否则根检出不干净 |
+
+驱动快照的 `variables.WORK_DIR` / `USER_PROMPT` 不是独立的一处：**修正**——快照的 `variables` 只是入参（`engine.py:445`），这两个键在重载定义时由 `work_dir` / `user_prompt_path` 现算（`plugin.py:317-321`），存在才改写。
 
 ### 5.2 带 run 标识的非路径字段
 
-`runs.run_id`、`run_sessions.run_id`、`run_driver_state.run_id`、`run_events.run_id`（`id` 让新库重新编号）；`scopes.root_scope_id`（全部行）、`scopes.scope_id`（根行）、`scopes.parent_scope_id`（子行）→ `<新 run_id>-root`；`scope_checkpoints.checkpoint_id` / `scope_id` / `parent_scope_id` 中出现根作用域标识的部分（只有根行含它）。
+`runs.run_id`、`run_sessions.run_id`、`run_driver_state.run_id`、`run_events.run_id`（`id` 让新库重新编号；`handoff_relations.id` 同理）；`runs.labels` 的并入顺序：原 labels → 调用方经 `import_ledger_slice(..., labels=…)` 传入的键（B3 的 `parent_state_id`、`restore_paths`）→ `parent_run_id`（原 run_id）与 `origin: "restored"`（后两者不可被覆盖）；`scopes.root_scope_id`（全部行）、`scopes.scope_id`（根行）、`scopes.parent_scope_id`（子行）→ `<新 run_id>-root`；`scope_checkpoints.root_scope_id`（B1 新增的树根列，全部行）、`scope_checkpoints.checkpoint_id` / `scope_id` / `parent_scope_id` 中出现根作用域标识的部分（只有根行含它）。`new_run_id` 须为 12 位十六进制（与铸号同形）。
 
 漏掉根行的 `scopes.scope_id` 时树重建报"作用域的父引用不在集合内"——B0 原型第一次导入就是这样失败的。
+
+`checkpoint_id` 的**值不变**（`<节点>-w<序号>:<触发>:e<代次>`，根行为 `<run_id>-root:<触发>:e<代次>` 时只换其中的 run 标识）：`node_history` 事件与 `driver/op` 回滚请求里的引用照旧可用。同一实例重复导入不再撞主键——B1 把 `scope_checkpoints` 的主键改成 `(root_scope_id, checkpoint_id)`（`user_version` 7），`CheckpointStore` 按树绑定，一切查询以树根限定。
 
 ### 5.3 不改写的内容
 
@@ -76,7 +80,7 @@ related_adrs:
 
 ## 6. 版本门
 
-`format_version = kernel-{SCHEMA_VERSION}/graph-{blob.schema_version}/ws-{WORKSPACE_FORMAT_VERSION}`，恢复只认相等；不匹配 422、零写入。
+`format_version = kernel-{SCHEMA_VERSION}/graph-{blob.schema_version}/ws-{WORKSPACE_FORMAT_VERSION}`，恢复只认相等；不匹配 422、零写入。B1 起 `SCHEMA_VERSION = 7`（示例 `kernel-7/graph-1/ws-1`）。
 
 ## 7. `status.json` 的处理
 
@@ -97,7 +101,7 @@ graph 重建驱动时会发布 `.workflow/status.json`，三键任一存在且�
 
 **(d) 体量**：`repo.bundle` 3.6 KB，`work_dir` 47 KB（其中 `.workflow-controller/scopes/` 45 KB），bundle 约为 `work_dir` 的 8%。bundle 的大小由基线种子（整棵树 + 用户 `.git` 镜像）决定，与作用域 worktree 的份数无关；本夹具很小，真实项目的绝对值待 X1 测。
 
-**(e) 残留的 `scopes` / `scope_checkpoints`**：`delete_run` 后两表原样残留（5 行、7 行），B1 补删。导入时三列要改根作用域标识（§5.2）。`checkpoint_id` 是主键且不含 run 标识（`<节点>-w<序号>:<触发>:e<代次>`，`tree_runtime.py:245`）：同一份归档往同一实例导第二次，`INSERT` 撞主键（`IntegrityError`），事务回滚、零写入——B1 必须给 `checkpoint_id` 加 run 作用域，或由内核按树限定该主键。同一实例里两个节点 id 相同的活动 run 今天就会互相覆盖检查点行（见 §9）。
+**(e) 残留的 `scopes` / `scope_checkpoints`**：B0 时 `delete_run` 后两表原样残留（5 行、7 行），导出须先于删除取齐。**已修（B1）**：`delete_run` 连删该 run 树的两表行。导入时三列要改根作用域标识（§5.2）。`checkpoint_id` 不含 run 标识（`<节点>-w<序号>:<触发>:e<代次>`，`tree_runtime.py`）曾是单列主键：同一份归档往同一实例导第二次 `INSERT` 撞主键（`IntegrityError`），同一实例里两个节点 id 相同的活动 run 也会经 `INSERT OR REPLACE` 互相覆盖检查点行。**已修（B1）**：表增树根列 `root_scope_id`，主键改为 `(root_scope_id, checkpoint_id)`，`user_version` 6 → 7 迁移时按 `scopes` 表回填树根（`traceback-workspace-rollback.md` §7）；`checkpoint_id` 的值不变。证据：`kernel_tests/unit/run_plane/test_checkpoint_scope_isolation.py`（同库两个同名节点的 run 各持其行）、`test_run_store_ledger_slice.py`（同一切片两个 run_id 导入成功）。
 
 **(f) `$SKILLS` 解析**：`program_ref` 指向 `<新 run 根>/definition/mini-registry-invoke/workflows/mini-op-develop.yaml`，`realpath(...).parents[2]` 落在 `<新 run 根>/definition`；续跑后 `op/build.json.skills_root` 以它开头，`env.json.skills_root` 仍是 A 侧路径（历史产物不动）。证据：`_assert_skills_relocated`。
 
@@ -108,7 +112,7 @@ graph 重建驱动时会发布 `.workflow/status.json`，三键任一存在且�
 1. 设计稿 §8.4 第 2 行：`agents_dir_base` 改写为 `Path(新 program_ref).parent`，不是 `<run 根>/agents`；`agents/` 仍物化到 `<run 根>/agents`，由 YAML 的相对 `agents_dir` 解析到达。
 2. 设计稿 §8.4 第 3 行改为"节点作用域工作区路径 `state.nodes[*].workspace_path`"；`variables.WORK_DIR` / `USER_PROMPT` 降为"存在才改写"。
 3. 设计稿 §2.4 "七处"改为"八处"（上述两处对调）。
-4. B1 的改键清单补 `scopes.scope_id`（根行）与 `scope_checkpoints` 三列的根标识；`checkpoint_id` 的唯一性需要决定：建议内核把树根标识纳入 `checkpoint_id`，否则同一实例不能并存两个节点 id 相同的 run（脚本实测：第二个 run 起跑后，第一个 run 的树查不到任何检查点行）。
+4. B1 的改键清单补 `scopes.scope_id`（根行）与 `scope_checkpoints` 四列的根标识；`checkpoint_id` 的唯一性已在内核解决：不把树根纳入 `checkpoint_id`（那会破坏 `node_history` 与 `driver/op` 里的既有引用），而是表增 `root_scope_id` 列并改复合主键（§5.2、§8 (e)）。同一实例可以并存两个节点 id 相同的 run。
 5. B3 步 4 的顺序：建空私有仓 → `bundle verify` → `fetch refs/*:refs/*`（校验须在仓内）；`tree-config.json.root_dir` 与 `blob.work_dir` 必须是同一个字符串。
 6. 恢复提交会推进集成线（多一个"重绑定 status"提交），各作用域的 `integration_base_commit` 仍是它的祖先，不影响回滚。
 

@@ -498,6 +498,14 @@ class RunRecord:
   （program/export），agent 文件产物（work_dir 内）的删除不归宿主管，
   delete_run 删除面 = 数据库记录 + 数据根；物理删除前校验 run_id 为 12 位十六进制且解析后
   仍是 runs 根的严格子路径，越界即拒绝，记录中无此 run 时也只做经校验的物理补删（重试收敛）。
+  连删该 run 作用域树的 `scopes` / `scope_checkpoints` 行（树根 `<run_id>-root`）。
+- **记录切片**：`RunStore.export_ledger_slice(run_id)` 在一个读事务里取齐该 run 在 8 张表
+  （`runs`、`run_sessions`、`sessions`、`run_driver_state`、`run_events`、`handoff_relations`、
+  `scopes`、`scope_checkpoints`）的行，成员 `config_json` 剥 `env_overrides` / `hooks`；
+  `import_ledger_slice` 在 `BEGIN IMMEDIATE` 单事务里盖上新 run_id 与路径映射写回，任一步
+  失败整体回滚，新 run_id 或成员会话 id 已在库则 `RestoreConflictError`。它是状态归档
+  （`state.tar.gz` 的 `ledger.json`）与精确恢复的记录部分，格式与改键清单见
+  `docs/specs/run-state-archive-restore.md` §5。
 - **格式派发表**：`FormatInterpreter` 协议住 plugin SDK（`start(run, program_path, params)`
   / `stop(run_id)`），Plugin 子类可选覆写 `get_format_interpreters()` 登记
   `{format: 解释器}`；core 经 SDK 协议查注册表，不 import 具体插件（依赖门禁）。
@@ -604,7 +612,7 @@ class RunRecord:
 | 私有仓 | `core/workspace/repository.py` | 私有仓布局、基线导入（索引出现 gitlink 即拒绝并移除私有仓）、分支与 worktree 操作；git 子进程公共封装的唯一所在（`start_git` / `run_git`：环境、公共参数、启动与收尾），它与 `integration.py` 是仅有的两个 git 子进程出口 |
 | 路径策略 | `core/workspace/manifest.py`、`claims.py` | 集成策略 × 回滚策略两维清单；claims 登记与相交判定 |
 | 操作日志 | `core/workspace/oplog.py` | 三阶段 saga：意图先行、git 写后记新头、落账收尾；崩溃后三态核对，分叉即停；既有操作账在首次访问时于工作线程加载 |
-| 检查点 | `core/checkpoints.py` | `scope_checkpoints` 表读写（`scope_start` / `terminal`） |
+| 检查点 | `core/checkpoints.py` | `scope_checkpoints` 表读写（`scope_start` / `terminal`）；存储按树绑定（根作用域标识），主键 `(root_scope_id, checkpoint_id)`——检查点标识不含 run 标识，同库多树靠树根区分，查询与覆盖写只在树内生效 |
 | 树运行时 | `core/workspace/tree_runtime.py`、`recovery.py` | 每 run 一棵树的装配入口（构造只装配对象、不做 I/O，`initialize()` 先探测 git 版本）；崩溃后按盘上树配置与记录表重建 |
 | 闸门 | `core/workspace/gate.py` | 单作用域写入静止状态机 |
 

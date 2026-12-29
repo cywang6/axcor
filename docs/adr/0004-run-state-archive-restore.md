@@ -28,9 +28,9 @@ controller 一次 run 的状态分散在五处（记录库 8 张表、run 根冻
 
 ### D2 导入即新运行
 
-- **Context**：`run_id` 在 controller 内终生不变；`run_sessions.session_id` 全局唯一；`scopes` / `scope_checkpoints` 的根标识与检查点主键都带 run 信息。
-- **Decision**：恢复铸新 `run_id`，原 id 落 `labels.parent_run_id`，`origin: restored`；路径字段按实测的八处与前缀映射改写；原机器上同路径有什么无关，程序、agents、工作区全部来自归档；成员会话 id 已存在于本库则 409。
-- **Consequences**：同一份归档可以恢复多次（每次一个新 run）；不承诺去重。导入必须改写全部带 run 标识的列，漏一列树重建就失败（B0 实测漏 `scopes.scope_id` 根行的后果）；`scope_checkpoints.checkpoint_id` 不含 run 标识，同一实例二次导入撞主键，需由 B1 或内核解决。
+- **Context**：`run_id` 在 controller 内终生不变；`run_sessions.session_id` 全局唯一；`scopes` 的根标识带 run 信息，`scope_checkpoints` 的检查点标识不带。
+- **Decision**：恢复铸新 `run_id`，原 id 落 `labels.parent_run_id`，`origin: restored`；路径字段按实测的八处与前缀映射改写；原机器上同路径有什么无关，程序、agents、工作区全部来自归档；成员会话 id 已存在于本库则 409。记录部分经 `RunStore.export_ledger_slice` / `import_ledger_slice`：导出一个读事务取齐 8 张表，导入 `BEGIN IMMEDIATE` 单事务带改键写回。
+- **Consequences**：同一份归档可以恢复多次（每次一个新 run）——同实例与跨实例都成立，因为 B1 把 `scope_checkpoints` 的主键改成 `(root_scope_id, checkpoint_id)`（`user_version` 7，存量行按 `scopes` 表回填树根），检查点标识的值不变；有成员会话的归档往同实例导第二次按 409 拒绝（会话 id 不重铸）。不承诺去重。导入必须改写全部带 run 标识的列，漏一列树重建就失败（B0 实测漏 `scopes.scope_id` 根行的后果）。
 
 ### D3 恢复为暂停态，控制走既有原语
 
@@ -55,4 +55,4 @@ controller 一次 run 的状态分散在五处（记录库 8 张表、run 根冻
 ## 后果
 
 - 正面：暂停的 run 可跨机精确恢复；恢复后的 run 与原地 run 行为一致（B0 对照实验）；控制面零新增端点。
-- 代价：导出只能在暂停或终态进行；`repo.bundle` 的大小随项目基线增长（真实项目的绝对值待 X1 测）；`scope_checkpoints.checkpoint_id` 的唯一性需要一次内核修正。
+- 代价：导出只能在暂停或终态进行；`repo.bundle` 的大小随项目基线增长（真实项目的绝对值待 X1 测）；`scope_checkpoints` 的主键改为按树根限定（B1 已修，`user_version` 7）。

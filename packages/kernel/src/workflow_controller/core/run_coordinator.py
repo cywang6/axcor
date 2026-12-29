@@ -96,6 +96,7 @@ from workflow_controller.core.workspace.claims import (
     ClaimRejectedError,
 )
 from workflow_controller.core.workspace.manager import RetractTarget, ScopeQuiesceFailedError
+from workflow_controller.core.workspace.scope_ledger import tree_root_scope_id
 from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime, load_tree_config
 from workflow_controller.plugin.run_driver import (
     START_LIKE_ACTIONS,
@@ -861,11 +862,11 @@ class RunCoordinator:
     async def list_run_checkpoints(
         self, run_id: str, *, scope_id: str | None = None
     ) -> list[dict[str, Any]]:
-        """run 的检查点查询（树根锚定本 run 的行；可按作用域过滤）。"""
+        """run 的检查点查询（树根限定本 run 的行；可按作用域过滤）。"""
         await self._run_store.get(run_id)
-        store = CheckpointStore(self._run_store.db_path)
+        store = CheckpointStore(self._run_store.db_path, root_scope_id=tree_root_scope_id(run_id))
         try:
-            rows = await store.list_for_tree(f"{run_id}-root")
+            rows = await store.list_for_tree()
         finally:
             store.close()
         if scope_id is not None:
@@ -1736,7 +1737,9 @@ class RunCoordinator:
             tree = WorkspaceTreeRuntime(
                 config,
                 rt.run_id,
-                CheckpointStore(self._run_store.db_path),
+                CheckpointStore(
+                    self._run_store.db_path, root_scope_id=tree_root_scope_id(rt.run_id)
+                ),
                 drain_background_writers=self._workspace_drain_hook,
             )
             await tree.initialize()

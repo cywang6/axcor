@@ -215,7 +215,7 @@ stateDiagram-v2
 
 **持久化顺序（反了文件与编排状态会错位）**：① 编排层状态版本先持久化（graph：PersistDriverState）→ ② 核心（闸门内）提交文件态 commit → ③ 检查点行记录①② → ④ 发布（此时才可用于回滚）。
 
-检查点标识为 `{scope_id}:{trigger}:e{epoch}`，同一标识重放按幂等覆盖（崩溃补账安全）。编排状态引用取驱动状态快照历史的行号，形如 `driver-snapshot:<序号>`；核心只存不解析。`before_child` 触发与 `late_barrier` 质量枚举在表结构中保留，main 不产生（属子代理级回滚与派发屏障，§1.1）。
+检查点标识为 `{scope_id}:{trigger}:e{epoch}`，同一棵树内同一标识重放按幂等覆盖（崩溃补账安全）。编排状态引用取驱动状态快照历史的行号，形如 `driver-snapshot:<序号>`；核心只存不解析。`before_child` 触发与 `late_barrier` 质量枚举在表结构中保留，main 不产生（属子代理级回滚与派发屏障，§1.1）。
 
 ## 7. 数据模型
 
@@ -223,7 +223,8 @@ stateDiagram-v2
 
 ```sql
 CREATE TABLE IF NOT EXISTS scope_checkpoints (
-    checkpoint_id    TEXT PRIMARY KEY,
+    root_scope_id    TEXT NOT NULL,       -- 所属树的根作用域标识（与 scopes 表同义）
+    checkpoint_id    TEXT NOT NULL,
     scope_id         TEXT NOT NULL,       -- 核心唯一理解的归属
     scope_kind       TEXT NOT NULL,       -- root | main_writer | subagent
     parent_scope_id  TEXT,
@@ -242,9 +243,14 @@ CREATE TABLE IF NOT EXISTS scope_checkpoints (
     orchestration_state_ref TEXT,         -- 不透明编排状态引用，核心仅存不解析
     created_at TEXT NOT NULL,
     file_count INTEGER DEFAULT 0, byte_size INTEGER DEFAULT 0,
-    status TEXT DEFAULT 'ok'
+    status TEXT DEFAULT 'ok',
+    PRIMARY KEY (root_scope_id, checkpoint_id)
 );
 ```
+
+- **主键取（根作用域标识, 检查点标识）**：检查点标识 `{scope_id}:{trigger}:e{epoch}` 不含 run 标识，同一库内节点 id 相同的多个 run（同一工作流跑两次、或同一份归档恢复两次）在单列主键下经 `INSERT OR REPLACE` 互相覆盖——第二个 run 起步后第一个 run 的检查点查询就查不到自己的行。按树根限定后各树的行互不相扰，检查点标识的**值不变**，`node_history` 事件与 `driver/op` 回滚请求里的引用不受影响。
+- **树根由存储绑定写入**：`CheckpointStore` 与 `ScopeLedgerStore` 同构，一个存储实例绑定一棵树（根作用域标识构造时给定）；落行、按标识读取、按作用域 / 树列举、子会话映射回填与删除一律以 `root_scope_id` 限定，不再沿 `parent_scope_id` 链展开。
+- **存量库迁移（`user_version` 6 → 7）**：SQLite 不能改主键，迁移在同一事务里读出旧行 → `DROP TABLE` → 按新 DDL 建表 → 逐行回填 → 重铺索引（没有改名步，照 v2 events 重建的做法）。每行的根取 `scopes` 表里该作用域所属树的 `root_scope_id`（作用域标识 + 父标识联合定位，跨树同名节点不混淆）；命中多棵树时沿父链上溯收窄候选，仍多候选取字典序最小的根并留警告；`scopes` 行已不在时沿 `parent_scope_id` 链上溯到根。回填的任何分支都返回某个树的根。
 
 `scopes` 表（作用域记录，schema 经 RunStore 统一迁移管理，与 `scope_checkpoints` 同库）：
 

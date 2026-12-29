@@ -36,7 +36,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
 
 from workflow_controller.core.workspace.integration import IntegrationCoordinator
@@ -58,9 +57,10 @@ _JSON_COLUMNS = {
 _LIVE_SCOPES = ("active", "awaiting_integration")
 # 比对 dist/ 时排除含绝对路径或本机 Python 版本的文件（X0 README 列明的预期跨机差异）
 _NON_PORTABLE_DIST = re.compile(r"(env\.json|op/build\.json|op/branches/.*\.json)$")
-# (a) 实测清单：导出里指向 A 侧 work_dir / run 根 / 仓内 skills 的全部字段位置。设计稿 §8.4 七处
-# 对应 runs.*、blob$ 的四个顶层键、scopes.workspace_ref、tree-config.root_dir、status.*；
-# blob$.state.nodes.*.workspace_path 是七处之外的第 8 处
+# (a) 实测清单：导出里指向 A 侧 work_dir / run 根 / 仓内 skills 的全部字段位置。设计稿 §8.4 八处
+# 对应 runs.*（1）、blob$ 的四个顶层键（2）、blob$.state.nodes.*.workspace_path（3）、
+# scopes.workspace_ref（5）、tree-config.root_dir（6）、status.*（7）；
+# sessions.config_json.cwd（4）与 .workflow/<run_id>/user_prompt.md（8）不在记录切片的列里
 _PATH_FIELD_SPEC = (
     "runs.work_dir runs.program_ref run_driver_state.blob$.yaml_path run_driver_state.blob$.work_dir"
     " run_driver_state.blob$.agents_dir_base run_driver_state.blob$.user_prompt_path"
@@ -356,7 +356,7 @@ def _path_map(
 
 
 def _rebase_blob(blob: dict[str, Any], path_map: dict[str, str]) -> dict[str, Any]:
-    """§8.4 第 2、3、8 处原型（B3 ``rebase_snapshot`` 钩子）：改写驱动快照里的路径字段。"""
+    """§8.4 第 2、3 处原型（B3 ``rebase_snapshot`` 钩子）：改写驱动快照里的路径字段。"""
     rebased = dict(blob)
     for key in ("yaml_path", "work_dir", "agents_dir_base", "user_prompt_path"):
         if rebased.get(key):
@@ -490,7 +490,10 @@ def _import_ledger(
 def _rekey(
     table: str, row: dict[str, Any], old_run_id: str, new_run_id: str, path_map: dict[str, str]
 ) -> dict[str, Any]:
-    """单行改键：run_id、作用域根、§8.4 第 1、4、5 处的路径列、检查点行里的根作用域标识。"""
+    """单行改键：run_id、作用域根、§8.4 第 1、4、5 处的路径列、检查点行的树根与根作用域标识。
+
+    checkpoint_id 的值不变（复合主键按树根限定，B1）；scope_checkpoints.root_scope_id 随树根换新。
+    """
     old_root, new_root = f"{old_run_id}-root", f"{new_run_id}-root"
     row = dict(row)
     if "run_id" in row:
@@ -517,6 +520,7 @@ def _rekey(
         if row["workspace_ref"]:
             row["workspace_ref"] = _remap(row["workspace_ref"], path_map)
     elif table == "scope_checkpoints":
+        row["root_scope_id"] = new_root
         for key in ("checkpoint_id", "scope_id", "parent_scope_id"):
             if row[key]:
                 row[key] = row[key].replace(old_root, new_root)
@@ -625,7 +629,7 @@ async def test_restore_resume_completes(tmp_path: Path) -> None:
     a = _env(tmp_path / "a")
     export = await _export_state(a, await _paused_at_cp1_gate(a), tmp_path / "state")
 
-    # (a) 设计稿 §8.4 七处之外，驱动快照里每个节点的作用域工作区路径也要改写（第 8 处）
+    # (a) 设计稿 §8.4 八处：驱动快照里每个节点的作用域工作区路径（第 3 处）也要改写
     hits = _export_hits(export)
     assert hits == _PATH_FIELDS, "\n".join(sorted(hits ^ _PATH_FIELDS))
     # (d) 体量
@@ -636,17 +640,14 @@ async def test_restore_resume_completes(tmp_path: Path) -> None:
     assert sizes["repo.bundle"] < sizes["work_dir"]
 
     await a.coord.delete_run(export.run_id)
-    # (e) delete_run 不删 scopes / scope_checkpoints
+    # (e) delete_run 连删 scopes / scope_checkpoints（B1 补齐；导出须先于删除取齐两表）
     residual = _rows(
         a.store.db_path,
         "SELECT (SELECT COUNT(*) FROM scopes WHERE root_scope_id = ?) AS scopes,"
-        " (SELECT COUNT(*) FROM scope_checkpoints WHERE parent_scope_id = ? OR scope_id = ?) AS checkpoints",
-        (f"{export.run_id}-root",) * 3,
+        " (SELECT COUNT(*) FROM scope_checkpoints WHERE root_scope_id = ?) AS checkpoints",
+        (f"{export.run_id}-root",) * 2,
     )[0]
-    assert residual == {
-        "scopes": len(export.tables["scopes"]),
-        "checkpoints": len(export.tables["scope_checkpoints"]),
-    }
+    assert residual == {"scopes": 0, "checkpoints": 0}
 
     # (g)(i) 三键改写：恢复后根检出干净
     b = _env(tmp_path / "b")
@@ -654,7 +655,7 @@ async def test_restore_resume_completes(tmp_path: Path) -> None:
         b, export, tmp_path / "b" / "wd", status_mode="rewrite"
     )
     assert await _root_clean(work_root, new_id)
-    # (a) 七处 + 第 8 处全部落在新路径，记录与工作区文件里没有 A 侧路径
+    # (a) 八处全部落在新路径，记录与工作区文件里没有 A 侧路径
     run, driver = await b.store.get(new_id), b.driver_of(new_id)
     run_root = b.coord.run_data_root(new_id)
     snapshot = await b.coord.load_driver_snapshot(new_id)
@@ -704,11 +705,19 @@ async def test_restore_resume_completes(tmp_path: Path) -> None:
     assert _node_facts(live["nodes"]) == _node_facts(exported_state["nodes"])
     assert await b.coord.list_run_sessions(new_id) == []  # 纯 bash 工作流无成员
 
-    # (e) 同一实例二次导入：检查点行的 checkpoint_id 不带 run 标识，撞主键
+    # (e) 同一实例二次导入不再撞主键（B1：scope_checkpoints 复合主键按树根限定）：纯 bash 工作流
+    # 无成员会话，第二个新 run_id 导入成功，两棵树各持全部检查点行、checkpoint_id 的值不变
     other = uuid.uuid4().hex[:12]
-    with pytest.raises(sqlite3.IntegrityError):
-        _import_ledger(b.store.db_path, export, new_run_id=other, path_map=path_map)
-    assert _rows(b.store.db_path, "SELECT COUNT(*) AS n FROM runs")[0]["n"] == 1  # 事务回滚，零写入
+    _import_ledger(b.store.db_path, export, new_run_id=other, path_map=path_map)
+    assert _rows(b.store.db_path, "SELECT COUNT(*) AS n FROM runs")[0]["n"] == 2
+    expected_ids = [
+        r["checkpoint_id"].replace(export.run_id, new_id)
+        for r in export.tables["scope_checkpoints"]
+    ]
+    assert [c["checkpoint_id"] for c in await b.coord.list_run_checkpoints(new_id)] == expected_ids
+    assert [c["checkpoint_id"] for c in await b.coord.list_run_checkpoints(other)] == [
+        r["checkpoint_id"].replace(export.run_id, other) for r in export.tables["scope_checkpoints"]
+    ]
 
     # 放行 CP1 → 续跑完成；(f) $SKILLS 落在 <run 根>/definition
     x0._release_cp2(work_root)
