@@ -12,7 +12,7 @@ related_specs:
 
 ## 状态
 
-Proposed（2026-12-30）。依据 B0 spike 的实验结论（`packages/plugins/graph/tests/test_state_restore_spike.py`）提出，B1～B3 已实现，待 B4 实现后转 Accepted。
+Proposed（2026-12-30）。依据 B0 spike 的实验结论（`packages/plugins/graph/tests/test_state_restore_spike.py`）提出；实现已随 B4 合入（B1～B4：恢复服务 `RunCoordinator.restore_run`、`POST /api/v1/runs/restore` 与 `workflow-controller restore` 子命令，见 `docs/specs/run-state-archive-restore.md` §10），待评审转 Accepted。
 
 ## 背景
 

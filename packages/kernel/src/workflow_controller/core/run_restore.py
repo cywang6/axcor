@@ -85,7 +85,8 @@ _REBIND_EXCLUDES = (":(exclude).workflow/status.json", ":(exclude,glob).workflow
 
 
 class RestoreIncompatibleError(ValueError):
-    """归档与本 controller 不兼容或已损坏（版本门、Schema、摘要、tar 条目、bundle）：零写入。"""
+    """归档与本 controller 不兼容或已损坏（版本门、Schema、摘要、tar 条目、bundle）：零写入；
+    步 5 的驱动无法重建（本机没有该格式的驱动工厂等）同类拒绝，但回滚本次写入。"""
 
 
 class RestoreWorkdirError(RuntimeError):
@@ -226,8 +227,9 @@ class RunRestoreService:
         try:
             unpacked = staging / "files"
             files = await asyncio.to_thread(_unpack_archive, archive, unpacked)
-            # 步 1 校验：清单、摘要、条目、版本门（归档自洽 + 本机工厂的快照版本）、bundle 真取一遍
-            manifest, ledger, blob = _validate_files(files)
+            # 步 1 校验：清单、摘要、条目、版本门（归档自洽 + 本机工厂的快照版本）、bundle 真取一遍；
+            # 逐文件 sha256 与 Schema 校验是 CPU 段，大归档不放事件循环上
+            manifest, ledger, blob = await asyncio.to_thread(_validate_files, files)
             self._assert_snapshot_version(ledger, blob)
             # 步 2 / 步 3 的零写入检查：目录落点、目录被活动 run 占用、成员会话冲突
             work_root = self._resolve_work_root(ledger, work_dir)
@@ -272,7 +274,12 @@ class RunRestoreService:
                 await self._repo(workspace.rebuild_worktrees, plan.worktrees)
                 # 步 5：记录单事务导入，复用 boot 恢复链重建驱动（停在暂停态）
                 await self._import(ledger, blob, plan, digest)
-                await self._coordinator.recover_run(new_run_id)
+                try:
+                    await self._coordinator.recover_run(new_run_id)
+                except RuntimeError as e:
+                    # 本机没有该格式的驱动工厂 / 无快照可恢复 / 工厂 restore 失败：归档与本 controller
+                    # 不配套，按不兼容拒绝（端点 422），由外层回滚本次写入
+                    raise RestoreIncompatibleError(f"驱动无法重建：{e}") from e
                 if plan.prompt_path is not None and plan.prompt_path.is_file():
                     # 归档没带提示文件时驱动重建会补建，同样落账
                     await self._repo(

@@ -15,14 +15,15 @@
 """公共 API v1 — runs（全量面）。
 
 run 的唯一控制/观测入口：启停查、组控、转向、成员操作、驱动自定义
-操作、事件游标与删除。薄 handler 惯例：逻辑在 api/run_api.py，本文件
-只做参数校验与错误码翻译（404 run 不存在 / 409 形态冲突 / 422 输入问题 /
-503 驱动不可用）。
+操作、事件游标、导出与状态归档恢复、删除。薄 handler 惯例：逻辑在 api/run_api.py，
+本文件只做参数校验与错误码翻译（403 非回环 / 404 run 不存在 / 409 形态冲突 /
+422 输入问题 / 503 驱动不可用）。
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import threading
@@ -41,6 +42,7 @@ from workflow_controller.api.run_api import (
     STATE_EXPORT_REFUSAL_TEXT,
     RunApiInvalidStateError,
     RunApiNotFoundError,
+    RunApiRestoreConflictError,
     RunApiSessionNotFoundError,
     run_record_to_dict,
 )
@@ -500,6 +502,53 @@ async def export_download(run_id: str, task_id: str) -> Any:
         },
         background=BackgroundTask(Path(zip_path).unlink, missing_ok=True),
     )
+
+
+# 恢复端点只接受本机回环请求（设计稿 §8.8：运行包来源不可信，source 是 daemon 所在机器的路径）：
+# 只认 IP 字面量——127.0.0.0/8、::1 与 IPv4-mapped 形态（daemon 绑双栈 :: 时本机连接的来源）；
+# 主机名与解析不了的值一律拒绝，漏放比误拒危险
+def _is_loopback(host: str | None) -> bool:
+    """来源地址是否回环；解析不了按非回环（fail-closed）。"""
+    try:
+        address = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
+@router.post("/restore", status_code=201)
+async def restore_run(request: Request) -> dict[str, Any]:
+    """把状态归档恢复为暂停态的新 run（Experimental；设计稿 §8.6）。
+
+    非回环来源 403。body ``{"source": "<本机运行包目录或 state.tar.gz 的绝对路径>", "work_dir":
+    {"path": ..., "reset": false}}`` 校验不过 422；归档不兼容 / 损坏 / 没有状态 / 本机没有该格式的驱动
+    422；成员会话冲突、工作目录有未提交改动或被活动 run 占用 409。恢复在请求内同步完成（有限步、
+    秒级），响应体即回执，``status`` 是恢复后 run 的当前状态（首轮维护 decide 失败时已是 failed）。
+    """
+    client = request.client
+    if client is None or not _is_loopback(client.host):
+        raise HTTPException(403, "恢复端点只接受本机回环请求")
+    body = await _read_json_object(request)
+    source = _nonempty_str(body, "source")
+    if source is None or not Path(source).is_absolute():
+        raise HTTPException(422, "source 需为非空的绝对路径")
+    work_dir = body.get("work_dir")
+    if work_dir is None:
+        work_dir = {}
+    if not isinstance(work_dir, dict):
+        raise HTTPException(422, "字段 work_dir 需为 JSON 对象")
+    path = _nonempty_str(work_dir, "path")
+    if "path" in work_dir and path is None:
+        raise HTTPException(422, "work_dir.path 需为非空字符串")
+    reset = _bool_field(work_dir, "reset")
+    try:
+        return await get_core_api(request).run.restore_run(Path(source), work_dir=path, reset=reset)
+    except ValueError as e:  # RunApiRestoreIncompatibleError（不兼容 / 损坏 / 无状态）与入参问题
+        raise HTTPException(422, str(e)) from e
+    except RunApiRestoreConflictError as e:
+        raise HTTPException(409, str(e)) from e
 
 
 @router.get("/{run_id}/events")

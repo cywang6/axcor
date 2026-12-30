@@ -554,6 +554,41 @@ async def test_restore_service_maps_repo_failures_to_incompatible_and_rolls_back
     assert len(_journal(b.tmp)) == 2
 
 
+async def test_restore_service_reports_unrecoverable_driver_and_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """步 5 的驱动重建失败（本机没有该格式的驱动工厂等，协调器抛 RuntimeError）→ RestoreIncompatibleError
+    （端点 422），回滚经协调器 delete_run 清掉刚导入的记录、run 根与树目录；协调器恢复可用后同一归档
+    重试收敛。替身的 delete_run 只做记录段（真协调器另停运行时，run 根由回滚自己删），为此目标侧要补齐
+    事件库的全表（级联删除会删 loop_results 等表）。"""
+    a = _Layout(tmp_path / "a")
+    run_id = await a.seed()
+    archive = tmp_path / "pkg" / STATE_ARCHIVE_NAME
+    await _exporter(a).export(run_id, dest=archive)
+    b = _Target(tmp_path / "b")
+    EventStore(b.store.db_path)
+    work = tmp_path / "b" / "wd"
+    monkeypatch.setattr(b.coordinator, "delete_run", AsyncMock(side_effect=b.store.delete_run))
+    monkeypatch.setattr(
+        b.coordinator,
+        "recover_run",
+        AsyncMock(side_effect=RuntimeError("格式 fake@1 没有驱动工厂")),
+    )
+
+    with pytest.raises(RestoreIncompatibleError, match="驱动无法重建：格式 fake@1 没有驱动工厂"):
+        await b.service().restore(archive, work_dir=str(work))
+    b.coordinator.delete_run.assert_awaited_once()
+    assert await b.store.list_runs(include_implicit=True) == []
+    assert not (work / ".workflow-controller").exists()
+    entries = _journal(b.tmp)
+    assert len(entries) == 1 and not Path(entries[0]["run_root"]).exists()
+
+    monkeypatch.undo()
+    retried = await b.service().restore(archive, work_dir=str(work))
+    assert (await b.store.get(retried.run_id)).status == "paused"
+    assert len(_journal(b.tmp)) == 2
+
+
 def _journal(tmp: Path) -> list[dict[str, Any]]:
     path = tmp / ".workflow-controller" / "runs" / JOURNAL_NAME
     if not path.is_file():

@@ -10,7 +10,7 @@ related_adrs:
 
 # 运行状态归档与精确恢复技术规格（state.tar.gz 与暂停态导入）
 
-> 本文定义 axcor 侧"带状态导出"与"精确恢复"的内容、步骤与路径改写规则，并记录 B0 spike 的实验结论。B1～B3 已落地（产品落点见 §4），B4 的实现以本文为准；修改须先走设计评审。跨仓背景（context-bay 不打开归档、运行包布局）见 context-bay 仓 `specs/architecture.md` §8，本文引用形如"设计稿 §8.3"。
+> 本文定义 axcor 侧"带状态导出"与"精确恢复"的内容、步骤与路径改写规则，并记录 B0 spike 的实验结论。B1～B4 已落地（产品落点见 §4，端点与命令见 §10）；修改须先走设计评审。跨仓背景（context-bay 不打开归档、运行包布局）见 context-bay 仓 `specs/architecture.md` §8，本文引用形如"设计稿 §8.3"。
 
 ## 1. 目标
 
@@ -45,11 +45,11 @@ related_adrs:
 
 | 步 | 做什么 | 产品落点（B3，`core/run_restore.py` 的 `RunRestoreService`；入口 `RunCoordinator.restore_run`） |
 |---|---|---|
-| 1 校验 | `manifest.json` 过 Schema、逐文件 sha256、tar 条目安全、`format_version` 门（§6；graph 段对本机工厂声明的快照版本）、驱动快照 `yaml_path` 须为绝对路径；`repo.bundle` 在一次性空仓里**真取一遍**（`fetch` → index-pack；`git bundle verify` 只核包头，pack 翻一字节照样"okay"），不留仓 | `_validate_files` / `_unpack_archive` / `_assert_snapshot_version`；`WorkspaceRepository.verify_bundle`；任一不符 `RestoreIncompatibleError`，零写入 |
+| 1 校验 | `manifest.json` 过 Schema、逐文件 sha256、tar 条目安全、`format_version` 门（§6；graph 段对本机工厂声明的快照版本）、驱动快照 `yaml_path` 须为绝对路径；`repo.bundle` 在一次性空仓里**真取一遍**（`fetch` → index-pack；`git bundle verify` 只核包头，pack 翻一字节照样"okay"），不留仓 | `_validate_files`（在线程里跑：逐文件 sha256 与 Schema 校验是 CPU 段）/ `_unpack_archive` / `_assert_snapshot_version`；`WorkspaceRepository.verify_bundle`；任一不符 `RestoreIncompatibleError`，零写入 |
 | 2 定工作目录 | `work_dir` 不存在或为空 → 全新检出；没给 → 记录里的原路径；目录内容相对集成线有未提交改动 → 409（显式 `reset` 才覆盖；集成线上有而目录里缺的文件不算改动）；同目录已有活动 run → 409；永不碰用户 `.git` | `_assert_workdir_free`；私有仓重建后 `root_matches_line(missing_ok=True)` 以临时索引比对，拒绝时连树目录一起清掉 |
 | 3 铸新身份 | `uuid4().hex[:12]`；`labels` 并入 `parent_state_id`（归档 sha256）、`restore_paths`（原值，诊断用）、`parent_run_id`、`origin: restored`；成员会话 id 已在本库 → 409 | `_assert_sessions_free`（动盘之前）；`_import` 经 `import_ledger_slice(labels=…)` 落账 |
 | 4 重定位并物化 | 私有仓 `init --bare` → 配置同 `repository._init_bare_repo`（`core.hooksPath` 空、`core.autocrlf false`、`info/attributes`、`HEAD` 指集成线）→ `bundle verify` → `fetch <bundle> refs/*:refs/*`；本步的私有仓操作失败（`WorkspaceRepositoryError`、git 子进程失败）一律按"归档不可用"拒绝（`RestoreIncompatibleError`）并回滚；`tree-config.json`（`root_dir` 改写）、`oplog.json` 落树目录；`read-tree -u --reset` 出根检出；`program/`、`definition/`、`agents/`、`global_skills/` 到 run 根；`user_prompt.md` 到 `<work_dir>/.workflow/<新 run_id>/`；`status.json` 按 §7 处理；与新 `user_prompt.md` 一并提交到集成线；活动作用域 `git worktree add <路径> <分支>` 后 `read-tree -u --reset <wip>` + `reset`（WIP 留作未提交改动） | `_plan`（§5.1 八处的旧 → 新映射）；`_materialize_files`；仓操作 `WorkspaceRepository.init_from_bundle` / `checkout_root` / `commit_root_files` / `rebuild_worktrees`（git 子进程只在这里） |
-| 5 写记录并恢复运行时 | `BEGIN IMMEDIATE` 单事务写 8 张表并改键（§5；驱动快照先经工厂的 `rebase_snapshot` 钩子改写，非终态落 `paused`）；`recover_run` 重建驱动、登记成员列表、停在暂停态 | `RunStore.import_ledger_slice`（B1）；`RunCoordinator.recover_run` → `_RecoveryService.recover_run`（与 boot 恢复同一实现，"boot 恢复单路径"不破） |
+| 5 写记录并恢复运行时 | `BEGIN IMMEDIATE` 单事务写 8 张表并改键（§5；驱动快照先经工厂的 `rebase_snapshot` 钩子改写，非终态落 `paused`）；`recover_run` 重建驱动、登记成员列表、停在暂停态 | `RunStore.import_ledger_slice`（B1）；`RunCoordinator.recover_run` → `_RecoveryService.recover_run`（与 boot 恢复同一实现，"boot 恢复单路径"不破）；重建失败（本机没有该格式的驱动工厂等，`RuntimeError`）由恢复服务包成 `RestoreIncompatibleError`（端点 422）并回滚本次写入 |
 
 journal 条目先于任何落盘（步 4 的私有仓重建起）：此后任何一步失败（含脏目录 409）都回滚本次写入（记录行、run 根、树目录、提示目录），工作目录本身不删；重试按 `<runs_root>/.restore-journal.jsonl`（每行 `{archive_sha256, new_run_id, run_root, work_dir, at}`）清理 run 已不在记录库的死尝试，成功的尝试留作审计。
 
@@ -107,7 +107,7 @@ graph 重建驱动时会发布 `.workflow/status.json`，三键任一存在且�
 - 步 1 失败后 `<runs_root>/.restore-staging/` 空目录留在盘上（每次尝试的子目录已删）；tar 解包没有总量上限（`definition/` 的 64 MiB 上限只在导出侧）。
 - 回滚经 `delete_run` 删记录行，`sqlite_sequence` 会多 1–2 行（自增主键的计数器不回退），不是残留数据。
 - A 侧 `work_dir` 含软链时（macOS `/var` → `/private/var`）：映射键取自归档里的原值字符串（`runs.work_dir` 原值、`scopes.workspace_ref` 里的旧树目录前缀），不在 B 侧解析，A 侧的软链形态不影响匹配；目标路径一律取 B 侧 `resolve()` 后的值。跨 OS 恢复时 A 侧路径本来就不同，这只影响 `labels.restore_paths` 的诊断值。
-- 恢复出的运行时停在暂停轮；若首轮维护 decide 失败（例如定义文件在归档外被改），`restore()` 仍正常返回，run 已由 run 任务按既有路径落 `failed`——这是运行时的既有语义，不是恢复步的失败。
+- 恢复出的运行时停在暂停轮；若首轮维护 decide 失败（例如定义文件在归档外被改），`restore()` 仍正常返回，run 已由 run 任务按既有路径落 `failed`——这是运行时的既有语义，不是恢复步的失败。端点的 201 回执因此附 `status`（恢复后 `runs.status` 的当前值），调用方不必再查一次就能看到 `failed`。
 
 ## 8. 实验结论（B0 spike）
 
@@ -139,3 +139,8 @@ graph 重建驱动时会发布 `.workflow/status.json`，三键任一存在且�
 ## 10. 安全与边界
 
 恢复端点只接受回环请求；`source` 是本机路径；tar 条目拒绝 `..`、绝对路径与一切非普通文件（软链、硬链、设备等），清单 `files[].path` 另有相同的 Schema pattern 且路径唯一；`sessions.config_json` 的 `env_overrides`、`hooks` 不进归档；`.workflow-controller-inner-git/config` 含令牌形态时写进 `manifest.warnings`；环境差异（runner 版本、工具链、全局 skills）不在核对范围。
+
+端点与命令（B4，Experimental）：
+
+- `POST /api/v1/runs/restore`（`api/http/routes/runs_routes.py`）body `{source, work_dir?: {path, reset?}}`。处理顺序：回环检查（`request.client.host` 经 `ipaddress` 判定：127.0.0.0/8、`::1` 与 IPv4-mapped 形态放行；主机名与解析不了的值一律 403，`request.client` 缺失也 403）→ body 校验（`source` 须为非空绝对路径字符串——它由 daemon 而不是客户端解释；`work_dir` 须为对象，`path` 字符串、`reset` 布尔；不符 422）→ `RunAPI.restore_run`（`api/run_api.py`）→ 201 回执 `{run_id, parent_run_id, work_dir, warnings[], status}`。恢复在请求内同步完成（有限步、秒级；B3 的服务内部已把阻塞段与校验的 CPU 段放到线程），不入导出那样的异步任务表，也不是 202 + 轮询。错误映射：`RestoreIncompatibleError`（含 source 下找不到 `state.tar.gz`，以及步 5 驱动无法重建——本机没有该格式的驱动工厂、无快照可恢复、工厂 `restore` 失败，服务层把协调器的 `RuntimeError` 包进来并回滚）→ 422；`RestoreConflictError` / `RestoreWorkdirError` → 409；显式 `work_dir` 落进 run 数据根 → 422（与 `POST /runs` 同规则：`delete_run` 会连 run 根一起删）。错误体一律 `{"detail": "…"}`。
+- `workflow-controller restore <目录> [--work-dir <dir>] [--reset] [--url http://127.0.0.1:<port>]`（`__main__.py`）：对运行中 daemon 上述端点的薄 HTTP 客户端——恢复必须写进运行中 daemon 的记录并由它登记运行时，命令不开第二个写记录的进程。只用标准库 `urllib`（不走代理：环境里的 `http_proxy` 会让请求绕道代理，连不上或请求行被改写，回环端点不需要代理）；默认地址 `http://127.0.0.1:18600` 取 `serve` 的默认端口（`DEFAULT_HTTP_API_PORT`）；相对路径在客户端一侧解析成绝对路径。stdout 恰好一行 JSON：成功 = 201 体，失败 = `{"error": {"status": <HTTP 状态码，连不上为 null>, "detail": "…"}}`；stderr 人类可读。退出码：0 成功 / 1 连不上 daemon / 2 用法错误 / 3 daemon 以其他状态拒绝（403、404、5xx）/ 4 不兼容（422）/ 5 冲突（409）。CLI 导入链不加载 `api.http`（`tests/architecture/test_kernel_cli_web_isolation.py`）。

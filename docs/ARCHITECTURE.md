@@ -78,7 +78,7 @@ async def boot(
 - `app.py`：内核独立应用的组合根。`create_app()` 返回的 FastAPI 应用在 lifespan 里调用 `boot()`、设置 `app.state.api`、挂载插件路由。退出时关停 orchestrator，关停超时为 120 秒。启动输入由 `load_boot_context()` 统一解析。配置读取启动目录的 `workflow-controller-config.yaml`，`--settings-dir`、`--hook-port`、`--log-level` 经环境变量传入。
 - `mounting.py`：路由域表 `KERNEL_DOMAIN_ROUTES` 是 URL 前缀、Swagger tag 与挂载顺序的单一来源；`register_kernel_routes(app)` 按表挂载 8 个路由域，`register_plugin_routers(app, api)` 经 `CoreAPI.plugin` 枚举已装载插件并挂载其 router，同时安装运行期注册回调 `app.state.register_runtime_plugin_router`（内核应用没有 catch-all，直接追加；控制台换成前插到 catch-all 之前的版本）。入口层不触碰 orchestrator，也不把它放上 `app.state`。
 - `routes/`：`sessions`、`runs`、`auth`、`config`、`plugins`、`overview`、`sse`、`watchdog` 八个路由模块与共用的 `common.py`。路由处理器只通过 `app.state.api` 访问内核；`ConfigSectionProvider` 协议让宿主在装配期注入领域配置段（`GET/PUT /config` 与 SSE `config_update` 共用），内核独立应用没有领域段。
-- `serve.py`：`workflow-controller serve` 的执行体，用 uvicorn 以工厂方式启动内核应用，不启动 Vite 与 Insight；默认绑定 `127.0.0.1:18600`，无鉴权。
+- `serve.py`：`workflow-controller serve` 的执行体，用 uvicorn 以工厂方式启动内核应用，不启动 Vite 与 Insight；默认绑定 `127.0.0.1:18600`（`DEFAULT_HTTP_API_PORT`，与 `restore` 客户端的默认地址同源），无鉴权。
 - 约定清单：`packages/kernel/kernel_tests/contract/manifest.yaml` 登记内核面的全部端点（stable / experimental / internal 三分类）、SSE 事件名、告警词表与事件 payload 字段，约定测试要求内核应用的正式路由面与清单完全一致；人读文档 `docs/api-contract.md` 由清单生成。
 
 路由处理器只通过 CoreAPI 访问内核，不读取 orchestrator。自有 API 统一挂 `/api/v1` 正式路径（旧 `/api` 兼容别名已删除）；Insight 反代路径与插件贡献路由不参与前缀切换。
@@ -549,7 +549,7 @@ class RunRecord:
   （恢复侧校验，导出侧不校验）。
 - **状态恢复**：`RunCoordinator.restore_run(source, {work_dir, reset})` 把一份 `state.tar.gz`
   （运行包目录或归档文件本身）在目标实例恢复为**暂停态的新 run**（设计稿 §8.3 五步；装配住
-  `core/run_restore.py` 的 `RunRestoreService`，端点与 CLI 另卡接线）。步 1 校验（清单过
+  `core/run_restore.py` 的 `RunRestoreService`，HTTP 端点与 CLI 子命令都调它，见本条末尾）。步 1 校验（清单过
   Schema、逐文件 sha256、tar 条目只允许相对路径的普通文件、复合 `format_version` 三段相等
   且 graph 段对本机工厂声明的 `snapshot_schema_version`、快照 `yaml_path` 须为绝对路径、
   bundle 在一次性空仓里真取一遍——`git bundle verify` 只核包头）不符抛
@@ -569,6 +569,25 @@ class RunRecord:
   也不出现 git 子进程。journal 条目先于任何落盘；此后失败即回滚（记录行、run 根、树目录、
   提示目录），工作目录本身不删；`<runs_root>/.restore-journal.jsonl` 以归档 sha256 记每次
   尝试，重试先清理上次失败留下的目录。
+  **恢复入口**（Experimental）：`POST /api/v1/runs/restore`（`runs_routes.py`）body
+  `{"source": "<本机运行包目录或 state.tar.gz 的绝对路径>", "work_dir": {"path": …, "reset": false}}`，
+  处理顺序为回环检查（`request.client.host` 经 `ipaddress` 判定：127.0.0.0/8、`::1` 与 IPv4-mapped
+  形态放行；主机名与解析不了的值一律 403，`request.client` 缺失也 403）→
+  body 校验（422）→ `RunAPI.restore_run`（`api/run_api.py`：显式 `work_dir` 不得落进 run 数据根；
+  core 的 `RestoreIncompatibleError` 译成 `RunApiRestoreIncompatibleError`，`RestoreConflictError` /
+  `RestoreWorkdirError` 译成 `RunApiRestoreConflictError`）→ 201 回执
+  `{run_id, parent_run_id, work_dir, warnings[], status}`。路由把 `RunApiRestoreIncompatibleError`
+  （及其他 `ValueError`）映成 422，`RunApiRestoreConflictError` 映成 409；步 5 的驱动重建失败（本机
+  没有该格式的驱动工厂、快照无法恢复）由恢复服务包成 `RestoreIncompatibleError`（同样 422）并回滚。
+  恢复在请求内同步完成（有限步、秒级；服务内部已把阻塞段与校验的 CPU 段放到线程），不入异步任务表；
+  `status` 是恢复后 run 的当前状态——首轮维护 decide 失败时 run 已落 `failed` 而恢复五步本身仍算完成，
+  调用方据回执一眼可见。`workflow-controller restore <目录> [--work-dir <dir>] [--reset]
+  [--url http://127.0.0.1:<port>]` 是对该端点的薄 HTTP 客户端（`__main__.py`，标准库 `urllib`，
+  不走代理——环境里的 `http_proxy` 会让请求绕道代理；默认地址取 `serve` 的默认端口 `DEFAULT_HTTP_API_PORT`，
+  相对路径在客户端一侧解析成绝对路径）：不开第二个写记录的进程，CLI 导入链不加载 `api.http`；
+  stdout 恰好一行 JSON（成功 = 201 体，
+  失败 = `{"error": {"status", "detail"}}`），退出码 0 成功 / 1 连不上 daemon / 2 用法 / 3 其他拒绝
+  （403、404、5xx）/ 4 不兼容（422）/ 5 冲突（409），详见 HEADLESS.md。
 - **与 Graph Runner 的关系**：graph 插件的 `graph_id` 维持插件级身份不动；runs 是宿主级
   公共记账（多解释器共享同一账面，消费者按 run_id 聚合）。目标形态是 graph 并入 run
   （graph_id 降级为 run 上的 label），见下文[两层协调器章程](#两层协调器章程目标架构)。

@@ -549,7 +549,7 @@ class _RecoveryService:
 
         记录为暂停态时拉起的运行时停在暂停轮、只应答控制与驱动操作，不推进节点；
         ``spawn=False`` 只重建驱动实例。无法重建时抛 ``RuntimeError``，落账方式由调用方
-        决定（boot 恢复标 failed；恢复服务回滚本次导入）。
+        决定（boot 恢复标 failed；恢复服务回滚本次导入并按 ``RestoreIncompatibleError`` 拒绝）。
         """
         factory = self._factories.get(run.format)
         if factory is None:

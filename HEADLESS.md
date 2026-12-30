@@ -214,6 +214,32 @@ curl -s -X POST http://127.0.0.1:18600/api/v1/runs \
 3. 需要连续历史时，使用 `GET /api/v1/runs/{run_id}/events`。首次省略 `cursor`，之后传入响应中的 `next_cursor`，续读至返回的事件数少于响应中的 `limit`。将游标当成不透明字符串，在处理完一页后保存它。
 4. 断线或切换客户端时重开 SSE，收到首条 `session_update` 后从已保存的游标补读，并刷新 Run 状态。需要连续历史时定期按游标查询，实时通知可用于提前触发续读。关闭客户端连接后，Run 继续由 Axcor 管理。
 
+### 恢复运行包：`workflow-controller restore`
+
+把带 `state.tar.gz` 的运行包目录恢复为**运行中 daemon** 里的暂停态新 run（**Experimental**，不承诺兼容；归档内容与恢复五步见 [docs/specs/run-state-archive-restore.md](docs/specs/run-state-archive-restore.md)）。命令只是对 `POST /api/v1/runs/restore` 的薄客户端：不开第二个写记录的进程，相对路径在客户端一侧解析成绝对路径后再发给 daemon。
+
+```bash
+# daemon 已在 127.0.0.1:18600 运行时，--url 可省略
+workflow-controller restore /abs/path/to/bundle --work-dir /abs/path/to/work
+workflow-controller restore ./bundle --work-dir ./work --reset --url http://127.0.0.1:18700
+
+# 等价的 curl：source 须为绝对路径；端点只接受本机回环请求
+curl -s -X POST http://127.0.0.1:18600/api/v1/runs/restore \
+  -H 'Content-Type: application/json' \
+  -d '{"source": "/abs/path/to/bundle", "work_dir": {"path": "/abs/path/to/work", "reset": false}}'
+```
+
+成功时 stdout 恰好一行 JSON，即 daemon 的 201 应答体：`{"run_id": "…", "parent_run_id": "…", "work_dir": "…", "warnings": ["environment_unverified"], "status": "paused"}`。`status` 是恢复后 run 的当前状态；若为 `failed`，说明运行时在首轮维护决策就失败（例如定义文件在归档之外被改过），恢复本身已完成。失败时 stdout 同样是一行（用法错误退出 2 时 stdout 为空）：`{"error": {"status": <HTTP 状态码，连不上为 null>, "detail": "…"}}`，人类可读说明写 stderr。续跑、回滚仍走既有端点（`/resume`、`/driver/op`）。
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 1 | 连不上 daemon（未启动、端口不对或超时） |
+| 2 | 用法错误（目录不存在、`--url` 不是 `http://` / `https://`） |
+| 3 | daemon 以其他状态拒绝：403 请求来源不是回环、404、5xx 等 |
+| 4 | 422：归档与本 controller 不兼容、已损坏，目录里没有 `state.tar.gz`，或本机没有该格式的驱动（无法重建运行时） |
+| 5 | 409：成员会话已在库（同一份归档只能恢复一次）、工作目录有未提交改动（加 `--reset` 覆盖）或被活动 run 占用 |
+
 ## 注意事项
 
 - **headless 模式下 reviewer 自动设为 `auto`**：reviewer 自动执行，不需要手动交互

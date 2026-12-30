@@ -35,8 +35,10 @@ from workflow_controller.core.run_export import (
     RunExportRefusedError,
     export_refusal_reason,
 )
+from workflow_controller.core.run_restore import RestoreIncompatibleError, RestoreWorkdirError
 from workflow_controller.core.runs import (
     MemberResumeDeniedError,
+    RestoreConflictError,
     RunNotFoundError,
     SessionNotInRunError,
 )
@@ -71,6 +73,14 @@ class RunApiExportFailedError(RuntimeError):
 
 class RunApiExportRefusedError(ValueError):
     """导出形态拒绝（隐式 run / pending 无事实；路由层经同步拒绝门提前 409）。"""
+
+
+class RunApiRestoreIncompatibleError(ValueError):
+    """归档与本 controller 不兼容、已损坏或没有 state.tar.gz（路由层 422；零写入）。"""
+
+
+class RunApiRestoreConflictError(RuntimeError):
+    """恢复冲突：成员会话已在本库、工作目录有未提交改动或被活动 run 占用（路由层 409）。"""
 
 
 # 兼容别名：N818 改名前的公共异常名，存量 import/except 仍依赖；
@@ -312,6 +322,30 @@ class RunAPI:
             raise RunApiExportRefusedError(str(e)) from e
         except RunExportFailedError as e:
             raise RunApiExportFailedError(str(e)) from e
+
+    async def restore_run(
+        self, source: Path | str, *, work_dir: str | None = None, reset: bool = False
+    ) -> dict[str, Any]:
+        """把状态归档（运行包目录或 state.tar.gz 本身）恢复为暂停态的新 run，返回回执。
+
+        回执在 ``RestoreResult`` 之上附恢复后的 ``status``：首轮维护 decide 失败时 run 已落
+        ``failed``，而恢复五步本身仍算完成，调用方据 status 一眼可见。
+        """
+        self._check_work_dir_outside_runs_root(work_dir)
+        try:
+            result = await self._coord.restore_run(Path(source), work_dir=work_dir, reset=reset)
+        except RestoreIncompatibleError as e:
+            raise RunApiRestoreIncompatibleError(str(e)) from e
+        except (RestoreConflictError, RestoreWorkdirError) as e:
+            raise RunApiRestoreConflictError(str(e)) from e
+        run = await self.get_run(result.run_id)
+        return {
+            "run_id": result.run_id,
+            "parent_run_id": result.parent_run_id,
+            "work_dir": result.work_dir,
+            "warnings": list(result.warnings),
+            "status": run.status,
+        }
 
     async def pause_session(self, run_id: str, session_id: str) -> None:
         """成员级暂停（记账用户档）。"""

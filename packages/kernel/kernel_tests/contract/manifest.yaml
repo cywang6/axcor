@@ -75,6 +75,10 @@ routes:
     - [GET, "/api/v1/events/stream", []]
 
   experimental:
+    # restore：403 = 来源不是本机回环（路由内校验 request.client.host）；409 = 成员会话已在本库 / 工作目录
+    # 有未提交改动或被活动 run 占用；422 = 归档不兼容 / 损坏 / 没有 state.tar.gz / 本机没有该格式的驱动，
+    # 或 body 校验不过（source 须为非空绝对路径，work_dir 须为对象：path 字符串、reset 布尔）。成功 201
+    - [POST, "/api/v1/runs/restore", [403, 409, 422]]
     - [GET, "/api/v1/sessions/{session_id}/subagent-hint", []]
     - [POST, "/api/v1/sessions/{session_id}/subagent-hint", []]
     - [DELETE, "/api/v1/sessions/{session_id}/subagent-hint/{subagent_type}", []]
