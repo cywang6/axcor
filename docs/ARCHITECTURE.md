@@ -510,8 +510,8 @@ class RunRecord:
   / `stop(run_id)`），Plugin 子类可选覆写 `get_format_interpreters()` 登记
   `{format: 解释器}`；core 经 SDK 协议查注册表，不 import 具体插件（依赖门禁）。
   未登记格式 start_run 明确报错（格式是开放集合，定制格式的解释器走同一接口注册）。
-- **公共 API**：`POST /api/v1/runs`（201 + run_id）、`GET /api/v1/runs/{id}`（状态 +
-  sessions[]）、`GET /api/v1/runs/{id}/state`（过程详情：run 记录 + 成员表 + 进程表 + 运行
+- **公共 API**：`POST /api/v1/runs`（201 + run_id）、`GET /api/v1/runs/{id}`（状态 + `labels` +
+  sessions[]；`labels` 原样透出 `runs` 表的 `labels` 列，恢复出的 run 据此可见血统）、`GET /api/v1/runs/{id}/state`（过程详情：run 记录 + 成员表 + 进程表 + 运行
   指标 + 驱动投影透传——节点状态与依赖表由驱动 `projection()` 给出，不落盘——加 run 数据根
   绝对路径 root；run 不存在 404）、
   `POST /api/v1/runs/{id}/stop`（202 已受理；经解释器 stop 停名下节点，
@@ -677,7 +677,7 @@ class RunRecord:
 
 **回滚**：三类节点回滚链都是异步 op（`rollback_node`、`rollback_nodes`；应答通道只登记并返回 operation_id）——未合并 = 废弃目标作用域及后代、在当前集成头重建；已合并 = `RetractIntegrationLine` 回退集成线 + 保留者换序重放 + root epoch+1（基线仍是回退后集成线祖先的活动写者不重跑、集成时按谱系放行）；批量 = 单 operation 整体推进。链在 Run 暂停期照常推进并完成，失败时 Run 保持暂停；运行中受理即推进，重置节点活动时结束在跑的 bash 进程。`reload_definition` 只在暂停态受理，重读工作流定义并保留节点状态与产物；工作区树建立后配置随树固定，改动了工作区配置的重载被拒绝。回执字段（实际重置集、逐目标还原方式等）供外部控制方核对。
 
-**接口面**：CoreAPI（`api/run_api.py`）提供作用域 / 检查点 / 操作查询、回滚受理与定义重载方法；内核 HTTP 已有 `POST /api/v1/runs/{id}/driver/op` 与 `GET /api/v1/runs/{id}/events`，专用路由由控制台发行包装配。run 键事件（`node_history`、`nodes_rollback`、`definition_reloaded` 与工作区故障事件）写入 `run_events`，不进 session 事件总线。
+**接口面**：CoreAPI（`api/run_api.py`）提供作用域 / 检查点 / 操作查询、回滚受理与定义重载方法；内核 HTTP 上回滚与定义重载走 `POST /api/v1/runs/{id}/driver/op`，作用域与操作查询走 `GET /api/v1/runs/{id}/scopes` 与 `GET /api/v1/runs/{id}/operations/{operation_id}`（接到上述方法；检查点查询仍只有 SDK 通道），事件走 `GET /api/v1/runs/{id}/events`。run 键事件（`node_history`、`nodes_rollback`、`definition_reloaded` 与工作区故障事件）写入 `run_events`，不进 session 事件总线。
 
 **边界**：只到节点级——子代理级回滚、派发屏障、独立对话的工作区模式不在本仓，独立对话的快照与对话恢复继续由 `agent_traceback` 插件提供。隔离是协作式保证，不是安全沙箱。
 

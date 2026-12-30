@@ -30,7 +30,7 @@ import workflow_controller.api.http.routes as kernel_route_modules
 from workflow_controller.api.auth_api import AuthAPI, ProviderInUseError, ProviderListChangedError
 from workflow_controller.api.http.app import create_app
 from workflow_controller.api.http.mounting import KERNEL_OPENAPI_TAGS
-from workflow_controller.api.run_api import RunApiNotFoundError
+from workflow_controller.api.run_api import RunApiInvalidStateError, RunApiNotFoundError
 from workflow_controller.api.session_api import WorkflowSessionOperationError
 
 from .manifest import kernel_routes, routes_by_class
@@ -101,6 +101,8 @@ def _fake_core_api() -> SimpleNamespace:
         stop=AsyncMock(return_value=run_record),
         steer=AsyncMock(return_value=None),
         request_driver_op=AsyncMock(return_value={}),
+        list_run_scopes=AsyncMock(return_value=[]),
+        get_run_operation=AsyncMock(return_value={}),
         export_run=AsyncMock(return_value={}),
         export_refusal_reason=MagicMock(return_value=None),
         fetch_events=AsyncMock(return_value=([], "6", 50)),
@@ -205,6 +207,27 @@ _STATUS_CASES: dict[
         "/api/v1/runs/r0/state",
         None,
         _reject("run", "state", RunApiNotFoundError("r0")),
+    ),
+    # B6：作用域与操作查询
+    ("GET", "/api/v1/runs/{run_id}/scopes", 404): (
+        "/api/v1/runs/r0/scopes",
+        None,
+        _reject("run", "list_run_scopes", RunApiNotFoundError("r0")),
+    ),
+    ("GET", "/api/v1/runs/{run_id}/operations/{operation_id}", 404): (
+        "/api/v1/runs/r0/operations/op-1",
+        None,
+        _reject("run", "get_run_operation", RunApiNotFoundError("r0")),
+    ),
+    ("GET", "/api/v1/runs/{run_id}/operations/{operation_id}", 409): (
+        "/api/v1/runs/r1/operations/op-1",
+        None,
+        _reject("run", "get_run_operation", RunApiInvalidStateError("run r1 无可用驱动运行时")),
+    ),
+    ("GET", "/api/v1/runs/{run_id}/operations/{operation_id}", 503): (
+        "/api/v1/runs/r1/operations/op-1",
+        None,
+        _reject("run", "get_run_operation", RuntimeError("driver down")),
     ),
     ("GET", "/api/v1/runs/{run_id}/events", 404): (
         "/api/v1/runs/r0/events",

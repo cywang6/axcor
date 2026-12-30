@@ -717,6 +717,13 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 
 外部控制器通过 `POST /api/v1/runs/{id}/driver/op` 提交回滚和查询操作。候选需要替换节点时，给同一入口传 `op: reload_definition`，在 `args` 中传 `rollback_operation_id` 和可选的 `program_path`。内核经 CoreAPI 冻结定义并在驱动侧校验回执。请求字段无效返回 422，Run 不存在返回 404，驱动拒绝返回 503。事件从 `GET /api/v1/runs/{id}/events` 包读取。该路由仅在 `args` 携带 `rollback_operation_id` 时才进入 `RunAPI.reload_run_definition`：无回执的定义重载没有 HTTP 通道，须经 Python SDK 调 `RunAPI`（§14.2）。
 
+查询走专用 GET 路由（`runs_routes.py`，接到 §14.2 的 `RunAPI` 方法）：
+
+- `GET /api/v1/runs/{id}/scopes` → `list_run_scopes`：`{"scopes": [作用域记录行…]}`（`scope_record_to_dict`：`scope_id`、`parent_scope_id`、`scope_kind`、`owner_ref`——graph 的节点作用域即节点 id、`workspace_ref`、`workspace_path`、`scope_base_commit`、`integration_base_commit`、`scope_epoch`、`root_epoch`、`gate_state`、`state`、`created_at`；根起深度优先）。run 不在账 404；未开启隔离或 run 已无运行时为 `[]`。回滚要带的 `expected_epoch` 是目标节点所在作用域行的 `scope_epoch`，`expected_root_epoch` 是 `scope_kind == "root"` 行的 `root_epoch`。**已废弃的行留在表里**（`state == "discarded"`：重试前废弃的旧工作区，代次已 +1），节点重试后同一 `owner_ref` 有两行——取 `state != "discarded"` 的那行（X1 实测：恢复出的 run 续跑后 `cp1-hold-w10` 为 `discarded`/代次 2，`cp1-hold-w12` 为 `released`/代次 1，驱动核验的是后者）。
+- `GET /api/v1/runs/{id}/operations/{operation_id}` → `get_run_operation`：操作记录原样（字段见上）。run 或操作不在账 404；run 已无驱动运行时 409；驱动侧其他异常（应答通道回退）503。
+
+检查点查询（`list_run_checkpoints`）仍只有 SDK 通道。
+
 ### 14.4 run 平面事件
 
 以下事件写入 run 键事件表（`run_events`），经 `GET /api/v1/runs/{id}/events` 读取，不进 session 事件总线：

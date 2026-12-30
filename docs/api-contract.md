@@ -5,7 +5,7 @@
 
 > 控制台发行包自有的领域端点（如 Context Bay）由该仓另行登记，不在本清单内。
 
-## Stable API — 已承担兼容责任；只允许向后兼容地增加端点、字段与事件类型（61 条）
+## Stable API — 已承担兼容责任；只允许向后兼容地增加端点、字段与事件类型（63 条）
 
 | 方法 | 路径 | 登记状态码 |
 |---|---|---|
@@ -13,12 +13,14 @@
 | GET | `/api/v1/runs` | — |
 | GET | `/api/v1/runs/{run_id}` | 404 |
 | GET | `/api/v1/runs/{run_id}/state` | 404 |
+| GET | `/api/v1/runs/{run_id}/scopes` | 404 |
 | POST | `/api/v1/runs/{run_id}/pause` | 202, 404, 409 |
 | POST | `/api/v1/runs/{run_id}/resume` | 202, 404, 409, 422 |
 | POST | `/api/v1/runs/{run_id}/stop` | 202, 404, 409 |
 | POST | `/api/v1/runs/{run_id}/restart` | 202 |
 | POST | `/api/v1/runs/{run_id}/steer` | 202 |
 | POST | `/api/v1/runs/{run_id}/driver/op` | 404, 422, 503 |
+| GET | `/api/v1/runs/{run_id}/operations/{operation_id}` | 404, 409, 503 |
 | POST | `/api/v1/runs/{run_id}/export` | 404, 409, 422 |
 | GET | `/api/v1/runs/{run_id}/export/{task_id}` | 404 |
 | POST | `/api/v1/runs/{run_id}/export/{task_id}/cancel` | 404 |

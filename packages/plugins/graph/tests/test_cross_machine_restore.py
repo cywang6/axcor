@@ -19,7 +19,9 @@ A 有夹具、`HOME` 里有一个本工作流用不到的全局 skill、工作�
 `with_state` 导出 → 下载 zip → 落到 B 解压 → `workflow-controller restore` 子进程 → B 断言暂停态、`/state`
 一致、`definition/` 物化、WIP 留作未提交改动 → SIGKILL B 的 daemon 同参数重启仍是暂停态 → 续跑到底，
 `$SKILLS` 落在 B 的 run 根 → 同一包再恢复一次 → HTTP 回滚 → 改设计 → 续跑，`dist/` 与 X0 原地回滚基线
-逐文件相同 → 篡改（归档打不开、逐文件 sha256 不符）/ 版本 / 脏目录负例零写入。进程内版本见 B3、B5。
+逐文件相同 → 篡改（归档打不开、逐文件 sha256 不符）/ 版本 / 脏目录负例零写入。血统（`labels`）与回滚要带的
+作用域代次经 `GET /runs/{id}`、`GET /runs/{id}/scopes` 取，操作状态经 `GET /runs/{id}/operations/{id}`；
+B 本机记录库的直读只作交叉核对。进程内版本见 B3、B5。
 """
 
 from __future__ import annotations
@@ -64,9 +66,12 @@ if TYPE_CHECKING:
 
 _OP_ID = "cp1-regenerate"
 _WIP_NOTE = "# WIP\n\nA 机评审者在 cp1-hold 的作用域工作区里留下的未提交笔记。\n"
-# HTTP 面不暴露 scopes 与 labels：操作员与这里一样读 B 本机 daemon 的记录库（只读连接）
+# 操作员的事实来源是 HTTP 面（labels 走 GET /runs/{id}，作用域行走 GET /runs/{id}/scopes）；记录库直读只作交叉核对
 _BLOB_SQL = "SELECT blob FROM run_driver_state WHERE run_id = ?"
-_ROOT_SQL = "SELECT root_epoch FROM scopes WHERE scope_id = ?"
+_SCOPES_SQL = (
+    "SELECT scope_id, owner_ref, scope_epoch, root_epoch FROM scopes"
+    " WHERE root_scope_id = ? ORDER BY scope_id"
+)
 
 
 # ── 两台"机器" ─────────────────────────────────────────────────
@@ -232,37 +237,59 @@ async def _line_log(work_dir: Path, run_id: str) -> list[str]:
 
 
 def _ledger(machine: _Machine, run_id: str) -> dict[str, Any]:
-    """B 本机记录库里这次恢复的事实：labels、program_ref、驱动快照的 yaml_path、各节点作用域代次、根代次。"""
-    [run] = _rows(
+    """这次恢复在 B 上的事实，操作员只经 HTTP 面取：GET /runs/{id} 的 run 行（labels 原样）与 /scopes 的作用域行
+    （各节点作用域的 scope_epoch、根作用域的 root_epoch）、program_ref；驱动快照的 yaml_path 仍读记录库。
+    同项直读 B 本机记录库交叉核对：run 行三键与 runs 表一致，作用域行与 scopes 表逐行一致，HTTP 代次与快照里
+    各节点映射的代次（驱动核验 expected_epoch 的依据）一致。"""
+    run = b5._run_view(machine.client, run_id)
+    scopes = b5._get(machine.client, f"/api/v1/runs/{run_id}/scopes")["scopes"]
+    [row] = _rows(
         machine.db_path,
         "SELECT work_dir, program_ref, labels FROM runs WHERE run_id = ?",
         (run_id,),
     )
-    labels = json.loads(run["labels"])
+    assert (run["work_dir"], run["program_ref"], run["labels"]) == (
+        row["work_dir"],
+        row["program_ref"],
+        json.loads(row["labels"]),
+    )
+    assert {s["scope_id"]: (s["owner_ref"], s["scope_epoch"], s["root_epoch"]) for s in scopes} == {
+        r["scope_id"]: (r["owner_ref"], r["scope_epoch"], r["root_epoch"])
+        for r in _rows(machine.db_path, _SCOPES_SQL, (f"{run_id}-root",))
+    }
+    # 废弃的作用域行（state == "discarded"：重试前的旧工作区）留在表里且代次已 +1，不是驱动映射所指的当前作用域
+    epochs = {
+        s["owner_ref"]: s["scope_epoch"]
+        for s in scopes
+        if s["scope_kind"] != "root" and s["state"] != "discarded"
+    }
     [blob] = _rows(machine.db_path, _BLOB_SQL, (run_id,))
     snapshot = json.loads(blob["blob"])
-    [root] = _rows(machine.db_path, _ROOT_SQL, (f"{run_id}-root",))
+    mapped = {
+        n: info["workspace_scope_epoch"]
+        for n, info in snapshot["state"]["nodes"].items()
+        if info.get("workspace_scope_id")
+    }
+    assert {n: epochs[n] for n in mapped} == mapped
     return {
         "work_dir": run["work_dir"],
         "program_ref": run["program_ref"],
-        "labels": labels,
-        "restore_paths": json.loads(labels["restore_paths"]),
+        "labels": run["labels"],
+        "restore_paths": json.loads(run["labels"]["restore_paths"]),
         "yaml_path": snapshot["yaml_path"],
-        "scope_epochs": {
-            n: info["workspace_scope_epoch"] for n, info in snapshot["state"]["nodes"].items()
-        },
-        "root_epoch": root["root_epoch"],
+        "scope_epochs": epochs,
+        "root_epoch": next(s["root_epoch"] for s in scopes if s["scope_kind"] == "root"),
     }
 
 
 async def _rollback_over_http(machine: _Machine, run_id: str) -> dict[str, Any]:
     """暂停态经 HTTP 面回滚 [cp1-hold, gen-branches]：expected_epoch 取各节点作用域的当前代次、
-    expected_root_epoch 取根作用域的（B 本机记录库）；等到终相返回 (回执视图, 回滚前的根代次)。"""
+    expected_root_epoch 取根作用域的（均经 GET /scopes）；操作状态经 GET /runs/{id}/operations/{op_id}
+    等到终相，返回 (回执视图, 回滚前的根代次)。"""
     facts = _ledger(machine, run_id)
-    op_path = f"/api/v1/runs/{run_id}/driver/op"
-    accepted = b5._post(
+    op_id = b5._post(
         machine.client,
-        op_path,
+        f"/api/v1/runs/{run_id}/driver/op",
         {
             "op": "rollback_nodes",
             "args": {
@@ -274,20 +301,14 @@ async def _rollback_over_http(machine: _Machine, run_id: str) -> dict[str, Any]:
                 "expected_root_epoch": facts["root_epoch"],
             },
         },
-    )
+    )["operation_id"]
     views: list[dict[str, Any]] = []
 
     def finished() -> bool:
-        views.append(
-            b5._post(
-                machine.client,
-                op_path,
-                {"op": "get_operation", "args": {"operation_id": accepted["operation_id"]}},
-            )
-        )
+        views.append(b5._get(machine.client, f"/api/v1/runs/{run_id}/operations/{op_id}"))
         return views[-1]["phase"] in ("succeeded", "failed")
 
-    b5._poll(finished, lambda: f"回滚未到终相：{views[-1] if views else accepted}")
+    b5._poll(finished, lambda: f"回滚未到终相：{views[-1] if views else op_id}")
     return {**views[-1], "root_epoch_before": facts["root_epoch"]}
 
 

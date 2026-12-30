@@ -114,7 +114,7 @@ curl -s -o /tmp/$RUN.zip $A1/api/v1/runs/$RUN/export/$TASK/download
 ```bash
 PY=$PWD/.venv/bin/python; B=~/x1/b; PB=18602; mkdir -p $B/home $B/start $B/settings $B/in $B/data/projects && unzip -q -d $B/in/$RUN-bundle /tmp/$RUN.zip
 (cd $B/start && HOME=$B/home $PY -I -m workflow_controller serve --settings-dir $B/settings --port $PB --hook-port 18766 &)
-B1=http://127.0.0.1:$PB; W=$B/data/projects/op-task; D=$B/start/.workflow-controller/events.db
+B1=http://127.0.0.1:$PB; W=$B/data/projects/op-task
 # 4. 不经 context-bay：CLI 子进程恢复（daemon 的 201 回执打成一行 JSON）→ parent_run_id == $RUN、status paused
 $PY -I -m workflow_controller restore $B/in/$RUN-bundle --work-dir $W --url $B1; NEW=<run_id>; R=$B/start/.workflow-controller/runs/$NEW
 # 5. 断言：/state 与 a-state.json 只差 run_id、路径与 cp1-hold 的 running → stopped
@@ -123,7 +123,7 @@ ls $R/definition $R/agents $R/program                                   # 4 个 
 jq .skills_root $W/env.json; ls $W $W/design                             # A 的路径（历史产物）；CP1 现场，无 op/
 git --git-dir=$W/.workflow-controller/scopes/$NEW/repo.git log --pretty=%s integration/line   # A 的 CP1 提交 + restore 提交
 git -C $W/.workflow-controller/scopes/$NEW/workspaces/cp1-hold-w* status --porcelain      # ?? wip-note.txt
-sqlite3 $D "select labels from runs where run_id='$NEW'"                 # parent_run_id、restore_paths
+curl -s $B1/api/v1/runs/$NEW | jq .run.labels                            # parent_run_id、origin、parent_state_id、restore_paths
 # 9. 崩溃重启：kill -9 B 的 daemon，同参数再起 → curl -s $B1/api/v1/runs/$NEW | jq .run.status 仍是 paused
 # 6. 续跑：放行 → resume → completed；$SKILLS 落在 B 的 run 根
 mkdir -p $W/.workflow/release && touch $W/.workflow/release/cp2 && curl -s -X POST $B1/api/v1/runs/$NEW/resume; echo
@@ -133,11 +133,12 @@ $PY -I -m workflow_controller restore $B/in/$RUN-bundle --work-dir $B/data/proje
 mkdir -p $W2/.workflow/release && touch $W2/.workflow/release/cp2 && curl -s -X POST $B1/api/v1/runs/$SECOND/resume
 curl -s $B1/api/v1/runs/$SECOND/state | jq -c '.driver.nodes[]|select(.id=="gen-branches")|.status'   # passed 后立刻暂停
 curl -s -X POST $B1/api/v1/runs/$SECOND/pause; echo
-# HTTP 面不暴露作用域代次：expected_epoch / expected_root_epoch 从 B 本机记录库取（与 B3/B5 进程内的取法同源）
-R2=$(sqlite3 $D "select root_epoch from scopes where scope_id='$SECOND-root'")
-E() { sqlite3 $D "select json_extract(blob,'$.state.nodes.\"$1\".workspace_scope_epoch') from run_driver_state where run_id='$SECOND'"; }
+# 回滚要带的代次经 HTTP 面取：/scopes 里 owner_ref 为节点、state 非 discarded 的作用域行的 scope_epoch（discarded 是重试前
+# 废弃的旧工作区，代次已 +1，驱动不认）、根作用域行的 root_epoch
+S=$B1/api/v1/runs/$SECOND/scopes; R2=$(curl -s $S | jq '[.scopes[]|select(.scope_kind=="root")][0].root_epoch')
+E() { curl -s $S | jq --arg n "$1" '[.scopes[]|select(.owner_ref==$n and .state!="discarded")][0].scope_epoch'; }
 curl -s -X POST $B1/api/v1/runs/$SECOND/driver/op -d '{"op":"rollback_nodes","args":{"client_op_id":"cp1-regenerate","expected_root_epoch":'$R2',"targets":[{"node_id":"cp1-hold","expected_epoch":'$(E cp1-hold)'},{"node_id":"gen-branches","expected_epoch":'$(E gen-branches)'}]}}' | jq .
-OP=<operation_id>; curl -s -X POST $B1/api/v1/runs/$SECOND/driver/op -d '{"op":"get_operation","args":{"operation_id":"'$OP'"}}' | jq .phase   # succeeded
+OP=<operation_id>; curl -s $B1/api/v1/runs/$SECOND/operations/$OP | jq .phase   # succeeded
 sed -i '' 's/"branch_count": 3/"branch_count": 2/' $W2/design/design.json; sed -i '' 's/branch_count = 3/branch_count = 2/' $W2/design/DESIGN.md
 curl -s -X POST $B1/api/v1/runs/$SECOND/resume; echo; wc -l < $W2/op/op.txt    # completed；2 行
 # 8. 负例（都应被拒且 GET $B1/api/v1/runs 条数不变）：篡改一字节 → 退出码 4（422）；脏目录 → 5（409）；--reset → 0

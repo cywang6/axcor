@@ -153,7 +153,8 @@ async def test_restore_forwards_body_and_maps_service_errors() -> None:
 
 
 async def test_restore_creates_paused_run_from_real_archive(tmp_path: Path) -> None:
-    """201：真归档经真协调器五步恢复为暂停态的新 run；回执附 status，labels 记父 run，用户提示落在新目录。"""
+    """201：真归档经真协调器五步恢复为暂停态的新 run；回执附 status，labels 记父 run 且经 GET /runs/{id} 原样可见，
+    用户提示落在新目录。"""
     run_id, package = await _archive(tmp_path)
     h = Harness(tmp_path / "b")
     work = tmp_path / "b" / "wd"
@@ -172,6 +173,8 @@ async def test_restore_creates_paused_run_from_real_archive(tmp_path: Path) -> N
         assert body["work_dir"] == str(work.resolve()) and body["run_id"] != run_id
         run = await h.store.get(body["run_id"])
         assert run.status == "paused" and run.labels["parent_run_id"] == run_id
+        shown = await h.client.get(f"/api/v1/runs/{body['run_id']}")
+        assert shown.status_code == 200 and shown.json()["run"]["labels"] == run.labels
         assert (
             work / ".workflow" / body["run_id"] / "user_prompt.md"
         ).read_text() == "do the thing\n"

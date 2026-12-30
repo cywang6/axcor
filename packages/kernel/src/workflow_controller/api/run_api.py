@@ -93,7 +93,7 @@ RunApiExportRefused = RunApiExportRefusedError
 
 
 def run_record_to_dict(run: RunRecord) -> dict[str, Any]:
-    """账面行的对外形状（label 取 labels.name 键）。"""
+    """run 记录行的对外形状（label 取 labels.name 键；labels 原样透出，血统键如 parent_run_id / origin 由此可见）。"""
     return {
         "run_id": run.run_id,
         "kind": run.kind,
@@ -102,6 +102,7 @@ def run_record_to_dict(run: RunRecord) -> dict[str, Any]:
         "program_ref": run.program_ref,
         "params": dict(run.params),
         "label": run.labels.get("name") or None,
+        "labels": dict(run.labels),
         "work_dir": run.work_dir,
         "max_parallel": run.max_parallel,
         "pause_reason": run.pause_reason,

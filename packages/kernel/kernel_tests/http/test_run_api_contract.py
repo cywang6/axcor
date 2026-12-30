@@ -89,11 +89,12 @@ class FakeSO(PoolFactsMixin):
 
 
 class ApiDriver:
-    """起一个慢成员常驻；记录控制通知与驱动操作。"""
+    """起一个慢成员常驻；记录控制通知与驱动操作（回滚族 op 登记 client_op_id，get_operation 查无此 id 即 LookupError）。"""
 
     def __init__(self) -> None:
         self.controls: list = []
         self.ops: list[str] = []
+        self.operations: set[str] = set()
 
     @staticmethod
     def decide(world, notifications):
@@ -119,6 +120,10 @@ class ApiDriver:
 
     def handle_op(self, op, args):
         self.ops.append(op)
+        if op in ("rollback_node", "rollback_nodes"):
+            self.operations.add(args["client_op_id"])
+        if op == "get_operation" and args.get("operation_id") not in self.operations:
+            raise LookupError(f"操作不存在：{args.get('operation_id')}")
         return {"echo": op, "args": dict(args)}
 
 
@@ -202,6 +207,7 @@ _RUN_DETAIL_KEYS = frozenset(
         "program_ref",
         "params",
         "label",
+        "labels",
         "work_dir",
         "max_parallel",
         "pause_reason",
@@ -260,6 +266,7 @@ class TestStartAndQuery:
         run = got["run"]
         assert set(run) == _RUN_DETAIL_KEYS
         assert run["label"] == "demo" and run["max_parallel"] == 4
+        assert run["labels"] == {"name": "demo"}  # labels 原样透出
         assert run["program_ref"] == "p@1" and run["params"] == {}
         assert run["status"] == "running" and run["kind"] == "workflow"
         [session] = got["sessions"]
@@ -585,6 +592,48 @@ class TestDriverOp:
         monkeypatch.delattr(type(h.driver), "handle_op")
         r = await h.client.post(f"/api/v1/runs/{run_id}/driver/op", json={"op": "reload"})
         assert r.status_code == 503
+
+
+# ── 作用域与操作查询（B6）────────────────────────────────────────
+
+
+class TestScopesAndOperations:
+    """作用域与操作查询端点接到 RunAPI 既有方法：应答原样透出，错误码按 RunAPI 的翻译落 404 / 409。"""
+
+    async def test_scopes_passthrough_and_404(self, tmp_path, monkeypatch):
+        """应答包一层 {"scopes": [...]}：run 无工作区树为空列表；run 不在账 404；有树时逐行透出 list_run_scopes 的返回。"""
+        h = Harness(tmp_path)
+        run_id = await h.start_workflow()
+        r = await h.client.get(f"/api/v1/runs/{run_id}/scopes")
+        assert r.status_code == 200 and r.json() == {"scopes": []}
+        r = await h.client.get("/api/v1/runs/ghost/scopes")
+        assert r.status_code == 404 and "不存在" in r.json()["detail"]
+        rows = [{"scope_id": f"{run_id}-root", "scope_kind": "root", "root_epoch": 3}]
+        monkeypatch.setattr(RunAPI, "list_run_scopes", AsyncMock(return_value=rows))
+        r = await h.client.get(f"/api/v1/runs/{run_id}/scopes")
+        assert r.status_code == 200 and r.json() == {"scopes": rows}
+        RunAPI.list_run_scopes.assert_awaited_once_with(run_id)
+
+    async def test_operation_lookup_200_404_409(self, tmp_path):
+        """操作状态查询：驱动回执原样透出；查无此操作 404；run 停止后（无运行时）409。"""
+        h = Harness(tmp_path)
+        run_id = await h.start_workflow()
+        accepted = await h.client.post(
+            f"/api/v1/runs/{run_id}/driver/op",
+            json={"op": "rollback_node", "args": {"node_id": "a", "client_op_id": "co-1"}},
+        )
+        assert accepted.status_code == 200
+        path = f"/api/v1/runs/{run_id}/operations"
+        r = await h.client.get(f"{path}/co-1")
+        assert r.status_code == 200
+        assert r.json() == {"echo": "get_operation", "args": {"operation_id": "co-1"}}
+        r = await h.client.get(f"{path}/nope")
+        assert r.status_code == 404 and "nope" in r.json()["detail"]
+        r = await h.client.get("/api/v1/runs/ghost/operations/co-1")
+        assert r.status_code == 404 and "不存在" in r.json()["detail"]
+        await h.coord.stop_run(run_id)
+        r = await h.client.get(f"{path}/co-1")
+        assert r.status_code == 409 and "无可用驱动运行时" in r.json()["detail"]
 
 
 # ── 事件游标 ──────────────────────────────────────────────────────

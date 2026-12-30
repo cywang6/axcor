@@ -6,14 +6,19 @@ routes:
     # Run 全量面（runs_routes.py）
     - [POST, "/api/v1/runs", [201, 422]]
     - [GET, "/api/v1/runs", []]
+    # run 记录带 labels（runs 表的 labels 列原样：name、恢复盖上的 parent_run_id / origin / parent_state_id / restore_paths）
     - [GET, "/api/v1/runs/{run_id}", [404]]
     - [GET, "/api/v1/runs/{run_id}/state", [404]]
+    # scopes：应答 {"scopes": [作用域记录行…]}；未开启工作区隔离或 run 已无运行时为空列表（回滚要带的 expected_epoch / expected_root_epoch 由此取）
+    - [GET, "/api/v1/runs/{run_id}/scopes", [404]]
     - [POST, "/api/v1/runs/{run_id}/pause", [202, 404, 409]]
     - [POST, "/api/v1/runs/{run_id}/resume", [202, 404, 409, 422]]
     - [POST, "/api/v1/runs/{run_id}/stop", [202, 404, 409]]
     - [POST, "/api/v1/runs/{run_id}/restart", [202]]
     - [POST, "/api/v1/runs/{run_id}/steer", [202]]
     - [POST, "/api/v1/runs/{run_id}/driver/op", [404, 422, 503]]
+    # operation 查询（回滚族异步操作的状态）：404 = run 或操作不在账；409 = run 已无驱动运行时；503 = 驱动侧其他异常（应答通道回退）
+    - [GET, "/api/v1/runs/{run_id}/operations/{operation_id}", [404, 409, 503]]
     # export：409 = 隐式 / pending 拒绝，或运行中且 with_state（带状态导出须先暂停，POST 时同步拒绝），
     # 或 with_state 而 run 没有私有仓（未开启工作区隔离：traceback.enabled，工作目录内容不在归档里，
     # 同样 POST 时同步拒绝，detail 文案见 core.run_export.STATE_EXPORT_REFUSAL_TEXT）；
