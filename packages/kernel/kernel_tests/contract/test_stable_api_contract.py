@@ -519,13 +519,14 @@ def test_export_with_state_running_run_rejected_synchronously(monkeypatch) -> No
     暂停态同请求受理为 200 + task_id。"""
     from workflow_controller.api.http.routes import runs_routes as rr
     from workflow_controller.api.run_api import RunAPI
+    from workflow_controller.core.run_export import export_state_refusal_reason
     from workflow_controller.core.runs import RunKind, RunStatus
 
     monkeypatch.setattr(rr, "_run_export_task", lambda *a, **k: None)
     monkeypatch.setattr(rr, "_start_exports_janitor_locked", lambda: None)
     api = _fake_core_api()
     api.run.export_refusal_reason = RunAPI.export_refusal_reason
-    api.run.export_state_refusal_reason = RunAPI.export_state_refusal_reason
+    api.run.export_state_refusal_reason = export_state_refusal_reason  # 有私有仓的 run
     client = TestClient(_kernel_app(api))
     before = set(rr._EXPORT_TASKS)  # 注册表是模块级共享状态：只看本用例的差集
     try:
@@ -543,6 +544,33 @@ def test_export_with_state_running_run_rejected_synchronously(monkeypatch) -> No
     finally:
         for task_id in set(rr._EXPORT_TASKS) - before:
             rr._EXPORT_TASKS.pop(task_id, None)
+
+
+def test_export_with_state_without_workspace_tree_rejected_synchronously(monkeypatch) -> None:
+    """B3：暂停态但没有私有仓（未开启工作区隔离）+ with_state 的 409 同样在 POST 时同步返回（同一登记码的
+    第三种触发条件），detail 是指向 traceback.enabled 的固定文案；不入队、不登记任务。"""
+    from workflow_controller.api.http.routes import runs_routes as rr
+    from workflow_controller.api.run_api import RunAPI
+    from workflow_controller.core.run_export import (
+        STATE_EXPORT_NO_WORKSPACE_REASON,
+        STATE_EXPORT_REFUSAL_TEXT,
+    )
+    from workflow_controller.core.runs import RunKind, RunStatus
+
+    monkeypatch.setattr(rr, "_run_export_task", lambda *a, **k: None)
+    monkeypatch.setattr(rr, "_start_exports_janitor_locked", lambda: None)
+    api = _fake_core_api()
+    api.run.export_refusal_reason = RunAPI.export_refusal_reason
+    api.run.export_state_refusal_reason = lambda run: STATE_EXPORT_NO_WORKSPACE_REASON
+    api.run.get_run.return_value = SimpleNamespace(
+        run_id="r1", kind=RunKind.WORKFLOW, status=RunStatus.PAUSED
+    )
+    client = TestClient(_kernel_app(api))
+    before = set(rr._EXPORT_TASKS)
+    resp = client.post("/api/v1/runs/r1/export", json={"with_state": True})
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == STATE_EXPORT_REFUSAL_TEXT[STATE_EXPORT_NO_WORKSPACE_REASON]
+    assert set(rr._EXPORT_TASKS) == before
 
 
 @pytest.mark.parametrize(

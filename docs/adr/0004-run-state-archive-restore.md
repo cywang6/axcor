@@ -12,7 +12,7 @@ related_specs:
 
 ## 状态
 
-Proposed（2026-12-30）。依据 B0 spike 的实验结论（`packages/plugins/graph/tests/test_state_restore_spike.py`）提出，待 B1～B4 实现后转 Accepted。
+Proposed（2026-12-30）。依据 B0 spike 的实验结论（`packages/plugins/graph/tests/test_state_restore_spike.py`）提出，B1～B3 已实现，待 B4 实现后转 Accepted。
 
 ## 背景
 
@@ -35,7 +35,7 @@ controller 一次 run 的状态分散在五处（记录库 8 张表、run 根冻
 ### D3 恢复为暂停态，控制走既有原语
 
 - **Context**：`pause` / `resume` / `stop` / `restart` / `steer`、`driver/op`（回滚、重载定义）与导出都在 HTTP 面；boot 恢复链是不变量"boot 恢复单路径"。
-- **Decision**：恢复端点只产出暂停态的新 run：前四步只写文件与私有仓，记录库在第五步单事务写入，随后经 `recover_at_boot` 同一条路径重建驱动、不推进；`status.json` 三键重写为新值并随集成线提交。之后的续跑、回滚、换定义全部调既有原语。
+- **Decision**：恢复端点只产出暂停态的新 run：前四步只写文件与私有仓，记录库在第五步单事务写入，随后经 boot 恢复链的同一段实现（`_RecoveryService.recover_run`）重建驱动并登记运行时、不推进（运行时停在暂停轮，只应答控制与驱动操作）；`status.json` 三键重写为新值并随集成线提交。之后的续跑、回滚、换定义全部调既有原语。
 - **Consequences**：零新增控制端点；B0 实测恢复后续跑完成、暂停态回滚 `[cp1-hold, gen-branches]` 再续跑，产物与原地回滚逐文件相同。删除 `status.json` 让 graph 重新发布会让根检出不干净、回滚被拒，故不采用。
 
 ### D4 不依赖 context-bay

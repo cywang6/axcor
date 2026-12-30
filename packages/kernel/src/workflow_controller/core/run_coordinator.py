@@ -61,9 +61,11 @@ from workflow_controller.core.run_coordinator_helpers import (
 from workflow_controller.core.run_coordinator_helpers import (
     next_loop_state as next_loop_state,
 )
+from workflow_controller.core.run_export import export_state_refusal_reason
 from workflow_controller.core.run_host import KILL_GRACE_S as KILL_GRACE_S
 from workflow_controller.core.run_host import STOP_DRAIN_TIMEOUT_S as STOP_DRAIN_TIMEOUT_S
 from workflow_controller.core.run_host import RunHost
+from workflow_controller.core.run_restore import RunRestoreService
 from workflow_controller.core.run_state_export import WorkspaceArchiveHooks
 from workflow_controller.core.runs import (
     MemberResumeDeniedError,
@@ -98,7 +100,10 @@ from workflow_controller.core.workspace.claims import (
     ClaimRejectedError,
 )
 from workflow_controller.core.workspace.manager import RetractTarget, ScopeQuiesceFailedError
-from workflow_controller.core.workspace.repository import WorkspaceRepository
+from workflow_controller.core.workspace.repository import (
+    WorkspaceRepository,
+    WorkspaceRepositoryError,
+)
 from workflow_controller.core.workspace.scope_ledger import tree_root_scope_id
 from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime, load_tree_config
 from workflow_controller.plugin.run_driver import (
@@ -144,6 +149,7 @@ if TYPE_CHECKING:
 
     from workflow_controller.core.orchestrator import Orchestrator, SessionFacts
     from workflow_controller.core.run_export import RunExportService
+    from workflow_controller.core.run_restore import RestoreResult, RestoreWorkspace
     from workflow_controller.core.runs import RunRecord, RunStore, SessionRunAffiliationRecord
     from workflow_controller.core.session_run_affiliation import (
         SessionRunAffiliation,
@@ -513,7 +519,7 @@ class _RecoveryService:
         await self._orch.ensure_reviewer_snapshot(session_id)
 
     async def _recover_run(self, run: RunRecord, *, disabled: frozenset[str]) -> None:
-        """单 run 恢复管线：分类判定 → 无驱动 run 状态重算 → 驱动重建 → 续跑。"""
+        """单 run 恢复流程：分类判定 → 无驱动 run 状态重算 → 驱动重建并续跑（recover_run）。"""
         if run.status == RunStatus.PENDING:
             if "classify" not in disabled:
                 # start_run 的异常防护已同步回滚，此处兜底进程崩溃：
@@ -532,23 +538,33 @@ class _RecoveryService:
             return
         if "restore" in disabled:
             return
+        try:
+            await self.recover_run(run, spawn="resume" not in disabled)
+        except RuntimeError as reason:
+            await self._fail(run, str(reason))
+
+    async def recover_run(self, run: RunRecord, *, spawn: bool = True) -> RunDriver:
+        """单 run 的驱动重建——boot 恢复与状态归档恢复共用的唯一实现（"boot 恢复单路径"不破）：
+        取最新快照 → 取成员列表 → 工厂 restore → 拉起 run 任务（成员列表随运行时登记）。
+
+        记录为暂停态时拉起的运行时停在暂停轮、只应答控制与驱动操作，不推进节点；
+        ``spawn=False`` 只重建驱动实例。无法重建时抛 ``RuntimeError``，落账方式由调用方
+        决定（boot 恢复标 failed；恢复服务回滚本次导入）。
+        """
         factory = self._factories.get(run.format)
         if factory is None:
-            await self._fail(run, f"格式 {run.format} 没有驱动工厂")
-            return
+            raise RuntimeError(f"格式 {run.format} 没有驱动工厂")
         blob = await self._run_store.load_driver_state(run.run_id)
         if blob is None:
-            await self._fail(run, "无驱动快照，无法恢复")
-            return
+            raise RuntimeError("无驱动快照，无法恢复")
         try:
             sessions = await self._coord.list_run_sessions(run.run_id)
             driver = await self._guarded_call(
                 run.format, factory.restore, run, blob, list(sessions)
             )
         except Exception as e:
-            await self._fail(run, f"unrecoverable: {e}")
-            return
-        if "resume" not in disabled:
+            raise RuntimeError(f"unrecoverable: {e}") from e
+        if spawn:
             self._spawner(
                 run.run_id,
                 run.format,
@@ -556,7 +572,8 @@ class _RecoveryService:
                 max_parallel=run.max_parallel,
                 session_ids=[m.session_id for m in sessions],
             )
-            logger.info("boot 恢复 run %s（status=%s）", run.run_id, run.status)
+            logger.info("恢复 run %s（status=%s）", run.run_id, run.status)
+        return driver
 
     async def _fail(self, run: RunRecord, reason: str) -> None:
         logger.error("boot 恢复 run %s 失败：%s", run.run_id, reason)
@@ -748,6 +765,13 @@ class RunCoordinator:
         )
 
     # ── 带状态导出的私有仓动作（唯一执行手：工作区核心只经这里触达）──
+
+    def export_state_refusal_reason(self, run: RunRecord) -> str | None:
+        """带状态导出的同步拒绝原因（路由同步门与核心入口共用）：运行中 → ``running``；
+        没有私有仓（未开启工作区隔离）→ ``no_workspace``。"""
+        return export_state_refusal_reason(
+            run, has_workspace=self._state_repository(run) is not None
+        )
 
     def _state_repository(self, run: RunRecord) -> WorkspaceRepository | None:
         """run 的工作区私有仓；无 work_dir 或私有仓不在（未开启工作区隔离）时为 None。"""
@@ -1043,6 +1067,30 @@ class RunCoordinator:
         """boot 恢复对账入口（skip 按步名单跳过，启动路径排障用）。"""
         await self._discard_restored_terminal_sessions()
         await self._recovery.recover_at_boot(skip=skip)
+
+    async def recover_run(self, run_id: str, *, spawn: bool = True) -> RunDriver:
+        """单个 run 的驱动重建（状态归档恢复的步 5 入口）：与 boot 恢复同一实现。"""
+        run = await self._run_store.get(run_id)
+        return await self._recovery.recover_run(run, spawn=spawn)
+
+    def _restore_workspace(self, root_dir: Path, tree_id: str) -> RestoreWorkspace:
+        """状态恢复的私有仓动作面：工作区核心只经这里触达，恢复模块本身不 import 它。"""
+        return WorkspaceRepository(root_dir, tree_id)
+
+    async def restore_run(
+        self, source_dir: Path, *, work_dir: str | None = None, reset: bool = False
+    ) -> RestoreResult:
+        """把状态归档（运行包目录或 state.tar.gz）恢复为暂停态的新 run（设计稿 §8.3 五步）。"""
+        service = RunRestoreService(
+            run_store=self._run_store,
+            run_root_fn=self.run_data_root,
+            coordinator=self,
+            factory_lookup=self._driver_factories.get,
+            guarded_call=self._guarded_factory_call,
+            workspace_for=self._restore_workspace,
+            workspace_error=WorkspaceRepositoryError,
+        )
+        return await service.restore(source_dir, work_dir=work_dir, reset=reset)
 
     # ── 驱动通道 ────────────────────────────────────────────────
 

@@ -725,7 +725,11 @@ class TestExportWithState:
     导出任务注册表是模块级共享状态，别的用例可能留有条目：断言只看本用例前后的差集。
     """
 
-    async def test_running_run_with_state_is_409_without_task(self, tmp_path, monkeypatch):
+    async def test_running_or_workspace_less_run_with_state_is_409_without_task(
+        self, tmp_path, monkeypatch
+    ):
+        """运行中 → 409（running）；暂停后仍 409：本夹具的 run 没有私有仓（未开启工作区隔离），
+        带状态导出要求工作区树（no_workspace，B3）——两种都在 POST 时同步拒绝，不入队、不登记任务。"""
         h = Harness(tmp_path)
         run_id = await h.start_workflow()
         monkeypatch.setattr(runs_routes, "_run_export_task", lambda *a, **k: None)
@@ -743,7 +747,7 @@ class TestExportWithState:
             assert ok.status_code == 200 and "task_id" in ok.json()
             assert set(runs_routes._EXPORT_TASKS) - before == {ok.json()["task_id"]}
 
-            # 暂停后带状态导出受理
+            # 暂停后：没有私有仓的 run 带状态导出仍同步 409（no_workspace）；时点快照不受影响
             await h.coord.pause_run(run_id)
 
             async def paused() -> bool:
@@ -751,10 +755,17 @@ class TestExportWithState:
 
             await h.eventually(paused)
             resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json={"with_state": True})
-            assert resp.status_code == 200 and "task_id" in resp.json()
+            assert resp.status_code == 409
+            assert (
+                "工作区隔离" in resp.json()["detail"]
+                and "traceback.enabled" in resp.json()["detail"]
+            )
+            assert set(runs_routes._EXPORT_TASKS) - before == {ok.json()["task_id"]}
+            plain = await h.client.post(f"/api/v1/runs/{run_id}/export")
+            assert plain.status_code == 200 and "task_id" in plain.json()
             assert set(runs_routes._EXPORT_TASKS) - before == {
                 ok.json()["task_id"],
-                resp.json()["task_id"],
+                plain.json()["task_id"],
             }
         finally:
             for task_id in set(runs_routes._EXPORT_TASKS) - before:

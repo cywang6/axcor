@@ -40,6 +40,7 @@ __all__ = [
 ]
 
 import asyncio
+import functools
 import os
 import shutil
 import string
@@ -439,6 +440,104 @@ class WorkspaceRepository:
             if exc.returncode == 128:  # 路径不在该树里（fatal），其余失败原样抛
                 return None
             raise
+
+    # ── 状态归档恢复：私有仓从 bundle 重建 ─────────────────────────────
+
+    @staticmethod
+    async def verify_bundle(bundle_path: Path, scratch_dir: Path) -> None:
+        """在一次性空仓里把 bundle 真取一遍（``fetch`` 触发 index-pack：坏 pack 在这里失败；
+        ``git bundle verify`` 只核包头与引用清单，翻一字节的 pack 照样"okay"）。成败都不留仓。"""
+        try:
+            await run_git(["init", "--quiet", "--bare", str(scratch_dir)])
+            await run_git(
+                ["fetch", "--quiet", str(bundle_path.resolve()), "refs/*:refs/*"],
+                git_dir=scratch_dir,
+            )
+        finally:
+            await asyncio.to_thread(shutil.rmtree, scratch_dir, ignore_errors=True)
+
+    async def init_from_bundle(self, bundle_path: Path) -> None:
+        """从归档 bundle 重建私有仓：建空仓 → 校验 → ``fetch <bundle> refs/*:refs/*``。
+
+        不用 clone：clone 只取 ``refs/heads/*``，会丢 ``refs/checkpoints/root-seed`` 与
+        ``refs/archive/*``。私有仓已存在即拒绝（同树的另一次恢复须先清理）。
+        """
+        if shutil.which("git") is None:
+            raise WorkspaceRepositoryError("git 不可用")
+        if self.repo_dir.exists():
+            raise WorkspaceRepositoryError(f"私有仓已存在：{self.repo_dir}")
+        self.repo_dir.mkdir(parents=True)
+        await self._init_bare_repo()
+        await self._run_repo_git(["bundle", "verify", str(bundle_path)])
+        await self._run_repo_git(["fetch", "--quiet", str(bundle_path), "refs/*:refs/*"])
+
+    async def checkout_root(self) -> None:
+        """按集成线检出根目录（``read-tree -u --reset``：落点上的同名文件被覆盖；用户 ``.git`` 不在树里）。"""
+        await self._run_repo_git(
+            ["read-tree", "-u", "--reset", ROOT_INTEGRATION_REF],
+            work_tree=self.root_dir,
+            cwd=self.root_dir,
+        )
+
+    async def root_matches_line(
+        self, exclude_pathspecs: Sequence[str] = (), *, missing_ok: bool = False
+    ) -> bool:
+        """根目录现有内容是否恰等于集成线（临时索引比对，不碰共享索引与工作区文件）。
+
+        临时索引只装工作区现状（排除规格略过恢复服务自己要重写的文件；用户 ``.git`` 与托管
+        目录固定排除），再与集成线比：新增 / 修改 / 类型变化一律算改动；集成线上有而目录里
+        没有的文件在 ``missing_ok`` 下不算（全新检出会补齐）。目录不存在视为相等。
+        """
+        if not self.root_dir.is_dir():
+            return True
+        temp_index = self.repo_dir / f"index.match-{uuid.uuid4().hex}"
+        git = functools.partial(
+            self._run_repo_git, work_tree=self.root_dir, cwd=self.root_dir, index_file=temp_index
+        )
+        try:
+            await git(
+                [
+                    "add",
+                    "-A",
+                    "--force",
+                    "--",
+                    ".",
+                    *_BASELINE_EXCLUDE_PATHSPECS,
+                    *exclude_pathspecs,
+                ]
+            )
+            status = await git(["diff", "--cached", "--name-status", ROOT_INTEGRATION_REF])
+        finally:
+            temp_index.unlink(missing_ok=True)
+        changes = [line[0] for line in status.splitlines() if line]
+        return all(code == "D" for code in changes) if missing_ok else not changes
+
+    async def rebuild_worktrees(self, specs: Sequence[tuple[str, Path, str]]) -> None:
+        """按 (作用域键, 落点, 分支) 重建作用域 worktree 并应用 WIP（留作未提交改动）。
+
+        ``worktree add`` 后：工作区文件取 WIP 归档树（``refs/archive/<作用域键>/wip``），
+        索引回到分支头——与导出时"WIP 不动作用域分支"互为逆操作。无 WIP 引用的作用域只建 worktree。
+        """
+        for scope_key, path, branch in specs:
+            if path.exists():
+                raise WorkspaceRepositoryError(f"作用域工作区已存在：{path}")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            await self._run_repo_git(["worktree", "add", "--quiet", str(path), branch])
+            wip = f"refs/archive/{_escape_scope_key(scope_key)}/wip"
+            if await self.resolve_ref(wip) is not None:
+                await self._run_workspace_git(path, ["read-tree", "-u", "--reset", wip])
+                await self._run_workspace_git(path, ["reset", "--quiet"])
+
+    async def commit_root_files(self, paths: Sequence[Path], message: str) -> str:
+        """把根目录里指定文件的状态（含删除）提交到集成线，返回头；无可提交变化时返回当前头。"""
+        if not paths:  # 空路径集不得落成无路径的 add -A（那是整棵工作目录）
+            return (await self._run_repo_git(["rev-parse", "HEAD"])).strip()
+        relatives = [Path(p).relative_to(self.root_dir).as_posix() for p in paths]
+        git = functools.partial(self._run_repo_git, work_tree=self.root_dir, cwd=self.root_dir)
+        await git(["add", "-A", "--force", "--", *relatives])
+        if await git(["diff", "--cached", "--name-only", "-z"]):
+            await git(["commit", "--quiet", "--message", message])
+        return (await self._run_repo_git(["rev-parse", "HEAD"])).strip()
 
     async def _init_bare_repo(self) -> None:
         """初始化裸私有仓：禁 hooks、关换行归一、HEAD 指向集成线。"""

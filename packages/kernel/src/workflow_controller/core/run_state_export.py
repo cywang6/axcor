@@ -68,7 +68,6 @@ W_AGENTS_UNRESOLVED = "agents_dir_unresolved"
 W_DEFINITION_TOO_LARGE = "definition_too_large"
 W_CREDENTIALS = "inner_git_config_may_contain_credentials"
 W_GLOBAL_SKILLS_UNAVAILABLE = "global_skills_unavailable"
-W_NO_WORKSPACE_TREE = "workspace_tree_absent"
 
 
 def program_digest(files: Mapping[str, str]) -> str:
@@ -126,8 +125,12 @@ class RunStateExporter:
         self._config = config
         self._workspace = workspace
 
+    def has_workspace_tree(self, run: RunRecord) -> bool:
+        """run 有私有仓（开启了工作区隔离）：带状态导出的前提，没有的 run 由调用方先拒绝。"""
+        return self._workspace.tree_dir(run) is not None
+
     async def export(self, run_id: str, *, dest: Path, global_skills: bool = False) -> StateExport:
-        """导出 run 的状态到 ``dest``（quiescent：调用方保证 run 已暂停或终态）。"""
+        """导出 run 的状态到 ``dest``（quiescent：调用方保证 run 已暂停或终态，且有私有仓）。"""
         run = await self._run_store.get(run_id)
         ledger = await self._run_store.export_ledger_slice(run_id)
         raw_blob = (ledger.driver_state or {}).get("blob")
@@ -163,18 +166,19 @@ class RunStateExporter:
         seed_config: bytes | None = None
         with contextlib.ExitStack() as stack:
             tree_dir = self._workspace.tree_dir(run)
-            if tree_dir is None:
-                warnings.append(W_NO_WORKSPACE_TREE)
-            else:
-                await self._workspace.archive_wip(run, ledger.scopes)
-                staging = stack.enter_context(tempfile.TemporaryDirectory(prefix="state-archive-"))
-                bundle = Path(staging) / "repo.bundle"
-                await self._workspace.archive_bundle(run, bundle)
-                sources["workspace/repo.bundle"] = bundle
-                for name in _TREE_FILES:
-                    if (tree_dir / name).is_file():
-                        sources[f"workspace/{name}"] = tree_dir / name
-                seed_config = await self._workspace.read_seed_file(run, _INNER_GIT_CONFIG)
+            if tree_dir is None:  # 调用方（RunExportService）已按 no_workspace 拒绝，这里再拒一次
+                raise RuntimeError(
+                    f"run {run_id} 没有私有仓（未开启工作区隔离）：工作目录内容不在归档里，无法精确恢复"
+                )
+            await self._workspace.archive_wip(run, ledger.scopes)
+            staging = stack.enter_context(tempfile.TemporaryDirectory(prefix="state-archive-"))
+            bundle = Path(staging) / "repo.bundle"
+            await self._workspace.archive_bundle(run, bundle)
+            sources["workspace/repo.bundle"] = bundle
+            for name in _TREE_FILES:
+                if (tree_dir / name).is_file():
+                    sources[f"workspace/{name}"] = tree_dir / name
+            seed_config = await self._workspace.read_seed_file(run, _INNER_GIT_CONFIG)
             reserved = Path(run.work_dir) / _INNER_GIT_CONFIG if run.work_dir else None
             if credential_warning(_read_text(reserved), seed_config):
                 warnings.append(W_CREDENTIALS)

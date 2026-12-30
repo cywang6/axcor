@@ -38,6 +38,7 @@ from starlette.background import BackgroundTask
 
 from workflow_controller.api.http.routes.common import get_core_api
 from workflow_controller.api.run_api import (
+    STATE_EXPORT_REFUSAL_TEXT,
     RunApiInvalidStateError,
     RunApiNotFoundError,
     RunApiSessionNotFoundError,
@@ -386,8 +387,8 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
 
     同步段只做形态校验（不在账 404 / 隐式或 pending 409 / 入参 422），真正导出在
     后台线程执行，逐会话上报 done/total 进度。body 可选：``{"with_state": true,
-    "skills": true}``——with_state 多产出一个 state.tar.gz，只在暂停或终态进行，
-    运行中同步 409（不入队）；skills 只随 with_state 生效。
+    "skills": true}``——with_state 多产出一个 state.tar.gz，只在暂停或终态、且 run 开启了
+    工作区隔离时进行；运行中或没有私有仓同步 409（不入队）；skills 只随 with_state 生效。
     """
     body = await _read_json_object(request, optional=True)
     with_state = _bool_field(body, "with_state")
@@ -401,10 +402,10 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
     if refusal is not None:
         raise HTTPException(409, refusal)
     if with_state:
-        # quiescent 门在 POST 时同步做：运行中要求带状态不进异步任务，直接 409
+        # 同步门在 POST 时做：运行中、或没有私有仓（未开启工作区隔离）的 run 不进异步任务，直接 409
         state_refusal = api.run.export_state_refusal_reason(run)
         if state_refusal is not None:
-            raise HTTPException(409, f"带状态导出须先暂停 run（{state_refusal}）")
+            raise HTTPException(409, STATE_EXPORT_REFUSAL_TEXT[state_refusal])
 
     task_id = uuid.uuid4().hex
     with _EXPORT_LOCK:

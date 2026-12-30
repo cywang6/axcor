@@ -32,6 +32,7 @@ import jsonschema
 import pytest
 
 from workflow_controller.core.run_export import (
+    STATE_EXPORT_REFUSAL_TEXT,
     RunExportRefusedError,
     RunExportService,
     export_state_refusal_reason,
@@ -363,7 +364,7 @@ async def test_export_warns_on_credential_shaped_inner_git_config(
     reserved = layout.work_dir / ".workflow-controller-inner-git" / "config"
     reserved.parent.mkdir(parents=True)
     reserved.write_text(config_text)
-    exporter, _ = _exporter(layout, factory=_Factory(layout.agents))
+    exporter, _ = _exporter(layout, factory=_Factory(layout.agents), tree_dir=layout.tree_dir)
     result = await _export(exporter, run_id, tmp_path / "disk" / STATE_ARCHIVE_NAME)
     assert ("inner_git_config_may_contain_credentials" in result.warnings) is warns
     assert reserved.read_text() == config_text  # 不改写
@@ -394,7 +395,7 @@ async def test_export_ledger_redacts_session_config(tmp_path: Path) -> None:
         }
     )
     await layout.event_store.store_run_events_batch(run_id, [("node_history", {"node_id": "a"})])
-    exporter, _ = _exporter(layout, factory=_Factory(layout.agents))
+    exporter, _ = _exporter(layout, factory=_Factory(layout.agents), tree_dir=layout.tree_dir)
     result = await _export(exporter, run_id, tmp_path / "a" / STATE_ARCHIVE_NAME)
     ledger = json.loads(_read_state(result.path)[0]["ledger.json"])
     assert set(ledger) == {
@@ -431,7 +432,7 @@ async def test_export_global_skills_opt_in(tmp_path: Path) -> None:
     files, _ = _read_state(opted.path)
     assert files["global_skills/g/SKILL.md"] == b"# g\n" and opted.warnings == ()
 
-    exporter, _ = _exporter(layout, factory=_Factory(layout.agents))
+    exporter, _ = _exporter(layout, factory=_Factory(layout.agents), tree_dir=layout.tree_dir)
     missing = await _export(
         exporter, run_id, tmp_path / "c" / STATE_ARCHIVE_NAME, global_skills=True
     )
@@ -440,16 +441,40 @@ async def test_export_global_skills_opt_in(tmp_path: Path) -> None:
     assert "global_skills_unavailable" in missing.warnings
 
 
-async def test_export_without_workspace_tree_warns(tmp_path: Path) -> None:
-    """未开启工作区隔离（无私有仓）：没有 workspace/，warnings 注明，不调 WIP 与 bundle。"""
+async def test_export_without_workspace_tree_is_refused(tmp_path: Path) -> None:
+    """未开启工作区隔离（无私有仓）的 run 不可带状态导出（B3）：RunExportService 同步拒绝
+    RunExportRefusedError("no_workspace")、不调 WIP 与 bundle；不带 with_state 的时点快照照常；
+    导出器自身再拒一次（RuntimeError）。工作目录内容不在归档里，无法精确恢复。"""
     layout = _Layout(tmp_path)
     run_id = await layout.seed_run()
     exporter, calls = _exporter(layout, factory=_Factory(layout.agents), tree_dir=None)
-    result = await _export(exporter, run_id, tmp_path / "a" / STATE_ARCHIVE_NAME)
-    files, _ = _read_state(result.path)
-    assert not any(name.startswith("workspace/") for name in files)
-    assert "workspace_tree_absent" in result.warnings
+    assert not exporter.has_workspace_tree(await layout.store.get(run_id))
+    service = RunExportService(
+        run_store=layout.store,
+        event_store=layout.event_store,
+        run_root=layout.run_root,
+        factory_lookup=lambda fmt: None,
+        guarded_call=_sync_call,
+        state_exporter=exporter,
+    )
+    with pytest.raises(RunExportRefusedError, match="no_workspace"):
+        await service.export_run(run_id, with_state=True)
     assert calls["wip"] == [] and calls["bundle"] == []
+    plain = await service.export_run(run_id)
+    assert not Path(plain["path"], STATE_ARCHIVE_NAME).exists()
+    with pytest.raises(RuntimeError, match="工作区隔离"):
+        await _export(exporter, run_id, tmp_path / "a" / STATE_ARCHIVE_NAME)
+    assert calls["wip"] == [] and calls["bundle"] == []
+    # 拒绝原因是路由同步门与核心入口共用的策略：运行中优先于没有私有仓
+    assert (
+        export_state_refusal_reason(SimpleNamespace(status=RunStatus.RUNNING), has_workspace=False)
+        == "running"
+    )
+    assert (
+        export_state_refusal_reason(SimpleNamespace(status=RunStatus.PAUSED), has_workspace=False)
+        == "no_workspace"
+    )
+    assert STATE_EXPORT_REFUSAL_TEXT["no_workspace"].startswith("带状态导出要求 run 开启工作区隔离")
 
 
 def test_program_digest_algorithm() -> None:

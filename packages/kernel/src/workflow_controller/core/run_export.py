@@ -122,8 +122,17 @@ class RunExportFailedError(RuntimeError):
     """导出失败（贡献者异常 / 校验拒绝 / 单元生产意外错误 / 状态归档失败）。"""
 
 
-# 带状态导出（quiescent）对运行中 run 的拒绝原因：路由同步门与核心入口共用
+# 带状态导出的同步拒绝原因（路由同步门与核心入口共用）：运行中（quiescent 门）；没有私有仓
+# （未开启工作区隔离）——工作目录内容不在归档里，无法精确恢复，这样的 run 不产 state.tar.gz
 STATE_EXPORT_RUNNING_REASON = "running"
+STATE_EXPORT_NO_WORKSPACE_REASON = "no_workspace"
+STATE_EXPORT_REFUSAL_TEXT = {
+    STATE_EXPORT_RUNNING_REASON: "带状态导出须先暂停 run（running）",
+    STATE_EXPORT_NO_WORKSPACE_REASON: (
+        "带状态导出要求 run 开启工作区隔离（traceback.enabled）："
+        "未开启时工作目录内容不在归档里，无法精确恢复"
+    ),
+}
 
 
 def export_refusal_reason(run: RunRecord) -> str | None:
@@ -140,11 +149,14 @@ def export_refusal_reason(run: RunRecord) -> str | None:
     return None
 
 
-def export_state_refusal_reason(run: RunRecord) -> str | None:
-    """带状态导出（``with_state``）的同步拒绝原因：状态归档只在暂停或终态（quiescent）进行，
-    运行中返回 ``running``（调用方先暂停）；同样由路由同步门与核心入口共用。"""
+def export_state_refusal_reason(run: RunRecord, *, has_workspace: bool = True) -> str | None:
+    """带状态导出（``with_state``）的同步拒绝原因（None = 可导）：状态归档只在暂停或终态
+    （quiescent）进行，运行中返回 ``running``（调用方先暂停）；没有私有仓返回 ``no_workspace``。
+    ``has_workspace`` 由调用方给出（协调器看私有仓目录在不在）；路由同步门与核心入口共用。"""
     if run.status not in TERMINAL_STATUSES and run.status != RunStatus.PAUSED:
         return STATE_EXPORT_RUNNING_REASON
+    if not has_workspace:
+        return STATE_EXPORT_NO_WORKSPACE_REASON
     return None
 
 
@@ -370,8 +382,13 @@ class RunExportService:
         """持锁导出主体：组装请求/贡献/文档后写包。"""
         request = await self._assemble_request(run_id)
         if with_state:
-            # quiescent 门与路由同步门同一策略：运行中要求带状态即拒（不进归档）
-            refusal = export_state_refusal_reason(request.run)
+            # quiescent 门与路由同步门同一策略：运行中要求带状态即拒；没有私有仓（未开启工作区
+            # 隔离）同样拒——工作目录内容不在归档里，无法精确恢复
+            has_workspace = (
+                self._state_exporter is not None
+                and self._state_exporter.has_workspace_tree(request.run)
+            )
+            refusal = export_state_refusal_reason(request.run, has_workspace=has_workspace)
             if refusal is not None:
                 raise RunExportRefusedError(f"{refusal}：{run_id}")
         contribution, dialect = await self._contribution(request)

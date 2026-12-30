@@ -30,6 +30,11 @@ from workflow_controller.api.http.routes.runs_routes import (
     export_run,
 )
 from workflow_controller.api.run_api import RunAPI, RunApiNotFoundError
+from workflow_controller.core.run_export import (
+    STATE_EXPORT_NO_WORKSPACE_REASON,
+    STATE_EXPORT_REFUSAL_TEXT,
+    export_state_refusal_reason,
+)
 from workflow_controller.core.runs import RunKind, RunStatus
 
 if TYPE_CHECKING:
@@ -149,7 +154,7 @@ async def test_export_with_state_running_run_rejected_synchronously(monkeypatch)
                     return_value=SimpleNamespace(kind=RunKind.WORKFLOW, status=status)
                 ),
                 export_refusal_reason=RunAPI.export_refusal_reason,
-                export_state_refusal_reason=RunAPI.export_state_refusal_reason,
+                export_state_refusal_reason=export_state_refusal_reason,  # 有私有仓的 run
             )
         )
         request = SimpleNamespace(
@@ -162,7 +167,7 @@ async def test_export_with_state_running_run_rejected_synchronously(monkeypatch)
     with pytest.raises(HTTPException) as ei:
         await _invoke(RunStatus.RUNNING, {"with_state": True})
     assert ei.value.status_code == 409
-    assert "running" in ei.value.detail
+    assert ei.value.detail == STATE_EXPORT_REFUSAL_TEXT["running"]
     assert set(getattr(rr, "_EXPORT_TASKS")) == before  # 不入队、不登记任务
     assert started == []
 
@@ -174,6 +179,48 @@ async def test_export_with_state_running_run_rejected_synchronously(monkeypatch)
     task_id = resp["task_id"]
     assert started[0]["args"][0] == task_id and started[0]["args"][1] == "r1"
     assert started[0]["kwargs"] == {"with_state": True, "skills": True}
+
+
+async def test_export_with_state_without_workspace_tree_rejected_synchronously(monkeypatch) -> None:
+    """B3：暂停态但 run 没有私有仓（未开启工作区隔离）+ with_state → POST 时同步 409（同一登记码的
+    第三种触发条件，文案指向 traceback.enabled），不入队、不登记任务；不带 with_state 照常受理。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    started: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        rr, "_run_export_task", lambda *a, **k: started.append({"args": a, "kwargs": k})
+    )
+    monkeypatch.setattr(rr, "_start_exports_janitor_locked", lambda: None)
+
+    def _invoke(body: dict[str, Any]) -> Any:
+        api = SimpleNamespace(
+            run=SimpleNamespace(
+                get_run=AsyncMock(
+                    return_value=SimpleNamespace(kind=RunKind.WORKFLOW, status=RunStatus.PAUSED)
+                ),
+                export_refusal_reason=RunAPI.export_refusal_reason,
+                export_state_refusal_reason=lambda run: STATE_EXPORT_NO_WORKSPACE_REASON,
+            )
+        )
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(api=api)),
+            body=AsyncMock(return_value=json.dumps(body).encode()),
+        )
+        return export_run(request, "r1")
+
+    before = set(getattr(rr, "_EXPORT_TASKS"))
+    with pytest.raises(HTTPException) as ei:
+        await _invoke({"with_state": True})
+    assert ei.value.status_code == 409
+    assert ei.value.detail == STATE_EXPORT_REFUSAL_TEXT[STATE_EXPORT_NO_WORKSPACE_REASON]
+    assert "工作区隔离" in ei.value.detail and "traceback.enabled" in ei.value.detail
+    assert set(getattr(rr, "_EXPORT_TASKS")) == before  # 不入队、不登记任务
+    assert started == []
+
+    resp = await _invoke({})  # 时点快照不要求私有仓
+    assert "task_id" in resp
+    getattr(rr, "_EXPORT_TASKS").pop(resp["task_id"], None)
 
 
 @pytest.mark.parametrize(

@@ -45,17 +45,22 @@
     },
     "files": {
       "type": "array",
+      "uniqueItems": true,
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["path", "sha256", "bytes"],
         "properties": {
-          "path": { "type": "string", "minLength": 1 },
+          "path": {
+            "type": "string",
+            "pattern": "^(?!/)(?!.*(\\.{2}(/|$))).+$",
+            "description": "相对 state.tar.gz 根的路径：不得是绝对路径，不得含 .. 段（恢复侧解包前的第一道门，与 tar 条目检查互为补充）。"
+          },
           "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "bytes": { "type": "integer", "minimum": 0 }
         }
       },
-      "description": "除 manifest.json 外的全部归档文件，按 path 升序。"
+      "description": "除 manifest.json 外的全部归档文件，按 path 升序、路径唯一。"
     },
     "warnings": {
       "type": "array",

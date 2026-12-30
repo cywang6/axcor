@@ -73,6 +73,7 @@ from workflow_controller.core.workspace.scope_ledger import (
     insert_scope_rows,
     tree_root_scope_id,
 )
+from workflow_controller.plugin.run_driver import remap_path
 from workflow_controller.store.event_store import (
     EVENTS_DDL,
     IDX_EVENTS_RUN_DDL,
@@ -492,13 +493,12 @@ class LedgerSlice:
 
 
 def _remap_path(value: str | None, path_map: dict[str, str]) -> str | None:
-    """按最长前缀改写一个路径字符串（前缀须落在路径段边界）；不命中则原样返回。"""
-    if value is None:
-        return None
-    for old in sorted(path_map, key=len, reverse=True):
-        if value == old or value.startswith(old + "/"):
-            return path_map[old] + value[len(old) :]
-    return value
+    """按最长前缀改写一个路径字符串（前缀须落在路径段边界）；不命中则原样返回。
+
+    规则只有 SDK 里的一份（``plugin.run_driver.remap_path``）：切片的路径列改键与
+    恢复服务的驱动快照钩子共用。
+    """
+    return remap_path(value, path_map)
 
 
 def _session_config_redacted(raw: str) -> dict[str, Any]:

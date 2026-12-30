@@ -539,10 +539,36 @@ class RunRecord:
   （quiescent）——运行中 + `with_state` 在 POST 时同步 409（`running`），`with_state` / `skills`
   不是布尔值 422。私有仓的 WIP 提交（`refs/archive/<作用域>/wip`，提交时间固定）、全引用
   bundle 与基线种子读取经 `WorkspaceRepository` 的新方法完成，由 `RunCoordinator` 以
-  `WorkspaceArchiveHooks` 注入——导出模块不引用工作区核心，也不出现 git 子进程；agents
+  `WorkspaceArchiveHooks` 注入——导出模块不引用工作区核心，也不出现 git 子进程；没有私有仓的
+  run（未开启工作区隔离，`traceback.enabled`）不可带状态导出：`with_state` 在 POST 时同步
+  409（`no_workspace`，与 `running` 同一路径，文案见 `core.run_export.STATE_EXPORT_REFUSAL_TEXT`），
+  因为工作目录内容不在归档里、无法精确恢复（路由同步门与核心入口共用
+  `RunCoordinator.export_state_refusal_reason`）；agents
   目录经驱动工厂的可选方法 `resolve_export_resources`（同一 SDK 协议文件）复用运行时翻译，
   核心不自实现 `../agents` 回退。清单的结构约定是 `core/schemas/run-state-manifest.v1.schema.json`
   （恢复侧校验，导出侧不校验）。
+- **状态恢复**：`RunCoordinator.restore_run(source, {work_dir, reset})` 把一份 `state.tar.gz`
+  （运行包目录或归档文件本身）在目标实例恢复为**暂停态的新 run**（设计稿 §8.3 五步；装配住
+  `core/run_restore.py` 的 `RunRestoreService`，端点与 CLI 另卡接线）。步 1 校验（清单过
+  Schema、逐文件 sha256、tar 条目只允许相对路径的普通文件、复合 `format_version` 三段相等
+  且 graph 段对本机工厂声明的 `snapshot_schema_version`、快照 `yaml_path` 须为绝对路径、
+  bundle 在一次性空仓里真取一遍——`git bundle verify` 只核包头）不符抛
+  `RestoreIncompatibleError`、零写入；步 2 工作目录——
+  不存在或为空则全新检出，内容相对集成线有未提交改动抛 `RestoreWorkdirError`（显式
+  `reset` 才覆盖），同目录已有活动 run 同样拒绝，永不碰用户 `.git`；步 3 铸新 run_id，
+  成员会话 id 已在库抛 `RestoreConflictError`；步 4 重定位并物化——八处路径映射里记录的
+  路径列由 `import_ledger_slice` 改写，驱动快照经驱动工厂的可选方法 `rebase_snapshot`
+  （SDK 协议 `RunDriverRebaser`，同住 `plugin/run_driver.py`；入参不可原地改写）改写，
+  `status.json` 三键重写并与新 `user_prompt.md` 一并提交到集成线；步 4 的私有仓操作失败
+  （`WorkspaceRepositoryError`、git 子进程失败）一律按"归档不可用"拒绝（端点 → 422）；
+  步 5 单事务导入后经
+  `recover_run` 复用 boot 恢复的驱动重建段（`_RecoveryService.recover_run`，同一实现），
+  运行时停在暂停轮。私有仓的重建（`init_from_bundle` 取回 `refs/*`、根检出、与集成线比对、
+  指定文件提交、worktree 重建并应用 WIP、bundle 真取校验）是 `WorkspaceRepository` 的新方法，
+  由协调器以 `workspace_for` 注入（私有仓的异常类型一并注入），恢复模块不引用工作区核心，
+  也不出现 git 子进程。journal 条目先于任何落盘；此后失败即回滚（记录行、run 根、树目录、
+  提示目录），工作目录本身不删；`<runs_root>/.restore-journal.jsonl` 以归档 sha256 记每次
+  尝试，重试先清理上次失败留下的目录。
 - **与 Graph Runner 的关系**：graph 插件的 `graph_id` 维持插件级身份不动；runs 是宿主级
   公共记账（多解释器共享同一账面，消费者按 run_id 聚合）。目标形态是 graph 并入 run
   （graph_id 降级为 run 上的 label），见下文[两层协调器章程](#两层协调器章程目标架构)。

@@ -28,10 +28,12 @@ import yaml
 
 from workflow_controller.core.run_coordinator import RunConfig
 from workflow_controller.core.run_export import (
+    STATE_EXPORT_REFUSAL_TEXT as STATE_EXPORT_REFUSAL_TEXT,
+)
+from workflow_controller.core.run_export import (
     RunExportFailedError,
     RunExportRefusedError,
     export_refusal_reason,
-    export_state_refusal_reason,
 )
 from workflow_controller.core.runs import (
     MemberResumeDeniedError,
@@ -128,10 +130,10 @@ class RunAPI:
         """run 形态拒绝的同步判定（路由层早期 409 用）；与 core 导出入口同一策略。"""
         return export_refusal_reason(run)
 
-    @staticmethod
-    def export_state_refusal_reason(run: RunRecord) -> str | None:
-        """带状态导出的同步拒绝判定（运行中 → "running"）；与 core 导出入口同一策略。"""
-        return export_state_refusal_reason(run)
+    def export_state_refusal_reason(self, run: RunRecord) -> str | None:
+        """带状态导出的同步拒绝判定（路由层早期 409 用）：运行中 → "running"，没有私有仓 →
+        "no_workspace"；与 core 导出入口同一策略（私有仓在不在由协调器看）。"""
+        return self._coord.export_state_refusal_reason(run)
 
     @staticmethod
     def _read_format(program_path: Path | str) -> str:

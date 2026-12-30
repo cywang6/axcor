@@ -14,7 +14,9 @@ routes:
     - [POST, "/api/v1/runs/{run_id}/restart", [202]]
     - [POST, "/api/v1/runs/{run_id}/steer", [202]]
     - [POST, "/api/v1/runs/{run_id}/driver/op", [404, 422, 503]]
-    # export：409 = 隐式 / pending 拒绝，或运行中且 with_state（带状态导出须先暂停，POST 时同步拒绝）；
+    # export：409 = 隐式 / pending 拒绝，或运行中且 with_state（带状态导出须先暂停，POST 时同步拒绝），
+    # 或 with_state 而 run 没有私有仓（未开启工作区隔离：traceback.enabled，工作目录内容不在归档里，
+    # 同样 POST 时同步拒绝，detail 文案见 core.run_export.STATE_EXPORT_REFUSAL_TEXT）；
     # 422 = with_state / skills 不是布尔值
     - [POST, "/api/v1/runs/{run_id}/export", [404, 409, 422]]
     - [GET, "/api/v1/runs/{run_id}/export/{task_id}", [404]]

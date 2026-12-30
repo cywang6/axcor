@@ -12,51 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""B0 spike：精确恢复对照实验（手工导出/导入原型，不改产品代码）。
+"""B0 spike：精确恢复对照实验——现为产品代码的集成验证。
 
-用 X0 的 mini-registry 工作流做载体，回答"一个暂停的 run 要带走什么、改写哪些路径，
-才能在空实例上精确恢复并续跑"。``_export_state`` / ``_import_workspace`` / ``_import_ledger``
-是 B2（导出）与 B3（恢复服务）手工步骤的原型，docstring 标明对应设计稿 §8.3 的步号；
-B3 验收时逐条核对这些步骤都被产品代码覆盖。结论见 docs/specs/run-state-archive-restore.md。
+B0 阶段用 X0 的 mini-registry 工作流回答"一个暂停的 run 要带走什么、改写哪些路径，才能在
+空实例上精确恢复并续跑"，结论见 docs/specs/run-state-archive-restore.md §8。B2 / B3 落地后，
+这里的手工导出 / 导入原型已全部换成产品入口（``RunCoordinator.export_run(with_state=True)`` 与
+``RunCoordinator.restore_run``），七项断言原样保留：本文件不再有第二份实现，只证明产品代码
+复现了实验。八处路径的逐处断言、负例与 ``rebase_snapshot`` 不改入参另见
+``test_state_restore_service.py``。
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
-
-from workflow_controller.core.workspace.integration import IntegrationCoordinator
-from workflow_controller.core.workspace.manifest import WorkspaceManifest
-from workflow_controller.core.workspace.repository import WorkspaceRepository
+from workflow_controller.core.workspace.repository import WorkspaceRepository, run_git
 
 from . import test_mini_registry_baseline as x0
 from .run_plane_helpers import GraphRunPlaneEnv, await_run_status
+from .test_state_restore_service import (
+    _assert_skills_relocated,
+    _comparable_dist,
+    _edit_branch_count,
+    _read_json,
+    _read_state,
+    _root_clean,
+)
 
 _TIMEOUT_S = 240.0
-# §8.1 的记录切片：run 行、成员归属与成员列表、驱动最新快照、run 键事件、交接关系、作用域与检查点
-_SLICE_SPEC = "runs run_sessions sessions run_driver_state run_events handoff_relations scopes scope_checkpoints"
-_SLICE_TABLES = _SLICE_SPEC.split()
+_STATE = "state.tar.gz"
 _JSON_COLUMNS = {
     "run_driver_state": ("blob", "projection"),
     "sessions": ("config_json",),
-    "run_events": ("data",),
 }
-_LIVE_SCOPES = ("active", "awaiting_integration")
-# 比对 dist/ 时排除含绝对路径或本机 Python 版本的文件（X0 README 列明的预期跨机差异）
-_NON_PORTABLE_DIST = re.compile(r"(env\.json|op/build\.json|op/branches/.*\.json)$")
 # (a) 实测清单：导出里指向 A 侧 work_dir / run 根 / 仓内 skills 的全部字段位置。设计稿 §8.4 八处
 # 对应 runs.*（1）、blob$ 的四个顶层键（2）、blob$.state.nodes.*.workspace_path（3）、
 # scopes.workspace_ref（5）、tree-config.root_dir（6）、status.*（7）；
@@ -68,19 +64,14 @@ _PATH_FIELD_SPEC = (
     " tree-config.root_dir status.workflow status.work_dir status.user_prompt"
 )
 _PATH_FIELDS = frozenset(_PATH_FIELD_SPEC.split())
-_WHO = ("workflow-controller-restore", "workflow-controller-restore@local")
-_GIT_IDENTITY = {
-    f"GIT_{role}_{key}": value
-    for role in ("AUTHOR", "COMMITTER")
-    for key, value in zip(("NAME", "EMAIL"), _WHO, strict=True)
-}
 
 
 @dataclass
 class _Export:
-    """一份手工导出：记录切片、归档文件目录、改写键源（A 侧路径事实）与体量。"""
+    """一份产品导出（state.tar.gz）加上实验比对用的视图：记录切片各表、解包目录、A 侧路径事实与体量。"""
 
     run_id: str
+    archive: Path
     tables: dict[str, list[dict[str, Any]]]
     files: Path
     workspace_json: dict[str, Any]  # tree-config.json / oplog.json / status.json 的解析值
@@ -91,24 +82,8 @@ class _Export:
 # ── 小工具 ──────────────────────────────────────────────────────
 
 
-def _git(*args: str, cwd: Path | None = None, **env_vars: Path | None) -> str:
-    """手工 git 调用（原型；产品代码里仓操作只经 repository.py / integration.py）。"""
-    env = dict(os.environ, **_GIT_IDENTITY)
-    env.update({k: str(v) for k, v in env_vars.items() if v is not None})
-    proc = subprocess.run(
-        ["git", "-c", "gc.auto=0", "-c", "commit.gpgsign=false", *args],
-        cwd=cwd,
-        env=env,
-        capture_output=True,
-    )
-    assert proc.returncode == 0, (
-        f"git {' '.join(args)}：{proc.stderr.decode(errors='replace')[-500:]}"
-    )
-    return proc.stdout.decode("utf-8", "replace")
-
-
 def _rows(db_path: Path, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-    """只读连接读行（手工导出与核对用）。"""
+    """只读连接读行（核对用）。"""
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -117,21 +92,8 @@ def _rows(db_path: Path, sql: str, params: tuple[Any, ...] = ()) -> list[dict[st
         conn.close()
 
 
-def _read_json(path: Path) -> Any:
-    """读 JSON 文件。"""
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _remap(value: str, path_map: dict[str, str]) -> str:
-    """按最长前缀改写一个路径字符串；不命中任何键则原样返回。"""
-    for old in sorted(path_map, key=len, reverse=True):
-        if value == old or value.startswith(old + "/"):
-            return path_map[old] + value[len(old) :]
-    return value
-
-
 def _scan_paths(obj: Any, prefixes: tuple[str, ...], trail: str = "$") -> list[str]:
-    """递归列出 JSON 里以 prefixes 开头的字符串位置——(a) 清单的证据。"""
+    """递归列出 JSON 里值为 A 侧路径的字符串位置——(a) 清单的证据（值本身是路径，前缀判）。"""
     if isinstance(obj, dict):
         return [h for k, v in obj.items() for h in _scan_paths(v, prefixes, f"{trail}.{k}")]
     if isinstance(obj, list):
@@ -163,38 +125,19 @@ def _env(path: Path) -> GraphRunPlaneEnv:
     return GraphRunPlaneEnv(path)
 
 
-async def _root_clean(work_dir: Path, run_id: str) -> bool:
-    """回滚受理面的"根检出干净"判据原样调用（manager._require_root_checkout_clean 用的谓词）。"""
-    coordinator = IntegrationCoordinator(WorkspaceRepository(work_dir, tree_id=run_id))
-    return await coordinator.root_status_clean(
-        work_dir, WorkspaceManifest().git_line_commit_exclude_specs()
-    )
-
-
-def _comparable_dist(work_root: Path) -> dict[str, str]:
-    """dist/ 可跨机比对的文件 sha256（排除 manifest.json 与含绝对路径 / Python 版本的文件）。"""
-    dist = work_root / "dist"
-    return {
-        p.relative_to(dist).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in sorted(dist.rglob("*"))
-        if p.is_file()
-        and p.name != "manifest.json"
-        and not _NON_PORTABLE_DIST.search(str(p.relative_to(dist)))
-    }
-
-
 async def _await_operation(env: GraphRunPlaneEnv, run_id: str, op_id: str) -> dict[str, Any]:
     """等回滚操作收尾（成功或失败都返回记录）。"""
     deadline = time.monotonic() + _TIMEOUT_S
     while True:
-        record = env.driver_of(run_id).state.operation(op_id)
+        # 操作在运行时的驱动实例里推进（插件注册表里的实例可能已被重建，不是同一个对象）
+        record = env.coord.get_runtime(run_id).driver.state.operation(op_id)
         if record is not None and record.get("phase") in ("succeeded", "failed"):
             return record
         assert time.monotonic() < deadline, f"操作 {op_id} 未收尾：{x0._node_status(env, run_id)}"
         await asyncio.sleep(0.02)
 
 
-# ── 导出（B2 原型）──────────────────────────────────────────────
+# ── 导出（产品：RunStateExporter，经协调器公开面）─────────────────
 
 
 async def _paused_at_cp1_gate(env: GraphRunPlaneEnv) -> str:
@@ -210,91 +153,47 @@ async def _paused_at_cp1_gate(env: GraphRunPlaneEnv) -> str:
     return run_id
 
 
-def _live_scopes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """活动 / 待集成的非根作用域行（有 worktree 的那类；根检出的未提交状态由集成线落账承接）。"""
-    return [r for r in rows if r["scope_kind"] != "root" and r["state"] in _LIVE_SCOPES]
-
-
 def _dir_bytes(path: Path) -> int:
     """目录下全部文件字节数（体量测量 (d)）。"""
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) if path.exists() else 0
 
 
 async def _export_state(env: GraphRunPlaneEnv, run_id: str, dest: Path) -> _Export:
-    """§8.1 / §8.2 原型（B2 ``RunStateExporter``）。一致性 = quiescent：调用方先暂停。
-
-    读 8 张表（成员列表 config_json 剥 env_overrides / hooks）；复制 run 根 program/、definition/
-    （skills.json 在入口 skill 根时带 program_ref.parents[2]）、agents/（YAML agents_dir 相对
-    agents_dir_base）、user_prompt.md、oplog.json、tree-config.json；活动作用域的未提交状态经临时
-    索引落到 refs/archive/<作用域>/wip（不动作用域分支与索引）；``git bundle create --all``。
-    """
+    """产品导出 + 实验视图：归档挪到 run 根之外（随后的 delete_run 会删 run 根），解包一次供比对。"""
     run = await env.store.get(run_id)
     assert run.status == "paused"
-    db, root = env.store.db_path, f"{run_id}-root"
-    m = "SELECT session_id FROM run_sessions WHERE run_id = ?"
-    t = "SELECT scope_id FROM scopes WHERE root_scope_id = ? UNION SELECT ?"
-    queries = {
-        "runs": ("SELECT * FROM runs WHERE run_id = ?", (run_id,)),
-        "run_sessions": ("SELECT * FROM run_sessions WHERE run_id = ?", (run_id,)),
-        "sessions": (f"SELECT * FROM sessions WHERE id IN ({m})", (run_id,)),
-        "run_driver_state": ("SELECT * FROM run_driver_state WHERE run_id = ?", (run_id,)),
-        "run_events": ("SELECT * FROM run_events WHERE run_id = ? ORDER BY id", (run_id,)),
-        "handoff_relations": (
-            f"SELECT * FROM handoff_relations WHERE from_session_id IN ({m}) OR to_session_id IN ({m})",
-            (run_id,) * 2,
-        ),
-        "scopes": ("SELECT * FROM scopes WHERE root_scope_id = ? ORDER BY seq", (root,)),
-        "scope_checkpoints": (
-            f"SELECT * FROM scope_checkpoints WHERE scope_id IN ({t}) OR parent_scope_id IN ({t})",
-            (root,) * 4,
-        ),
+    result = await env.coord.export_run(run_id, with_state=True)
+    dest.mkdir(parents=True)
+    archive = dest / _STATE
+    shutil.copyfile(Path(result["path"], _STATE), archive)
+    files = _read_state(archive)
+    for name, data in files.items():
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    ledger = json.loads(files["ledger.json"])
+    tables = {
+        "runs": [ledger["run"]],
+        "run_sessions": ledger["run_sessions"],
+        "sessions": ledger["sessions"],
+        "run_driver_state": [ledger["driver_state"]] if ledger["driver_state"] else [],
+        "run_events": ledger["run_events"],
+        "handoff_relations": ledger["handoff_relations"],
+        "scopes": ledger["scopes"],
+        "scope_checkpoints": ledger["scope_checkpoints"],
     }
-    tables = {table: _rows(db, *query) for table, query in queries.items()}
-    for row in tables["sessions"]:  # §8.8：凭据与 hook 设置不进归档
-        config = json.loads(row["config_json"])
-        for key in ("env_overrides", "hooks"):
-            config.pop(key, None)
-        row["config_json"] = json.dumps(config)
     work_dir = Path(run.work_dir).resolve()
     run_root, entry = env.coord.run_data_root(run_id), Path(run.program_ref)
     tree_dir = work_dir / ".workflow-controller" / "scopes" / run_id
     blob = json.loads(tables["run_driver_state"][0]["blob"])
-    dest.mkdir(parents=True)
-    shutil.copytree(run_root / "program", dest / "program")
-    if (entry.parent.parent / "skills.json").is_file():  # cannbot 约定标记：带 $SKILLS 根
-        shutil.copytree(entry.parents[2], dest / "definition")
-    config = yaml.safe_load((run_root / "program" / entry.name).read_text(encoding="utf-8")) or {}
-    agents_dir = Path(str(config.get("agents_dir", "../agents")))
-    agents_src = (
-        agents_dir if agents_dir.is_absolute() else Path(blob["agents_dir_base"]) / agents_dir
-    )
-    shutil.copytree(agents_src.resolve(), dest / "agents")
-    shutil.copyfile(blob["user_prompt_path"], dest / "user_prompt.md")
-    repo_dir = tree_dir / "repo.git"
-    for row in _live_scopes(tables["scopes"]):  # WIP 进包
-        workspace = Path(row["workspace_ref"].rpartition("|")[0])
-        temp_index = repo_dir / f"index.wip-{uuid.uuid4().hex}"
-        try:
-            _git("add", "-A", "--force", cwd=workspace, GIT_INDEX_FILE=temp_index)
-            wip_tree = _git("write-tree", cwd=workspace, GIT_INDEX_FILE=temp_index).strip()
-        finally:
-            temp_index.unlink(missing_ok=True)
-        commit = _git(
-            "commit-tree", wip_tree, "-p", "HEAD", "-m", f"wip {row['scope_id']}", cwd=workspace
-        ).strip()
-        _git("update-ref", f"refs/archive/{row['scope_id']}/wip", commit, GIT_DIR=repo_dir)
-    (dest / "workspace").mkdir()
-    bundle = dest / "workspace" / "repo.bundle"
-    _git("bundle", "create", str(bundle), "--all", GIT_DIR=repo_dir)
-    for name in ("oplog.json", "tree-config.json"):
-        shutil.copyfile(tree_dir / name, dest / "workspace" / name)
     return _Export(
         run_id=run_id,
+        archive=archive,
         tables=tables,
         files=dest,
         workspace_json={
-            "tree-config": _read_json(tree_dir / "tree-config.json"),
-            "oplog": _read_json(tree_dir / "oplog.json"),
+            "tree-config": json.loads(files["workspace/tree-config.json"]),
+            "oplog": json.loads(files["workspace/oplog.json"]),
             "status": _read_json(work_dir / ".workflow" / "status.json"),
         },
         origins={
@@ -307,7 +206,7 @@ async def _export_state(env: GraphRunPlaneEnv, run_id: str, dest: Path) -> _Expo
             "user_prompt_path": blob["user_prompt_path"],
         },
         sizes={
-            "repo.bundle": bundle.stat().st_size,
+            "repo.bundle": len(files["workspace/repo.bundle"]),
             "work_dir": _dir_bytes(work_dir),
             "scopes": _dir_bytes(tree_dir.parent),
         },
@@ -326,237 +225,6 @@ def _export_hits(export: _Export) -> set[str]:
 def _a_side_prefixes(export: _Export) -> tuple[str, ...]:
     """A 侧三类路径前缀：工作目录、run 根、仓内 skills（program_ref 与 agents 都在其下）。"""
     return (export.origins["work_dir_resolved"], export.origins["run_root"], str(x0.SKILLS_DIR))
-
-
-# ── 导入（B1 / B3 原型）────────────────────────────────────────
-
-
-def _path_map(
-    export: _Export, env: GraphRunPlaneEnv, new_run_id: str, work_dir: str
-) -> dict[str, str]:
-    """§8.4 改写表（旧 → 新）。有 definition/ 时 program_ref 指进去，$SKILLS 才落在包内；
-    agents_dir_base 随 program_ref 的目录走（它是相对 agents_dir 的解析基准，不是 agents 目录）。"""
-    run_root, o = env.coord.run_data_root(new_run_id), export.origins
-    entry = Path(o["program_ref"])
-    if (export.files / "definition").is_dir():
-        program = (
-            run_root / "definition" / entry.parents[1].name / entry.relative_to(entry.parents[1])
-        )
-    else:
-        program = run_root / "program" / entry.name
-    return {
-        o["work_dir"]: work_dir,
-        o["work_dir_resolved"]: work_dir,
-        o["run_root"]: str(run_root),
-        o["tree_dir"]: f"{work_dir}/.workflow-controller/scopes/{new_run_id}",
-        o["program_ref"]: str(program),
-        o["agents_dir_base"]: str(program.parent),
-        o["user_prompt_path"]: f"{work_dir}/.workflow/{new_run_id}/user_prompt.md",
-    }
-
-
-def _rebase_blob(blob: dict[str, Any], path_map: dict[str, str]) -> dict[str, Any]:
-    """§8.4 第 2、3 处原型（B3 ``rebase_snapshot`` 钩子）：改写驱动快照里的路径字段。"""
-    rebased = dict(blob)
-    for key in ("yaml_path", "work_dir", "agents_dir_base", "user_prompt_path"):
-        if rebased.get(key):
-            rebased[key] = _remap(rebased[key], path_map)
-    variables = dict(rebased.get("variables") or {})
-    for key in ("WORK_DIR", "USER_PROMPT"):  # 调用方传过才存在；本实验的快照里没有
-        if variables.get(key):
-            variables[key] = _remap(variables[key], path_map)
-    rebased["variables"] = variables
-    state = dict(rebased.get("state") or {})
-    for group in ("nodes", "retired_instances"):
-        instances = dict(state.get(group) or {})
-        for info in instances.values():
-            if isinstance(info, dict) and info.get("workspace_path"):
-                info["workspace_path"] = _remap(info["workspace_path"], path_map)
-        state[group] = instances
-    rebased["state"] = state
-    return rebased
-
-
-def _import_workspace(
-    env: GraphRunPlaneEnv, export: _Export, *, new_run_id: str, work_dir: Path, status_mode: str
-) -> dict[str, str]:
-    """§8.3 步 1–4 原型（B3 ``RunRestoreService``）。
-
-    步 1：``git bundle verify``（须在仓内执行，故先建空私有仓；sha256 与 format_version 门留给 B3）。
-    步 2：工作目录须不存在或为空。步 4：引用从 bundle 恢复；tree-config.json（root_dir 改写）与
-    oplog.json 落树目录；根检出；program/、definition/、agents/ 到 run 根；新 user_prompt.md；
-    status.json 按 status_mode 处理后提交到集成线（落账）；重建活动作用域 worktree 并应用 WIP。
-    status_mode（第 (g) 项两种试法）：``rewrite`` = 三键改写为新值；``republish`` = 删除，留给
-    graph 在 recover 时重新发布。
-    """
-    if work_dir.exists() and any(work_dir.iterdir()):
-        raise RuntimeError(f"步 2：工作目录已存在且非空：{work_dir}")
-    work_dir = work_dir.resolve()
-    work_dir.mkdir(parents=True)
-    path_map = _path_map(export, env, new_run_id, str(work_dir))
-    files = export.files
-    bundle = files / "workspace" / "repo.bundle"
-    repo_dir = work_dir / ".workflow-controller" / "scopes" / new_run_id / "repo.git"
-    _git("init", "--quiet", "--bare", str(repo_dir))
-    _git("bundle", "verify", str(bundle), GIT_DIR=repo_dir)
-    # 私有仓配置同 repository._init_bare_repo
-    _git("config", "core.hooksPath", "", GIT_DIR=repo_dir)
-    _git("config", "core.autocrlf", "false", GIT_DIR=repo_dir)
-    (repo_dir / "info").mkdir(exist_ok=True)
-    (repo_dir / "info" / "attributes").write_text("* -text -filter\n", encoding="utf-8")
-    _git("symbolic-ref", "HEAD", "refs/heads/integration/line", GIT_DIR=repo_dir)
-    _git("fetch", "--quiet", str(bundle), "refs/*:refs/*", GIT_DIR=repo_dir)
-    tree_config = {**export.workspace_json["tree-config"], "root_dir": str(work_dir)}
-    (repo_dir.parent / "tree-config.json").write_text(
-        json.dumps(tree_config, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    shutil.copyfile(files / "workspace" / "oplog.json", repo_dir.parent / "oplog.json")
-    root_git = {"GIT_DIR": repo_dir, "GIT_WORK_TREE": work_dir}
-    _git("read-tree", "-u", "--reset", "refs/heads/integration/line", **root_git)
-    run_root = env.coord.run_data_root(new_run_id)
-    for name in ("program", "definition", "agents"):
-        if (files / name).is_dir():
-            shutil.copytree(files / name, run_root / name)
-    old_prompt = Path(export.origins["user_prompt_path"]).relative_to(
-        Path(export.origins["work_dir_resolved"])
-    )
-    new_prompt = work_dir / ".workflow" / new_run_id / "user_prompt.md"
-    new_prompt.parent.mkdir(parents=True)
-    shutil.copyfile(files / "user_prompt.md", new_prompt)
-    (work_dir / old_prompt).unlink()
-    status = work_dir / ".workflow" / "status.json"
-    if status_mode == "rewrite":
-        values = {k: _remap(v, path_map) for k, v in _read_json(status).items()}
-        status.write_text(json.dumps(values, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    else:
-        status.unlink()
-    _git(
-        "add",
-        "-A",
-        "--force",
-        "--",
-        ".",
-        ":(exclude).git",
-        ":(exclude).workflow-controller",
-        **root_git,
-    )
-    _git(
-        "commit",
-        "--quiet",
-        "--allow-empty",
-        "--message",
-        "restore: rebind workflow status",
-        **root_git,
-    )
-    # 重建活动作用域 worktree 并应用 WIP（索引回到分支头，WIP 留作未提交改动）
-    for row in _live_scopes(export.tables["scopes"]):
-        path, _, branch = _remap(row["workspace_ref"], path_map).rpartition("|")
-        workspace = Path(path)
-        workspace.parent.mkdir(parents=True, exist_ok=True)
-        _git("worktree", "add", "--quiet", str(workspace), branch, GIT_DIR=repo_dir)
-        wip = f"refs/archive/{row['scope_id']}/wip"
-        if _git("for-each-ref", "--format=%(objectname)", wip, GIT_DIR=repo_dir).strip():
-            _git("read-tree", "-u", "--reset", wip, cwd=workspace)
-            _git("reset", "--quiet", cwd=workspace)
-    return path_map
-
-
-def _import_ledger(
-    db_path: Path, export: _Export, *, new_run_id: str, path_map: dict[str, str]
-) -> None:
-    """§8.3 步 5 原型（B1 ``import_ledger_slice``）：``BEGIN IMMEDIATE`` 单事务写 8 张表，改键。"""
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("BEGIN IMMEDIATE")
-        for table in _SLICE_TABLES:
-            columns = [c[1] for c in conn.execute(f"PRAGMA table_info({table})")]
-            if table == "run_events":
-                columns = [c for c in columns if c != "id"]  # 让新库自行编号
-            for row in export.tables[table]:
-                values = _rekey(table, dict(row), export.run_id, new_run_id, path_map)
-                conn.execute(
-                    f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
-                    [values.get(c) for c in columns],
-                )
-        conn.execute("COMMIT")
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
-
-
-def _rekey(
-    table: str, row: dict[str, Any], old_run_id: str, new_run_id: str, path_map: dict[str, str]
-) -> dict[str, Any]:
-    """单行改键：run_id、作用域根、§8.4 第 1、4、5 处的路径列、检查点行的树根与根作用域标识。
-
-    checkpoint_id 的值不变（复合主键按树根限定，B1）；scope_checkpoints.root_scope_id 随树根换新。
-    """
-    old_root, new_root = f"{old_run_id}-root", f"{new_run_id}-root"
-    row = dict(row)
-    if "run_id" in row:
-        row["run_id"] = new_run_id
-    if table == "runs":
-        row["program_ref"] = _remap(row["program_ref"], path_map)
-        row["work_dir"] = _remap(row["work_dir"], path_map)
-        labels = {**json.loads(row["labels"]), "parent_run_id": old_run_id, "origin": "restored"}
-        row["labels"] = json.dumps(labels)
-        row["status"] = "paused"  # status_override：非终态一律落暂停态
-    elif table == "run_driver_state":
-        row["blob"] = json.dumps(_rebase_blob(json.loads(row["blob"]), path_map))
-    elif table == "sessions":
-        config = json.loads(row["config_json"])
-        if config.get("cwd"):
-            config["cwd"] = _remap(config["cwd"], path_map)
-        row["config_json"] = json.dumps(config)
-    elif table == "scopes":
-        row["root_scope_id"] = new_root
-        # 根行 scope_id 与子行 parent_scope_id 都带 run 标识
-        for key in ("scope_id", "parent_scope_id"):
-            if row[key]:
-                row[key] = row[key].replace(old_root, new_root)
-        if row["workspace_ref"]:
-            row["workspace_ref"] = _remap(row["workspace_ref"], path_map)
-    elif table == "scope_checkpoints":
-        row["root_scope_id"] = new_root
-        for key in ("checkpoint_id", "scope_id", "parent_scope_id"):
-            if row[key]:
-                row[key] = row[key].replace(old_root, new_root)
-    return row
-
-
-async def _restore(
-    env: GraphRunPlaneEnv, export: _Export, dest: Path, *, status_mode: str
-) -> tuple[str, Path, dict[str, str]]:
-    """§8.3 全五步的编排原型：铸新身份（步 3）→ 步 1–4 → 步 5 → ``recover_at_boot``（boot 恢复单路径）。"""
-    new_run_id = uuid.uuid4().hex[:12]
-    await env.store.list_runs()  # 空实例的 boot 装配：先建 schema
-    path_map = _import_workspace(
-        env, export, new_run_id=new_run_id, work_dir=dest, status_mode=status_mode
-    )
-    _import_ledger(env.store.db_path, export, new_run_id=new_run_id, path_map=path_map)
-    await env.recover()
-    assert (await env.store.get(new_run_id)).status == "paused"
-    return new_run_id, dest.resolve(), path_map
-
-
-# ── 断言辅助 ───────────────────────────────────────────────────
-
-
-def _node_facts(nodes: dict[str, Any]) -> dict[str, tuple]:
-    """节点态可比切片（状态、代次、尝试数、作用域标识）。恢复语义：GraphState 构造时把快照里的
-    running 落成 stopped 断点（与原地 boot 恢复相同），比较前归一。"""
-    return {
-        n: (
-            "stopped" if i["status"] == "running" else i["status"],
-            i["gen"],
-            i["attempts"],
-            i["workspace_scope_id"],
-        )
-        for n, i in nodes.items()
-    }
 
 
 def _restored_hits(env: GraphRunPlaneEnv, run_id: str, export: _Export) -> set[str]:
@@ -579,6 +247,55 @@ def _restored_hits(env: GraphRunPlaneEnv, run_id: str, export: _Export) -> set[s
     return _hits(payloads, _a_side_prefixes(export))
 
 
+# ── 恢复（产品：RunRestoreService，经协调器公开面）────────────────
+
+
+async def _restore(
+    env: GraphRunPlaneEnv, export: _Export, dest: Path
+) -> tuple[str, Path, dict[str, str]]:
+    """§8.3 全五步的产品入口 ``RunCoordinator.restore_run``。
+
+    返回 (新 run_id, 新 work_dir, 重定位后的六个路径事实)——最后一个是记录与快照里应出现的新值，
+    供各处断言；恢复后 run 停在暂停态、驱动已重建。
+    """
+    result = await env.coord.restore_run(export.archive, work_dir=str(dest))
+    run = await env.store.get(result.run_id)
+    snapshot = await env.coord.load_driver_snapshot(run.run_id)
+    assert run.status == "paused"
+    run_root = env.coord.run_data_root(run.run_id)
+    return (
+        run.run_id,
+        Path(run.work_dir),
+        {
+            "work_dir": run.work_dir,
+            "work_dir_resolved": run.work_dir,
+            "run_root": str(run_root),
+            "tree_dir": str(Path(run.work_dir) / ".workflow-controller" / "scopes" / run.run_id),
+            "program_ref": run.program_ref,
+            "agents_dir_base": snapshot["agents_dir_base"],
+            "user_prompt_path": snapshot["user_prompt_path"],
+        },
+    )
+
+
+async def _emulate_republish(env: GraphRunPlaneEnv, run_id: str) -> None:
+    """(g)(ii) 的反例演示：产品恢复只采用"重写三键"。这里把已恢复的 status.json 从集成线上摘掉
+    （删文件并提交），再让 graph 重建驱动时重新发布——复现 B0 实验里"删除后由 graph 重新发布"
+    的终局：值正确，但文件未跟踪。"""
+    run = await env.store.get(run_id)
+    work_dir = Path(run.work_dir)
+    repo = WorkspaceRepository(work_dir, run_id)
+    (work_dir / ".workflow" / "status.json").unlink()
+    for args in (
+        ["add", "-A", "--force", "--", ".workflow/status.json"],
+        ["commit", "--quiet", "--message", "emulate: untrack workflow status"],
+    ):
+        await run_git(args, git_dir=repo.repo_dir, work_tree=work_dir, cwd=work_dir)
+    # 内存实例优先：先清掉注册表里的实例，restore_driver 才会按快照重建并重新发布
+    getattr(env.plugin, "_drivers").pop(run_id, None)
+    env.plugin.restore_driver(run, await env.coord.load_driver_snapshot(run_id))
+
+
 async def _probe_rollback(env: GraphRunPlaneEnv, run_id: str) -> dict[str, Any]:
     """对已集成的 write-design 请求回滚并等收尾（根检出干净才会走到集成线回退）。"""
     epoch = env.node_info(run_id, "write-design")["workspace_scope_epoch"]
@@ -594,24 +311,18 @@ async def _probe_rollback(env: GraphRunPlaneEnv, run_id: str) -> dict[str, Any]:
     return await _await_operation(env, run_id, "probe-root-clean")
 
 
-def _edit_branch_count(work_root: Path, count: int) -> None:
-    """评审者改设计：两份设计文件一起改（CP1 / CP3 校验器要求它们自洽）。"""
-    design_path = work_root / "design" / "design.json"
-    design = _read_json(design_path)
-    design["branch_count"] = count
-    design_path.write_text(json.dumps(design, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    doc_path = work_root / "design" / "DESIGN.md"
-    doc_path.write_text(
-        doc_path.read_text(encoding="utf-8").replace("branch_count = 3", f"branch_count = {count}"),
-        encoding="utf-8",
-    )
-
-
-async def _assert_skills_relocated(env: GraphRunPlaneEnv, run_id: str, work_root: Path) -> None:
-    """(f)：续跑后 $SKILLS 落在 <run 根>/definition，历史产物 env.json 仍是 A 侧路径。"""
-    definition = str(env.coord.run_data_root(run_id) / "definition")
-    assert _read_json(work_root / "op" / "build.json")["skills_root"].startswith(definition)
-    assert _read_json(work_root / "env.json")["skills_root"] == str(x0.SKILLS_DIR.resolve())
+def _node_facts(nodes: dict[str, Any]) -> dict[str, tuple]:
+    """节点态可比切片（状态、代次、尝试数、作用域标识）。恢复语义：GraphState 构造时把快照里的
+    running 落成 stopped 断点（与原地 boot 恢复相同），比较前归一。"""
+    return {
+        n: (
+            "stopped" if i["status"] == "running" else i["status"],
+            i["gen"],
+            i["attempts"],
+            i["workspace_scope_id"],
+        )
+        for n, i in nodes.items()
+    }
 
 
 async def _await_completed(env: GraphRunPlaneEnv, run_id: str) -> None:
@@ -620,7 +331,7 @@ async def _await_completed(env: GraphRunPlaneEnv, run_id: str) -> None:
     assert run.status == "completed", x0._node_status(env, run_id)
 
 
-# ── 实验 ───────────────────────────────────────────────────────
+# ── 实验（产品代码复现）─────────────────────────────────────────
 
 
 async def test_restore_resume_completes(tmp_path: Path) -> None:
@@ -649,18 +360,15 @@ async def test_restore_resume_completes(tmp_path: Path) -> None:
     )[0]
     assert residual == {"scopes": 0, "checkpoints": 0}
 
-    # (g)(i) 三键改写：恢复后根检出干净
+    # (g)(i) 产品恢复（三键重写）：恢复后根检出干净
     b = _env(tmp_path / "b")
-    new_id, work_root, path_map = await _restore(
-        b, export, tmp_path / "b" / "wd", status_mode="rewrite"
-    )
+    new_id, work_root, relocated = await _restore(b, export, tmp_path / "b" / "wd")
     assert await _root_clean(work_root, new_id)
     # (a) 八处全部落在新路径，记录与工作区文件里没有 A 侧路径
     run, driver = await b.store.get(new_id), b.driver_of(new_id)
     run_root = b.coord.run_data_root(new_id)
     snapshot = await b.coord.load_driver_snapshot(new_id)
     exported_state = json.loads(export.tables["run_driver_state"][0]["blob"])["state"]
-    cp1_scope = Path(exported_state["nodes"]["cp1-hold"]["workspace_path"]).name
     assert (run.status, run.labels["parent_run_id"], run.labels["origin"]) == (
         "paused",
         export.run_id,
@@ -671,16 +379,16 @@ async def test_restore_resume_completes(tmp_path: Path) -> None:
         f"{run_root}/definition/mini-registry-invoke/workflows/{x0.ENTRY.name}",
     )
     assert {k: snapshot[k] for k in ("work_dir", "agents_dir_base", "user_prompt_path")} == {
-        k: path_map[export.origins[k]] for k in ("work_dir", "agents_dir_base", "user_prompt_path")
+        k: relocated[k] for k in ("work_dir", "agents_dir_base", "user_prompt_path")
     }
     # agents_dir_base 是相对 agents_dir 的解析基准：随 program_ref 的目录走，agents 才解析到 <run 根>/agents
     assert (driver.agents_dir, driver.yaml_path) == (
         run_root / "agents",
         run_root / "program" / x0.ENTRY.name,
     )
-    assert (
-        snapshot["state"]["nodes"]["cp1-hold"]["workspace_path"]
-        == f"{work_root}/.workflow-controller/scopes/{new_id}/workspaces/{cp1_scope}"
+    cp1_scope = Path(exported_state["nodes"]["cp1-hold"]["workspace_path"]).name
+    assert snapshot["state"]["nodes"]["cp1-hold"]["workspace_path"] == (
+        f"{relocated['tree_dir']}/workspaces/{cp1_scope}"
     )
     scopes = await b.coord.list_run_scopes(new_id)
     assert [s["scope_id"] for s in scopes] == [
@@ -705,11 +413,10 @@ async def test_restore_resume_completes(tmp_path: Path) -> None:
     assert _node_facts(live["nodes"]) == _node_facts(exported_state["nodes"])
     assert await b.coord.list_run_sessions(new_id) == []  # 纯 bash 工作流无成员
 
-    # (e) 同一实例二次导入不再撞主键（B1：scope_checkpoints 复合主键按树根限定）：纯 bash 工作流
+    # (e) 同一实例二次恢复不再撞主键（B1：scope_checkpoints 复合主键按树根限定）：纯 bash 工作流
     # 无成员会话，第二个新 run_id 导入成功，两棵树各持全部检查点行、checkpoint_id 的值不变
-    other = uuid.uuid4().hex[:12]
-    _import_ledger(b.store.db_path, export, new_run_id=other, path_map=path_map)
-    assert _rows(b.store.db_path, "SELECT COUNT(*) AS n FROM runs")[0]["n"] == 2
+    other, _, _ = await _restore(b, export, tmp_path / "b" / "wd-other")
+    assert _rows(b.store.db_path, "SELECT COUNT(*) AS n FROM runs")[0]["n"] == 2  # 同实例两个 run
     expected_ids = [
         r["checkpoint_id"].replace(export.run_id, new_id)
         for r in export.tables["scope_checkpoints"]
@@ -730,9 +437,8 @@ async def test_restore_resume_completes(tmp_path: Path) -> None:
 
     # (g)(ii) 删除后由 graph 重新发布：值正确，但根检出不干净，回滚被拒
     c = _env(tmp_path / "c")
-    republished, republished_root, _ = await _restore(
-        c, export, tmp_path / "c" / "wd", status_mode="republish"
-    )
+    republished, republished_root, _ = await _restore(c, export, tmp_path / "c" / "wd")
+    await _emulate_republish(c, republished)
     status = _read_json(republished_root / ".workflow" / "status.json")
     assert (status["workflow"], await _root_clean(republished_root, republished)) == (
         (await c.store.get(republished)).program_ref,
@@ -756,7 +462,7 @@ async def test_restore_rollback_matches_baseline(tmp_path: Path) -> None:
     export = await _export_state(a, await _paused_at_cp1_gate(a), tmp_path / "state")
     await a.coord.delete_run(export.run_id)
     b = _env(tmp_path / "b")
-    run_id, work_root, _ = await _restore(b, export, tmp_path / "b" / "wd", status_mode="rewrite")
+    run_id, work_root, _ = await _restore(b, export, tmp_path / "b" / "wd")
     x0._release_cp2(work_root)
     await b.coord.resume_run(run_id)
 
@@ -785,7 +491,7 @@ async def test_restore_rollback_matches_baseline(tmp_path: Path) -> None:
     # 空实例上改设计、放行、续跑，产物与基线相同
     after = await _export_state(b, run_id, tmp_path / "state-after-rollback")
     c = _env(tmp_path / "c")
-    rid2, root2, _ = await _restore(c, after, tmp_path / "c" / "wd", status_mode="rewrite")
+    rid2, root2, _ = await _restore(c, after, tmp_path / "c" / "wd")
     live2 = c.driver_of(rid2).state.snapshot()
     assert (
         live2["gen_high_water"],
