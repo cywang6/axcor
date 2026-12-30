@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
 # 用户 .git 在基线树中的保留路径：避开 git 保留名，恢复端可按需还原
 INNER_GIT_RESERVED_PATH = ".workflow-controller-inner-git"
@@ -97,6 +97,12 @@ _GIT_COMMON_ARGS = (
 # 需要显式管控的分离环境变量（先剥掉环境残留再按需注入）
 _SEPARATED_GIT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 
+# WIP 归档提交的固定时间：同一作用域同一状态重复归档得到同一提交号，归档 bundle 字节可重现
+_WIP_DATE_ENV = {
+    "GIT_AUTHOR_DATE": "1970-01-01T00:00:00+00:00",
+    "GIT_COMMITTER_DATE": "1970-01-01T00:00:00+00:00",
+}
+
 
 def _escape_scope_key(scope_key: str) -> str:
     """作用域键转义为合法且互不冲突的分支名/目录名组件。"""
@@ -115,8 +121,9 @@ def _git_env(
     git_dir: Path | None = None,
     work_tree: Path | None = None,
     index_file: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """git 子进程环境：剥掉分离变量残留后按需注入，并带统一提交身份。"""
+    """git 子进程环境：剥掉分离变量残留后按需注入，并带统一提交身份；extra_env 最后覆盖。"""
     env = dict(os.environ)
     for var in _SEPARATED_GIT_VARS:
         env.pop(var, None)
@@ -127,6 +134,7 @@ def _git_env(
     if index_file is not None:
         env["GIT_INDEX_FILE"] = str(index_file)
     env.update(_GIT_IDENTITY_ENV)
+    env.update(extra_env or {})
     return env
 
 
@@ -156,6 +164,7 @@ async def start_git(
     work_tree: Path | None = None,
     index_file: Path | None = None,
     cwd: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> asyncio.subprocess.Process:
     """按分离环境约定启动 git 子进程（带公共开关，三条标准流接管道）；git 缺失显式抛错。"""
     # git 取调用时的绝对路径（G.EDV.05）：PATH 可能在导入后变化，不在导入时缓存
@@ -168,7 +177,7 @@ async def start_git(
             *_GIT_COMMON_ARGS,
             *args,
             cwd=str(cwd) if cwd is not None else None,
-            env=_git_env(git_dir, work_tree, index_file),
+            env=_git_env(git_dir, work_tree, index_file, extra_env),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -185,10 +194,16 @@ async def run_git(
     index_file: Path | None = None,
     cwd: Path | None = None,
     input_bytes: bytes | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> bytes:
     """启动 git 子进程并等待结束：成功返回 stdout 原始字节，非零退出显式抛错（带退出码与 stderr 尾部）。"""
     proc = await start_git(
-        args, git_dir=git_dir, work_tree=work_tree, index_file=index_file, cwd=cwd
+        args,
+        git_dir=git_dir,
+        work_tree=work_tree,
+        index_file=index_file,
+        cwd=cwd,
+        extra_env=extra_env,
     )
     stdout_bytes, stderr_bytes = await proc.communicate(input_bytes)
     if proc.returncode != 0:
@@ -253,6 +268,7 @@ class WorkspaceRepository:
         index_file: Path | None = None,
         cwd: Path | None = None,
         stdin_text: str | None = None,
+        extra_env: Mapping[str, str] | None = None,
     ) -> str:
         """执行 git 子进程并返回 stdout 文本。"""
         stdin_bytes = (
@@ -265,6 +281,7 @@ class WorkspaceRepository:
             index_file=index_file,
             cwd=cwd,
             input_bytes=stdin_bytes,
+            extra_env=extra_env,
         )
         # stdout 可能再经 stdin 交给 git（ls-files 输出进 update-index/checkout）：
         # surrogateescape 保证非 UTF-8 路径字节可往返
@@ -380,6 +397,48 @@ class WorkspaceRepository:
         branch = self.scope_branch_for(scope_key)
         if await self.resolve_ref(f"refs/heads/{branch}") is not None:
             await self._run_repo_git(["branch", "-D", branch])
+
+    async def archive_wip(self, scope_key: str, workspace_path: Path) -> str:
+        """把作用域工作区的当前状态（含未提交改动）落成 WIP 提交，写到 ``refs/archive/<作用域键>/wip``。
+
+        经临时索引 ``add -A --force`` → ``write-tree`` → ``commit-tree -p HEAD``：不动作用域
+        分支、工作区索引与工作区文件。提交时间固定（``_WIP_DATE_ENV``），同一状态重复归档
+        得到同一提交号——状态归档确定性的一部分。返回 WIP 提交号。
+        """
+        temp_index = self.repo_dir / f"index.wip-{uuid.uuid4().hex}"
+        try:
+            await self._run_git(["add", "-A", "--force"], cwd=workspace_path, index_file=temp_index)
+            wip_tree = (
+                await self._run_git(["write-tree"], cwd=workspace_path, index_file=temp_index)
+            ).strip()
+        finally:
+            temp_index.unlink(missing_ok=True)
+        commit = (
+            await self._run_git(
+                ["commit-tree", wip_tree, "-p", "HEAD", "-m", f"wip {scope_key}"],
+                cwd=workspace_path,
+                extra_env=_WIP_DATE_ENV,
+            )
+        ).strip()
+        await self._run_repo_git(
+            ["update-ref", f"refs/archive/{_escape_scope_key(scope_key)}/wip", commit]
+        )
+        return commit
+
+    async def archive_bundle(self, bundle_path: Path) -> None:
+        """私有仓全引用打包（``git bundle create --all``）：基线、集成线、作用域分支、检查点与 WIP 引用。"""
+        await self._run_repo_git(["bundle", "create", str(bundle_path), "--all"])
+
+    async def read_seed_file(self, relative_path: str) -> bytes | None:
+        """读基线种子树里单个文件的字节（归档前检查用）；文件不在种子里返回 None。"""
+        try:
+            return await run_git(
+                ["show", f"{ROOT_SEED_REF}:{relative_path}"], git_dir=self.repo_dir
+            )
+        except WorkspaceRepositoryError as exc:
+            if exc.returncode == 128:  # 路径不在该树里（fatal），其余失败原样抛
+                return None
+            raise
 
     async def _init_bare_repo(self) -> None:
         """初始化裸私有仓：禁 hooks、关换行归一、HEAD 指向集成线。"""

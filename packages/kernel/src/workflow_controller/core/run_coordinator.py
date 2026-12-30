@@ -34,6 +34,7 @@ import functools
 import logging
 import shutil
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from workflow_controller.core import run_coordinator_helpers as _rc_helpers
@@ -63,6 +64,7 @@ from workflow_controller.core.run_coordinator_helpers import (
 from workflow_controller.core.run_host import KILL_GRACE_S as KILL_GRACE_S
 from workflow_controller.core.run_host import STOP_DRAIN_TIMEOUT_S as STOP_DRAIN_TIMEOUT_S
 from workflow_controller.core.run_host import RunHost
+from workflow_controller.core.run_state_export import WorkspaceArchiveHooks
 from workflow_controller.core.runs import (
     MemberResumeDeniedError,
     RunKind,
@@ -96,6 +98,7 @@ from workflow_controller.core.workspace.claims import (
     ClaimRejectedError,
 )
 from workflow_controller.core.workspace.manager import RetractTarget, ScopeQuiesceFailedError
+from workflow_controller.core.workspace.repository import WorkspaceRepository
 from workflow_controller.core.workspace.scope_ledger import tree_root_scope_id
 from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime, load_tree_config
 from workflow_controller.plugin.run_driver import (
@@ -136,9 +139,8 @@ from workflow_controller.watchdog.fault import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
     from concurrent.futures import Future, ThreadPoolExecutor
-    from pathlib import Path
 
     from workflow_controller.core.orchestrator import Orchestrator, SessionFacts
     from workflow_controller.core.run_export import RunExportService
@@ -153,6 +155,9 @@ if TYPE_CHECKING:
     from workflow_controller.plugin.run_driver import RunDriver, RunDriverFactory
 
 logger = logging.getLogger(__name__)
+
+# 带状态导出时要打 WIP 的作用域状态：有 worktree 的活动 / 待集成作用域（根检出的未提交状态由集成线承接）
+_STATE_LIVE = (ScopeState.ACTIVE, ScopeState.AWAITING_INTEGRATION)
 
 DECIDE_TIMEOUT_S = 60.0  # 单轮驱动调用（decide/snapshot 等）的超时上界
 _OP_DRIVER_WAIT_S = (
@@ -709,8 +714,10 @@ class RunCoordinator:
         archive: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
+        with_state: bool = False,
+        skills: bool = False,
     ) -> dict[str, Any]:
-        """导出 run 为 workflow bundle，产物落 run 根 export/。"""
+        """导出 run 为 workflow bundle，产物落 run 根 export/；with_state 多一个 state.tar.gz。"""
         if self._export_service is None:
             # 惰性装配：不导出不触事件库；全局 runtime 只在首次导出解析。
             # 后台导出线程各自持独立事件循环并发首导，须以线程锁守卫
@@ -724,13 +731,59 @@ class RunCoordinator:
                         self._driver_factories.get,
                         self._guarded_factory_call,
                         self._orch.config,
+                        WorkspaceArchiveHooks(
+                            tree_dir=self._state_tree_dir,
+                            archive_wip=self._archive_state_wip,
+                            archive_bundle=self._archive_state_bundle,
+                            read_seed_file=self._read_state_seed_file,
+                        ),
                     )
         return await self._export_service.export_run(
             run_id,
             archive=archive,
             progress_cb=progress_cb,
             archive_name=archive_name,
+            with_state=with_state,
+            skills=skills,
         )
+
+    # ── 带状态导出的私有仓动作（唯一执行手：工作区核心只经这里触达）──
+
+    def _state_repository(self, run: RunRecord) -> WorkspaceRepository | None:
+        """run 的工作区私有仓；无 work_dir 或私有仓不在（未开启工作区隔离）时为 None。"""
+        if not run.work_dir:
+            return None
+        repository = WorkspaceRepository(Path(run.work_dir), run.run_id)
+        return repository if repository.repo_dir.is_dir() else None
+
+    def _state_tree_dir(self, run: RunRecord) -> Path | None:
+        repository = self._state_repository(run)
+        return repository.tree_dir if repository is not None else None
+
+    async def _archive_state_wip(
+        self, run: RunRecord, scope_rows: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """活动 / 待集成的非根作用域逐个打 WIP 提交到 refs/archive/<作用域>/wip（不动作用域分支）。"""
+        repository = self._state_repository(run)
+        if repository is None:
+            return
+        for row in scope_rows:
+            if row["scope_kind"] == ScopeKind.ROOT or row["state"] not in _STATE_LIVE:
+                continue
+            path, _, _ = str(row["workspace_ref"] or "").rpartition("|")
+            if path:
+                await repository.archive_wip(str(row["scope_id"]), Path(path))
+
+    async def _archive_state_bundle(self, run: RunRecord, dest: Path) -> None:
+        repository = self._state_repository(run)
+        if repository is not None:
+            await repository.archive_bundle(dest)
+
+    async def _read_state_seed_file(self, run: RunRecord, relative_path: str) -> bytes | None:
+        repository = self._state_repository(run)
+        if repository is None:
+            return None
+        return await repository.read_seed_file(relative_path)
 
     async def pause_run(self, run_id: str) -> RunRecord:
         """暂停 run（经组控引擎）。"""

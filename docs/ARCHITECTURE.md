@@ -511,13 +511,9 @@ class RunRecord:
   `{format: 解释器}`；core 经 SDK 协议查注册表，不 import 具体插件（依赖门禁）。
   未登记格式 start_run 明确报错（格式是开放集合，定制格式的解释器走同一接口注册）。
 - **公共 API**：`POST /api/v1/runs`（201 + run_id）、`GET /api/v1/runs/{id}`（状态 +
-  sessions[]）、`GET /api/v1/runs/{id}/state`（过程详情：节点状态 + 全节点依赖表 edges + 产物文件清单 + 数据根绝对路径
-  root——读 run 数据根的 run-state.json 与目录列表，那是解释器写盘的持久真相（断点
-  重跑同源），目录列表不含宿主自身的 .workflow-controller/ 目录（不是产物也不是程序状态）；
-  edges 同样透传 run-state.json 里的
-  值（解释器写入的全节点 depends 表，供客户端按拓扑序渲染执行进度；旧数据没有则
-  null）；非 dag 格式或未落盘时 nodes 为 null；
-  run 不在账面 404）、
+  sessions[]）、`GET /api/v1/runs/{id}/state`（过程详情：run 记录 + 成员表 + 进程表 + 运行
+  指标 + 驱动投影透传——节点状态与依赖表由驱动 `projection()` 给出，不落盘——加 run 数据根
+  绝对路径 root；run 不存在 404）、
   `POST /api/v1/runs/{id}/stop`（202 已受理；经解释器 stop 停名下节点，
   解释器停完调 finish_run(run_id, "stopped") 回写终态）、
   `POST /api/v1/runs/{id}/export[?archive=zip]`（导出 cannbot workflow bundle：
@@ -533,6 +529,20 @@ class RunRecord:
   503，不落 run 任何状态）。`archive_name` 只取文件名（basename），落点限定在 run 根
   `export/` 内，绝对路径与 `..` 一律压平。路由经 CoreAPI 新增的 RunAPI
   子 API 操作，不直摸 orchestrator（依赖门禁）。
+- **带状态导出**：`POST /api/v1/runs/{id}/export` 的可选 body `{"with_state": true, "skills": true}`
+  让运行包多一个确定性的 `state.tar.gz`（内容见 `docs/specs/run-state-archive-restore.md` §2：
+  清单、记录切片、冻结程序、可选 `$SKILLS` 根、用户提示、agents、可选全局 skills、私有仓
+  bundle 与树目录簿记），`workflow.json` 的 `data` 多三个可选块 `definition`（冻结程序摘要与
+  入口）、`lineage`（`parent_run_id`，恢复产物才有）、`state`（归档 sha256 / 字节数 / 版本门）；
+  不带 `with_state` 时逐字节同旧路径。装配住 `core/run_state_export.py`（`RunStateExporter`），
+  由 `RunExportService` 在暂存目录内调用、随包一起发布；状态归档只在暂停或终态进行
+  （quiescent）——运行中 + `with_state` 在 POST 时同步 409（`running`），`with_state` / `skills`
+  不是布尔值 422。私有仓的 WIP 提交（`refs/archive/<作用域>/wip`，提交时间固定）、全引用
+  bundle 与基线种子读取经 `WorkspaceRepository` 的新方法完成，由 `RunCoordinator` 以
+  `WorkspaceArchiveHooks` 注入——导出模块不引用工作区核心，也不出现 git 子进程；agents
+  目录经驱动工厂的可选方法 `resolve_export_resources`（同一 SDK 协议文件）复用运行时翻译，
+  核心不自实现 `../agents` 回退。清单的结构约定是 `core/schemas/run-state-manifest.v1.schema.json`
+  （恢复侧校验，导出侧不校验）。
 - **与 Graph Runner 的关系**：graph 插件的 `graph_id` 维持插件级身份不动；runs 是宿主级
   公共记账（多解释器共享同一账面，消费者按 run_id 聚合）。目标形态是 graph 并入 run
   （graph_id 降级为 run 上的 label），见下文[两层协调器章程](#两层协调器章程目标架构)。

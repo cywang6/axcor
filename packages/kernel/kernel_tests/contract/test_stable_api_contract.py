@@ -238,6 +238,13 @@ _STATUS_CASES: dict[
         None,
         _refuse_export("隐式 run 不支持导出"),
     ),
+    # B2：with_state / skills 须为布尔值（运行中 + with_state 的同步 409 另有专项用例：
+    # test_export_with_state_running_run_rejected_synchronously，同一登记码不重复入表）
+    ("POST", "/api/v1/runs/{run_id}/export", 422): (
+        "/api/v1/runs/r1/export",
+        {"with_state": "yes"},
+        None,
+    ),
     ("GET", "/api/v1/runs/{run_id}/export/{task_id}", 404): (
         "/api/v1/runs/r1/export/missing",
         None,
@@ -505,6 +512,37 @@ def test_status_cases_cover_documented_stable_codes() -> None:
     missing = documented - set(_STATUS_CASES)
     extra = set(_STATUS_CASES) - documented
     assert not missing and not extra, f"缺用例={sorted(missing)}，多用例={sorted(extra)}"
+
+
+def test_export_with_state_running_run_rejected_synchronously(monkeypatch) -> None:
+    """B2：运行中 + with_state 的 409 在 POST 时同步返回（同一登记码的第二种触发条件）——不入队、不登记任务；
+    暂停态同请求受理为 200 + task_id。"""
+    from workflow_controller.api.http.routes import runs_routes as rr
+    from workflow_controller.api.run_api import RunAPI
+    from workflow_controller.core.runs import RunKind, RunStatus
+
+    monkeypatch.setattr(rr, "_run_export_task", lambda *a, **k: None)
+    monkeypatch.setattr(rr, "_start_exports_janitor_locked", lambda: None)
+    api = _fake_core_api()
+    api.run.export_refusal_reason = RunAPI.export_refusal_reason
+    api.run.export_state_refusal_reason = RunAPI.export_state_refusal_reason
+    client = TestClient(_kernel_app(api))
+    before = set(rr._EXPORT_TASKS)  # 注册表是模块级共享状态：只看本用例的差集
+    try:
+        api.run.get_run.return_value = SimpleNamespace(
+            run_id="r1", kind=RunKind.WORKFLOW, status=RunStatus.RUNNING
+        )
+        resp = client.post("/api/v1/runs/r1/export", json={"with_state": True})
+        assert resp.status_code == 409 and "running" in resp.json()["detail"]
+        assert set(rr._EXPORT_TASKS) == before
+        api.run.get_run.return_value = SimpleNamespace(
+            run_id="r1", kind=RunKind.WORKFLOW, status=RunStatus.PAUSED
+        )
+        resp = client.post("/api/v1/runs/r1/export", json={"with_state": True})
+        assert resp.status_code == 200 and resp.json()["task_id"] in set(rr._EXPORT_TASKS) - before
+    finally:
+        for task_id in set(rr._EXPORT_TASKS) - before:
+            rr._EXPORT_TASKS.pop(task_id, None)
 
 
 @pytest.mark.parametrize(

@@ -143,6 +143,11 @@ class GraphDriverFactory:
         """导出贡献：快照+事件+冻结程序翻译为 workflow bundle 方言。"""
         return exporter.build_contribution(request)
 
+    @staticmethod
+    def resolve_export_resources(request: Any) -> Any:
+        """状态导出资源面：agents 目录按运行时同一翻译规则解析（复用 translator）。"""
+        return exporter.resolve_resources(request)
+
     def create(
         self,
         run: Any,

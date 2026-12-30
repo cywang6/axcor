@@ -717,3 +717,54 @@ class TestEventsAndDelete:
 
         r = await h.client.get(f"/api/v1/runs/{run_id}")  # 其他端点照常 404
         assert r.status_code == 404
+
+
+class TestExportWithState:
+    """B2：带状态导出的 HTTP 面——运行中同步 409 且不产任务；暂停态受理；入参须为布尔。
+
+    导出任务注册表是模块级共享状态，别的用例可能留有条目：断言只看本用例前后的差集。
+    """
+
+    async def test_running_run_with_state_is_409_without_task(self, tmp_path, monkeypatch):
+        h = Harness(tmp_path)
+        run_id = await h.start_workflow()
+        monkeypatch.setattr(runs_routes, "_run_export_task", lambda *a, **k: None)
+        monkeypatch.setattr(runs_routes, "_start_exports_janitor_locked", lambda: None)
+        before = set(runs_routes._EXPORT_TASKS)
+        try:
+            assert (await h.store.get(run_id)).status == "running"
+            resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json={"with_state": True})
+            assert resp.status_code == 409
+            assert "running" in resp.json()["detail"]
+            assert set(runs_routes._EXPORT_TASKS) == before  # POST 时同步拒绝：不入队、不登记任务
+
+            # 不带 with_state 的时点快照相常受理
+            ok = await h.client.post(f"/api/v1/runs/{run_id}/export")
+            assert ok.status_code == 200 and "task_id" in ok.json()
+            assert set(runs_routes._EXPORT_TASKS) - before == {ok.json()["task_id"]}
+
+            # 暂停后带状态导出受理
+            await h.coord.pause_run(run_id)
+
+            async def paused() -> bool:
+                return (await h.store.get(run_id)).status == "paused"
+
+            await h.eventually(paused)
+            resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json={"with_state": True})
+            assert resp.status_code == 200 and "task_id" in resp.json()
+            assert set(runs_routes._EXPORT_TASKS) - before == {
+                ok.json()["task_id"],
+                resp.json()["task_id"],
+            }
+        finally:
+            for task_id in set(runs_routes._EXPORT_TASKS) - before:
+                runs_routes._EXPORT_TASKS.pop(task_id, None)
+
+    async def test_with_state_and_skills_must_be_boolean(self, tmp_path):
+        h = Harness(tmp_path)
+        run_id = await h.start_workflow()
+        before = set(runs_routes._EXPORT_TASKS)
+        for body in ({"with_state": "yes"}, {"with_state": 1}, {"skills": None}):
+            resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json=body)
+            assert resp.status_code == 422, body
+        assert set(runs_routes._EXPORT_TASKS) == before

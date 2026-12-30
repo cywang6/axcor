@@ -101,7 +101,9 @@ def _start_exports_janitor_locked() -> None:
     _arm()
 
 
-def _run_export_task(task_id: str, run_id: str, api: Any) -> None:
+def _run_export_task(
+    task_id: str, run_id: str, api: Any, *, with_state: bool = False, skills: bool = False
+) -> None:
     """后台线程跑导出；progress_cb 逐会话上报进度，cancel 中断。"""
     loop = asyncio.new_event_loop()
     try:
@@ -120,6 +122,8 @@ def _run_export_task(task_id: str, run_id: str, api: Any) -> None:
                 archive=True,
                 progress_cb=cb,
                 archive_name=f"{run_id}-bundle-{task_id}.zip",
+                with_state=with_state,
+                skills=skills,
             )
         )
         with _EXPORT_LOCK:
@@ -192,6 +196,15 @@ def _nonempty_dict_value(body: dict[str, Any], key: str) -> dict[str, Any]:
     """取非空对象字段；缺失/空对象/类型不对都视为未给（空字典）。"""
     value = body.get(key)
     return value if isinstance(value, dict) and value else {}
+
+
+def _bool_field(body: dict[str, Any], key: str) -> bool:
+    """取布尔字段（缺省 False）；给了但不是布尔值报 422（与 send 的 allow_resume 同约定）。"""
+    if key not in body:
+        return False
+    if not isinstance(body[key], bool):
+        raise HTTPException(422, f"字段 {key} 需为布尔值")
+    return body[key]
 
 
 @router.post("", status_code=201)
@@ -371,9 +384,14 @@ async def driver_op(request: Request, run_id: str) -> dict[str, Any]:
 async def export_run(request: Request, run_id: str) -> dict[str, Any]:
     """启动后台导出，立即返回 task_id；前端轮询进度后下载 zip。
 
-    同步段只做形态校验（不在账 404 / 隐式或 pending 409），真正导出在
-    后台线程执行，逐会话上报 done/total 进度。
+    同步段只做形态校验（不在账 404 / 隐式或 pending 409 / 入参 422），真正导出在
+    后台线程执行，逐会话上报 done/total 进度。body 可选：``{"with_state": true,
+    "skills": true}``——with_state 多产出一个 state.tar.gz，只在暂停或终态进行，
+    运行中同步 409（不入队）；skills 只随 with_state 生效。
     """
+    body = await _read_json_object(request, optional=True)
+    with_state = _bool_field(body, "with_state")
+    skills = _bool_field(body, "skills")
     api = get_core_api(request)
     try:
         run = await api.run.get_run(run_id)
@@ -382,6 +400,11 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
     refusal = api.run.export_refusal_reason(run)
     if refusal is not None:
         raise HTTPException(409, refusal)
+    if with_state:
+        # quiescent 门在 POST 时同步做：运行中要求带状态不进异步任务，直接 409
+        state_refusal = api.run.export_state_refusal_reason(run)
+        if state_refusal is not None:
+            raise HTTPException(409, f"带状态导出须先暂停 run（{state_refusal}）")
 
     task_id = uuid.uuid4().hex
     with _EXPORT_LOCK:
@@ -401,6 +424,7 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
     threading.Thread(
         target=_run_export_task,
         args=(task_id, run_id, api),
+        kwargs={"with_state": with_state, "skills": skills},
         daemon=True,
     ).start()
     return {"task_id": task_id}

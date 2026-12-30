@@ -22,7 +22,7 @@ related_adrs:
 
 | 路径 | 内容 | B0 实测 |
 |---|---|---|
-| `manifest.json` | `format_version`、`run_id`、`parent_run_id`、`consistency`、`entry`、`files[]`、`warnings[]` | 留 B2 |
+| `manifest.json` | `format_version`、`versions{kernel, graph, workspace}`、`run_id`、`parent_run_id`、`consistency`、`entry`、`files[]`、`warnings[]`（Schema：`core/schemas/run-state-manifest.v1.schema.json`；`entry` 有 `definition/` 时相对它，否则相对 `program/`） | B2：`RunStateExporter`（`core/run_state_export.py`）产出 |
 | `ledger.json` | 8 张表的行：`runs`、`run_sessions`、`sessions`（`config_json` 剥 `env_overrides`、`hooks`）、`run_driver_state`（blob + projection）、`run_events`、`handoff_relations`、`scopes`、`scope_checkpoints` | 纯 bash 工作流：`runs` 1 行、`run_events` 24 行、`scopes` 5 行、`scope_checkpoints` 7 行，其余 0 行 |
 | `program/` | run 根冻结副本（入口 yaml 所在目录 + `.workflow-controller-entry`） | 2 个文件 |
 | `definition/` | `$SKILLS` 根 = `program_ref.parents[2]`；存在性标记 = `program_ref.parents[1]/skills.json` | 4 个目录（入口 skill + 3 个兄弟） |
@@ -34,8 +34,10 @@ related_adrs:
 ## 3. 导出三条规则
 
 - **确定性**：路径排序、uid/gid/mtime 归零、gzip mtime 0；清单不含墙上时钟。
-- **一致性**：`quiescent`，只在暂停或终态导出；运行中要求带状态返回 409。
-- **WIP 进包**：活动 / 待集成的非根作用域用临时索引 `add -A --force` → `write-tree` → `commit-tree -p HEAD`，落 `refs/archive/<作用域>/wip`；不动作用域分支与工作区索引。根检出的未提交状态不在任何分支上，由恢复步 4 的集成线提交承接。
+- **一致性**：`quiescent`，只在暂停或终态导出；运行中要求带状态返回 409（路由在 POST 时同步拒绝，不入队）。
+- **WIP 进包**：活动 / 待集成的非根作用域用临时索引 `add -A --force` → `write-tree` → `commit-tree -p HEAD`，落 `refs/archive/<作用域>/wip`；不动作用域分支与工作区索引。WIP 提交的作者 / 提交时间固定（epoch 0），同一状态重复归档得到同一提交号——否则两次导出的 `repo.bundle` 会因提交号不同而字节不同。根检出的未提交状态不在任何分支上，由恢复步 4 的集成线提交承接。
+
+`warnings[]` 的词表（B2）：`agents_dir_unresolved`（YAML `agents_dir` 与控制器 `agents_path` 都解析不到）、`definition_too_large`（`$SKILLS` 根整树超过 64 MiB，不带）、`inner_git_config_may_contain_credentials`（基线种子里的 `.workflow-controller-inner-git/config` 或盘上保留路径含令牌形态；只检查、不改写、不拒绝）、`global_skills_unavailable`（选带全局 skills 而控制器未配 `skills_path`）、`workspace_tree_absent`（未开启工作区隔离，无私有仓，归档里没有 `workspace/`）。树拷贝（`program/`、`definition/`、`agents/`、`global_skills/`）不带 `.git` 与 `__pycache__`。
 
 `git bundle create --all` 会把 `HEAD` 与 `worktrees/<名>/HEAD` 一并写进包；恢复时用显式引用规格 `refs/*:refs/*` 取回，不用 `git clone`（clone 只取 `refs/heads/*`，会丢 `refs/checkpoints/root-seed` 与 `refs/archive/*`）。
 
@@ -80,7 +82,7 @@ related_adrs:
 
 ## 6. 版本门
 
-`format_version = kernel-{SCHEMA_VERSION}/graph-{blob.schema_version}/ws-{WORKSPACE_FORMAT_VERSION}`，恢复只认相等；不匹配 422、零写入。B1 起 `SCHEMA_VERSION = 7`（示例 `kernel-7/graph-1/ws-1`）。
+`format_version = kernel-{SCHEMA_VERSION}/graph-{blob.schema_version}/ws-{WORKSPACE_FORMAT_VERSION}`，恢复只认相等；不匹配 422、零写入。B1 起 `SCHEMA_VERSION = 7`（示例 `kernel-7/graph-1/ws-1`）。`WORKSPACE_FORMAT_VERSION` 定义在 `core/run_state_export.py`（B3 从这里 import）。`workflow.json` 的三个可选块由 `RunExportService` 填写：`data.definition.program.digest` = `sha256:` + sha256(按路径排序的 `<relpath>\0<sha256>\n` 拼接，`program/` 下) 、`.entry` 相对 `program/`；`data.lineage.parent_run_id` 取 `runs.labels`；`data.state{sha256, bytes, format_version}` 是整个 `state.tar.gz` 的事实。
 
 ## 7. `status.json` 的处理
 

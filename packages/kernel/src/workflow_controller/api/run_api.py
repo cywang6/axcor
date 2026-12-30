@@ -31,6 +31,7 @@ from workflow_controller.core.run_export import (
     RunExportFailedError,
     RunExportRefusedError,
     export_refusal_reason,
+    export_state_refusal_reason,
 )
 from workflow_controller.core.runs import (
     MemberResumeDeniedError,
@@ -126,6 +127,11 @@ class RunAPI:
     def export_refusal_reason(run: RunRecord) -> str | None:
         """run 形态拒绝的同步判定（路由层早期 409 用）；与 core 导出入口同一策略。"""
         return export_refusal_reason(run)
+
+    @staticmethod
+    def export_state_refusal_reason(run: RunRecord) -> str | None:
+        """带状态导出的同步拒绝判定（运行中 → "running"）；与 core 导出入口同一策略。"""
+        return export_state_refusal_reason(run)
 
     @staticmethod
     def _read_format(program_path: Path | str) -> str:
@@ -281,14 +287,22 @@ class RunAPI:
         archive: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
+        with_state: bool = False,
+        skills: bool = False,
     ) -> dict[str, Any]:
-        """导出 run 为 workflow bundle（幂等覆盖；形态拒绝为 409）。"""
+        """导出 run 为 workflow bundle（幂等覆盖；形态拒绝为 409）。
+
+        with_state 多产出一个 ``state.tar.gz``（运行中 → RunApiExportRefusedError），
+        ``skills`` 只随 with_state 生效（opt-in 带控制器全局 skills）。
+        """
         try:
             return await self._coord.export_run(
                 run_id,
                 archive=archive,
                 progress_cb=progress_cb,
                 archive_name=archive_name,
+                with_state=with_state,
+                skills=skills,
             )
         except RunNotFoundError as e:
             raise RunApiNotFoundError(run_id) from e

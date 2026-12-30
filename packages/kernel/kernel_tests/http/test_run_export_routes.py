@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""run 导出路由面：错误码映射、后台任务登记与进度/取消/下载约定。"""
+"""run 导出路由面：错误码映射、后台任务登记与进度/取消/下载约定；with_state 的同步 409 与入参校验。"""
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -68,16 +69,17 @@ async def test_export_endpoint_rejection_mapping() -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    def _invoke(fake_api):
+    def _invoke(fake_api, body: dict[str, Any] | None = None):
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(api=fake_api)),
+            body=AsyncMock(return_value=json.dumps(body).encode() if body is not None else b""),
         )
         return export_run(request, "r1")
 
     missing_api = SimpleNamespace(
         run=SimpleNamespace(
             get_run=AsyncMock(side_effect=RunApiNotFoundError("r1")),
-        )
+        ),
     )
     with pytest.raises(HTTPException) as ei:
         await _invoke(missing_api)
@@ -116,7 +118,10 @@ async def test_export_endpoint_starts_background_task(monkeypatch) -> None:
             export_refusal_reason=RunAPI.export_refusal_reason,
         )
     )
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(api=ok_api)))
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(api=ok_api)),
+        body=AsyncMock(return_value=b""),
+    )
     try:
         resp = await export_run(request, "r1")
         assert "task_id" in resp
@@ -124,6 +129,81 @@ async def test_export_endpoint_starts_background_task(monkeypatch) -> None:
         assert getattr(rr, "_EXPORT_TASKS")[resp["task_id"]]["status"] == "running"
     finally:
         getattr(rr, "_EXPORT_TASKS").clear()
+
+
+async def test_export_with_state_running_run_rejected_synchronously(monkeypatch) -> None:
+    """B2：运行中 + with_state → 同步 409（不入队、不登记任务）；暂停态同请求受理并把参数交给后台任务。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    started: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        rr, "_run_export_task", lambda *a, **k: started.append({"args": a, "kwargs": k})
+    )
+    monkeypatch.setattr(rr, "_start_exports_janitor_locked", lambda: None)
+
+    def _invoke(status: RunStatus, body: dict[str, Any]) -> Any:
+        api = SimpleNamespace(
+            run=SimpleNamespace(
+                get_run=AsyncMock(
+                    return_value=SimpleNamespace(kind=RunKind.WORKFLOW, status=status)
+                ),
+                export_refusal_reason=RunAPI.export_refusal_reason,
+                export_state_refusal_reason=RunAPI.export_state_refusal_reason,
+            )
+        )
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(api=api)),
+            body=AsyncMock(return_value=json.dumps(body).encode()),
+        )
+        return export_run(request, "r1")
+
+    before = set(getattr(rr, "_EXPORT_TASKS"))  # 注册表是模块级共享状态：只看本用例的差集
+    with pytest.raises(HTTPException) as ei:
+        await _invoke(RunStatus.RUNNING, {"with_state": True})
+    assert ei.value.status_code == 409
+    assert "running" in ei.value.detail
+    assert set(getattr(rr, "_EXPORT_TASKS")) == before  # 不入队、不登记任务
+    assert started == []
+
+    resp = await _invoke(RunStatus.PAUSED, {"with_state": True, "skills": True})
+    assert "task_id" in resp
+    assert set(getattr(rr, "_EXPORT_TASKS")) - before == {resp["task_id"]}
+    assert getattr(rr, "_EXPORT_TASKS")[resp["task_id"]]["run_id"] == "r1"
+    getattr(rr, "_EXPORT_TASKS").pop(resp["task_id"], None)
+    task_id = resp["task_id"]
+    assert started[0]["args"][0] == task_id and started[0]["args"][1] == "r1"
+    assert started[0]["kwargs"] == {"with_state": True, "skills": True}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"with_state": "yes"},
+        {"with_state": 1},
+        {"skills": "true"},
+    ],
+)
+async def test_export_with_state_body_must_be_boolean(body: dict[str, Any]) -> None:
+    """B2：with_state / skills 须为布尔值，否则 422（与 send 的 allow_resume 同约定）。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    api = SimpleNamespace(
+        run=SimpleNamespace(
+            get_run=AsyncMock(
+                return_value=SimpleNamespace(kind=RunKind.WORKFLOW, status=RunStatus.COMPLETED)
+            ),
+            export_refusal_reason=RunAPI.export_refusal_reason,
+        )
+    )
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(api=api)),
+        body=AsyncMock(return_value=json.dumps(body).encode()),
+    )
+    with pytest.raises(HTTPException) as ei:
+        await export_run(request, "r1")
+    assert ei.value.status_code == 422
 
 
 async def test_export_progress_cancel_download_contract(tmp_path, monkeypatch) -> None:

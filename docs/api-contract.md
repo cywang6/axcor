@@ -19,7 +19,7 @@
 | POST | `/api/v1/runs/{run_id}/restart` | 202 |
 | POST | `/api/v1/runs/{run_id}/steer` | 202 |
 | POST | `/api/v1/runs/{run_id}/driver/op` | 404, 422, 503 |
-| POST | `/api/v1/runs/{run_id}/export` | 404, 409 |
+| POST | `/api/v1/runs/{run_id}/export` | 404, 409, 422 |
 | GET | `/api/v1/runs/{run_id}/export/{task_id}` | 404 |
 | POST | `/api/v1/runs/{run_id}/export/{task_id}/cancel` | 404 |
 | GET | `/api/v1/runs/{run_id}/export/{task_id}/download` | 404, 409, 410 |
