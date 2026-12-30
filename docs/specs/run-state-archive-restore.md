@@ -10,7 +10,7 @@ related_adrs:
 
 # 运行状态归档与精确恢复技术规格（state.tar.gz 与暂停态导入）
 
-> 本文定义 axcor 侧"带状态导出"与"精确恢复"的内容、步骤与路径改写规则，并记录 B0 spike 的实验结论。B1～B4 已落地（产品落点见 §4，端点与命令见 §10）；修改须先走设计评审。跨仓背景（context-bay 不打开归档、运行包布局）见 context-bay 仓 `specs/architecture.md` §8，本文引用形如"设计稿 §8.3"。
+> 本文定义 axcor 侧"带状态导出"与"精确恢复"的内容、步骤与路径改写规则，并记录 B0 spike（§8）与 X1 跨机实验（§11）的结论。B1～B4 已落地（产品落点见 §4，端点与命令见 §10）；修改须先走设计评审。跨仓背景（context-bay 不打开归档、运行包布局）见 context-bay 仓 `specs/architecture.md` §8，本文引用形如"设计稿 §8.3"。
 
 ## 1. 目标
 
@@ -108,6 +108,8 @@ graph 重建驱动时会发布 `.workflow/status.json`，三键任一存在且�
 - 回滚经 `delete_run` 删记录行，`sqlite_sequence` 会多 1–2 行（自增主键的计数器不回退），不是残留数据。
 - A 侧 `work_dir` 含软链时（macOS `/var` → `/private/var`）：映射键取自归档里的原值字符串（`runs.work_dir` 原值、`scopes.workspace_ref` 里的旧树目录前缀），不在 B 侧解析，A 侧的软链形态不影响匹配；目标路径一律取 B 侧 `resolve()` 后的值。跨 OS 恢复时 A 侧路径本来就不同，这只影响 `labels.restore_paths` 的诊断值。
 - 恢复出的运行时停在暂停轮；若首轮维护 decide 失败（例如定义文件在归档外被改），`restore()` 仍正常返回，run 已由 run 任务按既有路径落 `failed`——这是运行时的既有语义，不是恢复步的失败。端点的 201 回执因此附 `status`（恢复后 `runs.status` 的当前值），调用方不必再查一次就能看到 `failed`。
+- 解包不核 gzip 头第 4–9 字节（MTIME / XFL / OS）与 8 字节 trailer（CRC32 / ISIZE）：`tarfile` 读到 tar 结束标记即停，这些位置改了不影响解出的内容（X1 审查实测：21 KB 归档逐字节翻一位，70 个位置过全部校验）。逐文件 sha256 门保证的只是"解出的内容与清单一致"；`workflow.json.data.state.sha256` 是整个文件的指纹，定位为**人可核对**，不是自动化门。
+- 解包期异常一律归 422：`tarfile.TarError` / `OSError`（含 `gzip.BadGzipFile`）/ `EOFError` / `zlib.error`。`zlib.error` 不是 `OSError`——deflate 流坏在文件内容区时 `tarfile` 原样抛出（坏在头部时它才包成 `ReadError`），X1 审查发现它曾逃到端点成 500，随 X1 补上（`kernel_tests/unit/run_plane/test_run_restore.py`）。
 
 ## 8. 实验结论（B0 spike）
 
@@ -119,7 +121,7 @@ graph 重建驱动时会发布 `.workflow/status.json`，三键任一存在且�
 
 **(c) 回滚再续跑的产物与原地回滚一致**：恢复 → 放行 → 续跑至 `gen-branches` 通过 → 暂停 → 回滚 `[cp1-hold, gen-branches]`（带 `expected_root_epoch`）→ `branch_count` 3→2 → 续跑，`dist/` 排除 `env.json`、`op/build.json`、`op/branches/*.json` 后 9 个文件 sha256 与 X0 自测第 2 条逐个相同；回滚后的暂停态再恢复一次，产物同样相同。证据：`test_restore_rollback_matches_baseline`。
 
-**(d) 体量**：`repo.bundle` 3.6 KB，`work_dir` 47 KB（其中 `.workflow-controller/scopes/` 45 KB），bundle 约为 `work_dir` 的 8%。bundle 的大小由基线种子（整棵树 + 用户 `.git` 镜像）决定，与作用域 worktree 的份数无关；本夹具很小，真实项目的绝对值待 X1 测。
+**(d) 体量**：`repo.bundle` 3.6 KB，`work_dir` 47 KB（其中 `.workflow-controller/scopes/` 45 KB），bundle 约为 `work_dir` 的 8%。bundle 的大小由基线种子（整棵树 + 用户 `.git` 镜像）决定，与作用域 worktree 的份数无关；本夹具很小；X1 双 daemon 复测仍是约 8%（§11），真实 cannbot 项目的绝对值不由此推。
 
 **(e) 残留的 `scopes` / `scope_checkpoints`**：B0 时 `delete_run` 后两表原样残留（5 行、7 行），导出须先于删除取齐。**已修（B1）**：`delete_run` 连删该 run 树的两表行。导入时三列要改根作用域标识（§5.2）。`checkpoint_id` 不含 run 标识（`<节点>-w<序号>:<触发>:e<代次>`，`tree_runtime.py`）曾是单列主键：同一份归档往同一实例导第二次 `INSERT` 撞主键（`IntegrityError`），同一实例里两个节点 id 相同的活动 run 也会经 `INSERT OR REPLACE` 互相覆盖检查点行。**已修（B1）**：表增树根列 `root_scope_id`，主键改为 `(root_scope_id, checkpoint_id)`，`user_version` 6 → 7 迁移时按 `scopes` 表回填树根（`traceback-workspace-rollback.md` §7）；`checkpoint_id` 的值不变。证据：`kernel_tests/unit/run_plane/test_checkpoint_scope_isolation.py`（同库两个同名节点的 run 各持其行）、`test_run_store_ledger_slice.py`（同一切片两个 run_id 导入成功）。
 
@@ -144,3 +146,27 @@ graph 重建驱动时会发布 `.workflow/status.json`，三键任一存在且�
 
 - `POST /api/v1/runs/restore`（`api/http/routes/runs_routes.py`）body `{source, work_dir?: {path, reset?}}`。处理顺序：回环检查（`request.client.host` 经 `ipaddress` 判定：127.0.0.0/8、`::1` 与 IPv4-mapped 形态放行；主机名与解析不了的值一律 403，`request.client` 缺失也 403）→ body 校验（`source` 须为非空绝对路径字符串——它由 daemon 而不是客户端解释；`work_dir` 须为对象，`path` 字符串、`reset` 布尔；不符 422）→ `RunAPI.restore_run`（`api/run_api.py`）→ 201 回执 `{run_id, parent_run_id, work_dir, warnings[], status}`。恢复在请求内同步完成（有限步、秒级；B3 的服务内部已把阻塞段与校验的 CPU 段放到线程），不入导出那样的异步任务表，也不是 202 + 轮询。错误映射：`RestoreIncompatibleError`（含 source 下找不到 `state.tar.gz`，以及步 5 驱动无法重建——本机没有该格式的驱动工厂、无快照可恢复、工厂 `restore` 失败，服务层把协调器的 `RuntimeError` 包进来并回滚）→ 422；`RestoreConflictError` / `RestoreWorkdirError` → 409；显式 `work_dir` 落进 run 数据根 → 422（与 `POST /runs` 同规则：`delete_run` 会连 run 根一起删）。错误体一律 `{"detail": "…"}`。
 - `workflow-controller restore <目录> [--work-dir <dir>] [--reset] [--url http://127.0.0.1:<port>]`（`__main__.py`）：对运行中 daemon 上述端点的薄 HTTP 客户端——恢复必须写进运行中 daemon 的记录并由它登记运行时，命令不开第二个写记录的进程。只用标准库 `urllib`（不走代理：环境里的 `http_proxy` 会让请求绕道代理，连不上或请求行被改写，回环端点不需要代理）；默认地址 `http://127.0.0.1:18600` 取 `serve` 的默认端口（`DEFAULT_HTTP_API_PORT`）；相对路径在客户端一侧解析成绝对路径。stdout 恰好一行 JSON：成功 = 201 体，失败 = `{"error": {"status": <HTTP 状态码，连不上为 null>, "detail": "…"}}`；stderr 人类可读。退出码：0 成功 / 1 连不上 daemon / 2 用法错误 / 3 daemon 以其他状态拒绝（403、404、5xx）/ 4 不兼容（422）/ 5 冲突（409）。CLI 导入链不加载 `api.http`（`tests/architecture/test_kernel_cli_web_isolation.py`）。
+
+## 11. 跨机实验结论（X1）
+
+形态：本机两个子进程 `workflow-controller serve` 当 A / B 两台机器，只走真实 HTTP 面（`workflow-controller restore` 子进程是 daemon 恢复端点的薄客户端），不经 context-bay。A 有夹具（cannbot 的 plugin 布局 `<A>/cannbot/plugins-official/mini-registry/`）、`HOME` 里一个本工作流用不到的全局 skill（控制器 `skills_path` 指向它）、工作目录基线非空（预置 `README.md`）；B 的 `HOME` 为空、任何地方没有夹具、`work_dir` 路径完全不同（`<B>/data/projects/op-task`）。测试：`packages/plugins/graph/tests/test_cross_machine_restore.py`（标 `e2e`；一个 test 按卡片分 9 个断言块，第 9 步按卡片落在第 5 步之后；约 45 s，其中 X0 的两条原地基线约 25 s）。手工步骤：`examples/mini-registry/README.md`。逐步结论（全部通过）：
+
+| 步 | 结论 | 证据（断言块） |
+|---|---|---|
+| 1–3 A 到闸门、WIP、导出 | `write-design` 通过、`cp1-hold` 停在闸门时往它的作用域工作区写未跟踪文件 `wip-note.txt` → `pause` → `export {with_state}` → 轮询 → 下载 zip（`state.tar.gz`、`workflow.json`、`workflow.schema.json`）；归档里没有 `global_skills/`（opt-in 才带），`workflow.json` 无 `lineage`（A 是原 run） | 块 3、4 |
+| 5 B 恢复 | 201 回执 `parent_run_id == A run_id`、`status paused`、`warnings == [environment_unverified]`；`labels.origin == restored`、`parent_state_id == workflow.json.data.state.sha256`、`restore_paths` 记 A 的三处原值；`/state` 逐节点（状态、代次、尝试）与 A 暂停前相同，只差 `cp1-hold` 的 `running → stopped`；`<B run 根>/definition/` 4 个目录（入口 skill + 3 个兄弟）、`agents/`、`program/` 在；记录库 `program_ref` 落 `definition/`、快照 `yaml_path` 落 `program/`；B 的 HOME、settings、run 根与 `work_dir` 里没有 A 的任何路径（字节扫描；两处按设计除外：daemon 记录库 `runs.labels.restore_paths` 保留 A 的原值作诊断，库文件不在扫描范围；`cp1-hold-w*` 作用域 worktree 里的 `.workflow/status.json` 是作用域基线提交的历史产物，续跑后该 worktree 被回收），夹具与诱饵 skill 不在 B 的任何地方；`work_dir` 已检出且是 CP1 现场（基线 `README.md` 在、`design/` 在、无 `op/`）；B 的私有仓集成线 = A 的全部 CP1 提交 + 顶上一个 `restore: rebind workflow status`；**WIP 成立**：`cp1-hold-w<序号>` worktree 的 `git status --porcelain` == `?? wip-note.txt`，内容与 A 侧相同（B0 / B3 / B5 只机械走通，这里第一次有真实差异） | 块 5 |
+| 9 崩溃重启 | 恢复后、续跑前 `SIGKILL` B 的 daemon，同 `--settings-dir` / `HOME` 重启 → boot 恢复链接住该 run：仍 `paused`、`/state` 与记录库原样；随后续跑照常完成 | 块 9 |
+| 6 B 续跑 | `resume` → completed；`dist/manifest.json` 列全（15 个文件，逐文件 sha256 相符）、`tests/report.json.failed == 0`；`op/build.json.skills_root` 与三个分支构建记录的 `skills_root` / `script` 都以 `<B run 根>/definition` 开头（`$SKILLS` 重定位成立），`env.json` 仍是 A 的路径（历史产物不动）；`dist/` 可比文件（10 个）与 X0 全程基线逐文件 sha256 相同；完成后 B 的 HOME 仍空，settings、run 根、`work_dir` 里只有 `env.json` 提到 A | 块 6 |
+| 7 B 回滚 | 同一 zip 再 `restore` 到另一个 `work_dir`：201（纯 bash 无成员会话，不触发 409；B1 复合主键修后同包二次导入成立）→ 放行 → `gen-branches` 通过 → `pause` → `POST /runs/{id}/driver/op {op: rollback_nodes, targets: [cp1-hold, gen-branches] 各带 expected_epoch, expected_root_epoch}` → `get_operation` 到 `succeeded`，回执与 B5 进程内回执同形（`new_gen 1`、`new_root_epoch` + 1、`discarded.gen-branches` 3 个分支、`retract_line`）→ 改 `design/design.json` 与 `DESIGN.md` 的 `branch_count` 3 → 2 → `resume` → completed，`op/op.txt` 2 行、`dist/` 13 个文件列全；`cp1-hold` / `gen-branches` 代次 1 而 `merge-branches … deliver` 代次 0（此前未跑过，不是 +1），旧代次进 `retired_instances`，新子图只剩 `build-branch-b0`、`b1`；可比文件（9 个）与 X0 原地回滚基线逐文件 sha256 相同 | 块 7 |
+| 8 负例 | 全走 HTTP：解压后翻 `state.tar.gz` 的 gzip 魔数 → 422（`state.tar.gz 无法打开或解包`；`workflow.json.data.state.sha256` 与文件不符，人可核对）；归档内文件改一字节、清单不动 → 422（逐文件 sha256：`文件摘要不符`）；改 `manifest.format_version` 后重打 tar（manifest 不在 `files[]` 里，重打后摘要自洽）→ 422（`format_version 不匹配：归档 kernel-1/graph-1/ws-1，本 controller kernel-7/graph-1/ws-1`）；脏 `work_dir` → 409（`工作目录相对集成线有未提交改动`，树目录随拒绝清理）；四次拒绝 `GET /runs` 条数与记录库各表行数都不变，被拒的落点目录不出现；`--reset` → 201，告警 `root_checkout_not_clean`，未跟踪文件不删 | 块 8 |
+
+体量（结清 §8 (d) 的"待 X1 测"）：本夹具 `state.tar.gz` 21 KB（解包 79 KB：`ledger.json` 29 KB、`definition/` 23.5 KB、`program/` 12 KB、`workspace/` 9.8 KB，其中 `repo.bundle` 3.9 KB），zip 24 KB，A 的 `work_dir` 48.7 KB——bundle 仍约为 `work_dir` 的 8%；夹具很小，真实 cannbot 项目的绝对值不由此推。
+
+与设计稿 §8.9 / 卡片的差异：
+
+1. **HTTP 面不暴露 `labels` 与作用域代次**：`GET /runs/{id}` 的 `run`（`run_record_to_dict`）没有 `labels`，也没有 `GET /runs/{id}/scopes`。`labels.parent_run_id` / `restore_paths` 与回滚要带的 `expected_epoch`（节点作用域当前代次，快照 `state.nodes[*].workspace_scope_epoch`）、`expected_root_epoch`（根作用域行的 `root_epoch`）与 B3 / B5 进程内的取法同源，X1 从 B 本机 daemon 的记录库（`<启动目录>/.workflow-controller/events.db`，只读连接）读；`parent_run_id` 另可从 CLI 的 201 回执直接看到。手工步骤用 `sqlite3` 同样取法。若日后 HTTP 面要补这两项，是新增端点的事，不影响恢复语义。
+2. **"篡改一字节"的拒绝门随落点而定**：翻在 gzip 流的哪个区段不定，拒绝门随之为 `无法打开或解包` / `manifest.json 缺失或不可解析` / `归档文件集与清单不符` / `文件摘要不符` 之一（审查实测 11% / 43% / 33% / 13%），任一门皆 422 零写入。测试用翻 gzip 魔数做确定性负例；逐文件 sha256 门另由"归档内文件改一字节、清单不动"一例覆盖。另：deflate 流坏在文件内容区时 `tarfile` 抛 `zlib.error`，曾逃到端点成 500，随本卡补上（§7 已知边界）。
+3. `cp1-hold` 的作用域目录名是 `cp1-hold-w<树内建区序号>`（本实验 `w10`，不是 `w0`），按 glob 找。
+4. B5 的 `_daemon` 拆成 `_spawn_serve` / `_await_serve` / `_stop_serve` 三段（`_daemon` 的签名与行为不变，B5 用例照旧），X1 据此做 SIGKILL 后同参数重启。
+5. 第 10 步（换 OS 用户 / 容器）未做：本实验 A / B 的差异是目录布局、`HOME` 内容与 `work_dir` 前缀，用户名与 OS 相同。
+6. B5 (b) 记录对照（`test_restored_rollback_resume_ledger_matches_in_place_control`）里两类进程事件在两条路径上本来就不对称，比对前滤掉（`_comparable_events`，既有 flake 随本卡修）：① 被杀进程的退出事件（`process_exit` 负返回码）——导出侧暂停后立即导出，退出事件未落或被丢（`run_host._write_process_exit` 对已删 run 短路且 `suppress(Exception)`）；产品侧另开 issue：暂停前须落完被杀进程的退出事件。② 闸门节点 `cp1-hold` 主进程的进程事件——原地路径在闸门暂停时杀它、恢复路径里它是导入的 stopped 断点，而且原地路径偶见它漏杀成孤儿（进程注册晚于组杀的既有竞态，`run_host.kill_processes` 的注释）、放行后正常退出多出一对 `process_output` + `process_exit`；产品侧另开 issue：暂停不得漏杀刚起步的进程。

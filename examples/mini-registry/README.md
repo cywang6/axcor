@@ -76,15 +76,79 @@ uv run pytest -q packages/plugins/graph/tests/test_mini_registry_baseline.py
 作用域工作区从集成线头检出，根检出的改动只有经下一次集成才上线，`cp1-hold` 是 `gen-branches`
 之前的那次集成。已完成的 run 不能直接回滚（重开会立刻再完成），回滚要在暂停态做。
 
-## 跨机实验手工步骤（占位，X1 填）
+## 跨机实验手工步骤（X1）
 
-本机起两个 daemon 当 A / B：A 有夹具，B 没有、`HOME` 为空、`work_dir` 不同。A 跑到 CP1 暂停
-→ `export {with_state: true}` → B `restore` → 放行 → `resume`；回滚一段按单机自测的顺序：
-暂停态 → 回滚 `cp1-hold` + `gen-branches` → 再改 `design.json` 与 `DESIGN.md` 里的 `branch_count`
-→ `resume`。逐步断言留待 X1 补齐。已知的坑：
+自动化版本：`uv run pytest -q packages/plugins/graph/tests/test_cross_machine_restore.py`（标 `e2e`，约 45 s：
+本机起两个子进程 daemon 当 A / B，逐步断言；结论见 `docs/specs/run-state-archive-restore.md` §11）。下面是
+同一序列的手工版，供在两台真机上复现。前提：两台机器跑**同一版** axcor（`format_version` 只认相等），命令
+都从 axcor 仓根执行（`PY=$PWD/.venv/bin/python` 即 `uv run` 用的解释器）；`$A`、`$B` 是各自的实验目录；
+`curl -d` 直接发 JSON 体；`sed -i ''` 是 macOS 写法。
 
-- `status.json` 随基线进入工作区，里面是 A 的绝对路径；B 上重建驱动时 graph 会重新发布它，
-  与旧值冲突会报"已属于其他工作流或运行"，恢复服务得先处理。
-- 冻结程序目录是入口 yaml 所在的 `workflows/`，不含 `skills.json`；按 `program/skills.json`
-  判断"要不要带 `definition/`"的规则需要另找标记。
-- 回滚对照要比 `dist/` 时，含绝对路径的那几个文件是预期的跨机差异。
+**A 机**——有夹具、`HOME` 里有一个本工作流用不到的全局 skill、工作目录基线非空：
+
+```bash
+PY=$PWD/.venv/bin/python; A=~/x1/a; PA=18601; SK=$A/home/.config/workflow-controller/skills
+mkdir -p $SK/decoy-skill $A/work/op-task $A/start $A/settings $A/cannbot/plugins-official
+echo x > $SK/decoy-skill/SKILL.md; cp -R examples/mini-registry $A/cannbot/plugins-official/
+echo "# op-task" > $A/work/op-task/README.md; echo "skills_path: $SK" > $A/start/workflow-controller-config.yaml
+(cd $A/start && HOME=$A/home $PY -I -m workflow_controller serve --settings-dir $A/settings --port $PA --hook-port 18765 &)
+A1=http://127.0.0.1:$PA; ENTRY=$A/cannbot/plugins-official/mini-registry/skills/mini-registry-invoke/workflows/mini-op-develop.yaml
+# 1. 起 run；反复查到 write-design passed、cp1-hold running（十几秒）
+curl -s $A1/api/v1/runs -d '{"format":"graph-yaml@1","program_path":"'$ENTRY'","work_dir":"'$A'/work/op-task","label":"mini-registry"}'; echo
+RUN=<run_id>; curl -s $A1/api/v1/runs/$RUN/state | jq -c '.driver.nodes[]|[.id,.status,.gen,.attempts]'
+# 2. 记快照：/state、env.json、私有仓集成线
+curl -s $A1/api/v1/runs/$RUN/state | jq .driver > /tmp/a-state.json; cat $A/work/op-task/env.json
+git --git-dir=$A/work/op-task/.workflow-controller/scopes/$RUN/repo.git log --pretty=%s integration/line
+# 3. 往 cp1-hold 的作用域工作区塞未跟踪文件 → 暂停 → with_state 导出 → 下载 zip
+echo note > $A/work/op-task/.workflow-controller/scopes/$RUN/workspaces/cp1-hold-w*/wip-note.txt
+curl -s -X POST $A1/api/v1/runs/$RUN/pause; echo
+TASK=$(curl -s -X POST $A1/api/v1/runs/$RUN/export -d '{"with_state":true}' | jq -r .task_id)
+curl -s $A1/api/v1/runs/$RUN/export/$TASK | jq .status               # 到 done 再下载
+curl -s -o /tmp/$RUN.zip $A1/api/v1/runs/$RUN/export/$TASK/download
+```
+
+**4. 传输**：把 `$RUN.zip` 送到 B 机（本实验用 `scp`；经 context-bay 的 `run put / run get` 是 C1 的事）。
+
+**B 机**——`HOME` 为空、任何地方没有夹具、工作目录路径完全不同：
+
+```bash
+PY=$PWD/.venv/bin/python; B=~/x1/b; PB=18602; mkdir -p $B/home $B/start $B/settings $B/in $B/data/projects && unzip -q -d $B/in/$RUN-bundle /tmp/$RUN.zip
+(cd $B/start && HOME=$B/home $PY -I -m workflow_controller serve --settings-dir $B/settings --port $PB --hook-port 18766 &)
+B1=http://127.0.0.1:$PB; W=$B/data/projects/op-task; D=$B/start/.workflow-controller/events.db
+# 4. 不经 context-bay：CLI 子进程恢复（daemon 的 201 回执打成一行 JSON）→ parent_run_id == $RUN、status paused
+$PY -I -m workflow_controller restore $B/in/$RUN-bundle --work-dir $W --url $B1; NEW=<run_id>; R=$B/start/.workflow-controller/runs/$NEW
+# 5. 断言：/state 与 a-state.json 只差 run_id、路径与 cp1-hold 的 running → stopped
+curl -s $B1/api/v1/runs/$NEW/state | jq -c '.driver.nodes[]|[.id,.status,.gen,.attempts]'
+ls $R/definition $R/agents $R/program                                   # 4 个 skill 目录、agents、冻结程序
+jq .skills_root $W/env.json; ls $W $W/design                             # A 的路径（历史产物）；CP1 现场，无 op/
+git --git-dir=$W/.workflow-controller/scopes/$NEW/repo.git log --pretty=%s integration/line   # A 的 CP1 提交 + restore 提交
+git -C $W/.workflow-controller/scopes/$NEW/workspaces/cp1-hold-w* status --porcelain      # ?? wip-note.txt
+sqlite3 $D "select labels from runs where run_id='$NEW'"                 # parent_run_id、restore_paths
+# 9. 崩溃重启：kill -9 B 的 daemon，同参数再起 → curl -s $B1/api/v1/runs/$NEW | jq .run.status 仍是 paused
+# 6. 续跑：放行 → resume → completed；$SKILLS 落在 B 的 run 根
+mkdir -p $W/.workflow/release && touch $W/.workflow/release/cp2 && curl -s -X POST $B1/api/v1/runs/$NEW/resume; echo
+jq .skills_root $W/op/build.json; jq .failed $W/tests/report.json        # 以 $R/definition 开头；0
+# 7. 回滚：同一 zip 再恢复到另一个 work_dir（纯 bash 无成员会话，不触发 409）→ 放行 → gen-branches passed → 暂停
+$PY -I -m workflow_controller restore $B/in/$RUN-bundle --work-dir $B/data/projects/op-task-2 --url $B1; SECOND=<run_id>; W2=$B/data/projects/op-task-2
+mkdir -p $W2/.workflow/release && touch $W2/.workflow/release/cp2 && curl -s -X POST $B1/api/v1/runs/$SECOND/resume
+curl -s $B1/api/v1/runs/$SECOND/state | jq -c '.driver.nodes[]|select(.id=="gen-branches")|.status'   # passed 后立刻暂停
+curl -s -X POST $B1/api/v1/runs/$SECOND/pause; echo
+# HTTP 面不暴露作用域代次：expected_epoch / expected_root_epoch 从 B 本机记录库取（与 B3/B5 进程内的取法同源）
+R2=$(sqlite3 $D "select root_epoch from scopes where scope_id='$SECOND-root'")
+E() { sqlite3 $D "select json_extract(blob,'$.state.nodes.\"$1\".workspace_scope_epoch') from run_driver_state where run_id='$SECOND'"; }
+curl -s -X POST $B1/api/v1/runs/$SECOND/driver/op -d '{"op":"rollback_nodes","args":{"client_op_id":"cp1-regenerate","expected_root_epoch":'$R2',"targets":[{"node_id":"cp1-hold","expected_epoch":'$(E cp1-hold)'},{"node_id":"gen-branches","expected_epoch":'$(E gen-branches)'}]}}' | jq .
+OP=<operation_id>; curl -s -X POST $B1/api/v1/runs/$SECOND/driver/op -d '{"op":"get_operation","args":{"operation_id":"'$OP'"}}' | jq .phase   # succeeded
+sed -i '' 's/"branch_count": 3/"branch_count": 2/' $W2/design/design.json; sed -i '' 's/branch_count = 3/branch_count = 2/' $W2/design/DESIGN.md
+curl -s -X POST $B1/api/v1/runs/$SECOND/resume; echo; wc -l < $W2/op/op.txt    # completed；2 行
+# 8. 负例（都应被拒且 GET $B1/api/v1/runs 条数不变）：篡改一字节 → 退出码 4（422）；脏目录 → 5（409）；--reset → 0
+cp -R $B/in/$RUN-bundle /tmp/t && $PY -c "p='/tmp/t/state.tar.gz';b=bytearray(open(p,'rb').read());b[len(b)//2]^=0xff;open(p,'wb').write(b)"
+$PY -I -m workflow_controller restore /tmp/t --work-dir $B/data/projects/rejected --url $B1
+mkdir -p $B/data/projects/dirty && echo x > $B/data/projects/dirty/notes.txt
+$PY -I -m workflow_controller restore $B/in/$RUN-bundle --work-dir $B/data/projects/dirty --url $B1
+$PY -I -m workflow_controller restore $B/in/$RUN-bundle --work-dir $B/data/projects/dirty --reset --url $B1   # 告警 root_checkout_not_clean
+```
+
+版本门负例（改 `manifest.format_version` 后重打 tar → 422 "format_version 不匹配"）手工做要重打 tar，
+见测试第 8 步的 `versioned`。比对 `dist/` 时，含绝对路径 / Python 版本的 `env.json`、`op/build.json`、
+`op/branches/*.json` 是预期的跨机差异，其余文件与单机自测逐文件 sha256 相同。"同包二次导入 409"（成员会话
+已在本库）在纯 bash 工作流上不触发，由 B5 的假会话夹具覆盖（`test_state_restore_service.py`）。

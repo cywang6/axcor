@@ -35,6 +35,7 @@ import logging
 import shutil
 import tarfile
 import uuid
+import zlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -446,7 +447,9 @@ def _unpack_archive(archive: Path, dest: Path) -> dict[str, bytes]:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
                 files[name] = data
-    except (tarfile.TarError, OSError, EOFError) as e:
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
+        # zlib.error 不是 OSError：deflate 流坏在文件内容区时 tarfile 原样抛出（坏在头部时它才包成
+        # ReadError），以前逃到端点成 500；gzip.BadGzipFile 是 OSError 子类，已在列
         raise RestoreIncompatibleError(f"{STATE_ARCHIVE_NAME} 无法打开或解包：{e}") from e
     return files
 

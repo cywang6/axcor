@@ -24,8 +24,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
+import tarfile
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -587,6 +590,49 @@ async def test_restore_service_reports_unrecoverable_driver_and_rolls_back(
     retried = await b.service().restore(archive, work_dir=str(work))
     assert (await b.store.get(retried.run_id)).status == "paused"
     assert len(_journal(b.tmp)) == 2
+
+
+def _zlib_error_flip(archive: Path, dest: Path) -> Path:
+    """在真实导出的归档里找一个翻一字节后 tarfile 读**文件内容**时抛 zlib.error 的位置（坏在头部时
+    tarfile 会把它包成 ReadError，那种不算），把坏归档写到 dest。归档每次导出的字节都不同，位置在这里
+    扫出来：deflate 区约 4–5% 的位置会这样，几十到几百次尝试内命中。"""
+    data = archive.read_bytes()
+    dest.parent.mkdir(parents=True)
+    for index in range(10, len(data) - 8):  # gzip 头 10 字节、尾 8 字节之外都是 deflate 流
+        corrupted = bytearray(data)
+        corrupted[index] ^= 0xFF
+        try:
+            with tarfile.open(fileobj=io.BytesIO(bytes(corrupted)), mode="r:gz") as tf:
+                for member in tf:
+                    if member.isfile():
+                        tf.extractfile(member).read()
+        except zlib.error:
+            dest.write_bytes(corrupted)
+            return dest
+        except (tarfile.TarError, OSError, EOFError):
+            continue
+    pytest.fail(f"没找到使 tarfile 抛 zlib.error 的字节位置：{archive}")
+
+
+async def test_restore_service_maps_zlib_error_to_incompatible_with_zero_write(
+    tmp_path: Path,
+) -> None:
+    """步 1 解包：deflate 流坏在文件内容区时 tarfile 抛的是 zlib.error——不是 TarError / OSError，
+    以前逃出服务、到端点成 500（X1 审查发现）。现在同样归"无法打开或解包"的 RestoreIncompatibleError
+    （链上留着原异常）：记录库零写入、不留 journal、工作目录不建。"""
+    a = _Layout(tmp_path / "a")
+    run_id = await a.seed()
+    archive = tmp_path / "pkg" / STATE_ARCHIVE_NAME
+    await _exporter(a).export(run_id, dest=archive)
+    bad = _zlib_error_flip(archive, tmp_path / "bad" / STATE_ARCHIVE_NAME)
+    b = _Target(tmp_path / "b")
+    work = tmp_path / "b" / "wd"
+    with pytest.raises(RestoreIncompatibleError, match="无法打开或解包") as info:
+        await b.service().restore(bad, work_dir=str(work))
+    assert isinstance(info.value.__cause__, zlib.error)
+    assert await b.store.list_runs(include_implicit=True) == []
+    assert _journal(b.tmp) == []
+    assert not work.exists()
 
 
 def _journal(tmp: Path) -> list[dict[str, Any]]:
