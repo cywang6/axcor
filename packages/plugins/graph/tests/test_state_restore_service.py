@@ -587,13 +587,17 @@ async def test_restore_rejects_incompatible_archive_with_zero_write(tmp_path: Pa
         "program/mini-op-develop.yaml": files["program/mini-op-develop.yaml"] + b" ",
     }
     await expect("tampered", tampered, "摘要")
+    # gzip 流里翻三个分散位置（len//4、len//2、3*len//4）。单个位置有空操作可能：逐字节实测约 0.36%
+    # 的字节翻了解出的内容不变、校验全过——gzip 头的 MTIME/XFL/OS、tar 结束标记后按记录块补齐的零填充
+    # 与 gzip 尾、零星的 deflate 填充位——三处同时落进去实际上不会发生。拒绝门随首个有效翻转的落点
+    # 为解包报错 / 流被截断成缺文件 / manifest 残缺不过 Schema 之一，任一完整性门都归不兼容（spec §11）
     corrupted = bytearray(state.read_bytes())
-    corrupted[len(corrupted) // 2] ^= 0xFF  # gzip 流里翻一字节
+    for index in (len(corrupted) // 4, len(corrupted) // 2, 3 * len(corrupted) // 4):
+        corrupted[index] ^= 0xFF
     corrupted_path = bad / "corrupted" / _STATE
     corrupted_path.parent.mkdir(parents=True)
     corrupted_path.write_bytes(corrupted)
-    # gzip 流里翻一字节：要么解包报错，要么流被截断成缺文件——都归不兼容
-    await expect("corrupted", corrupted_path, "无法打开或解包|缺失|不符")
+    await expect("corrupted", corrupted_path, "无法打开或解包|缺失|不符|不过 Schema")
     for name, member, match in (
         ("dotdot", _member("../escape.txt"), r"\.\."),
         ("absolute", _member("/etc/passwd"), "绝对路径"),
