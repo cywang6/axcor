@@ -17,7 +17,7 @@
 | POST | `/api/v1/runs/{run_id}/pause` | 202, 404, 409 |
 | POST | `/api/v1/runs/{run_id}/resume` | 202, 404, 409, 422 |
 | POST | `/api/v1/runs/{run_id}/stop` | 202, 404, 409 |
-| POST | `/api/v1/runs/{run_id}/restart` | 202 |
+| POST | `/api/v1/runs/{run_id}/restart` | 202, 409 |
 | POST | `/api/v1/runs/{run_id}/steer` | 202 |
 | POST | `/api/v1/runs/{run_id}/driver/op` | 404, 422, 503 |
 | GET | `/api/v1/runs/{run_id}/operations/{operation_id}` | 404, 409, 503 |
@@ -31,7 +31,7 @@
 | POST | `/api/v1/runs/{run_id}/sessions/{session_id}/stop` | 202 |
 | POST | `/api/v1/runs/{run_id}/sessions/{session_id}/inject` | 202 |
 | POST | `/api/v1/runs/{run_id}/sessions/{session_id}/send` | 202 |
-| DELETE | `/api/v1/runs/{run_id}` | — |
+| DELETE | `/api/v1/runs/{run_id}` | 409 |
 | GET | `/api/v1/sessions` | — |
 | GET | `/api/v1/sessions/{session_id}` | — |
 | GET | `/api/v1/sessions/{session_id}/transcript-source` | — |

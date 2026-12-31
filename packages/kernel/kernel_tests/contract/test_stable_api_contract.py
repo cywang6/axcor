@@ -101,6 +101,7 @@ def _fake_core_api() -> SimpleNamespace:
         stop=AsyncMock(return_value=run_record),
         steer=AsyncMock(return_value=None),
         request_driver_op=AsyncMock(return_value={}),
+        delete=AsyncMock(return_value=None),
         list_run_scopes=AsyncMock(return_value=[]),
         get_run_operation=AsyncMock(return_value={}),
         export_run=AsyncMock(return_value={}),
@@ -250,6 +251,18 @@ _STATUS_CASES: dict[
         "/api/v1/runs/r1/driver/op",
         {"op": "go"},
         _reject("run", "request_driver_op", RuntimeError("driver down")),
+    ),
+    # restart：非终态重开 / 带状态导出进行中均为 409（同一登记码，与 pause/resume/stop 同走 _control）
+    ("POST", "/api/v1/runs/{run_id}/restart", 409): (
+        "/api/v1/runs/r1/restart",
+        None,
+        _reject("run", "restart", ValueError("run r1 非终态（running），无从 reopen")),
+    ),
+    # 带状态导出进行中：协调器抛 RunStateExportingError(ValueError)，DELETE 映射 409
+    ("DELETE", "/api/v1/runs/{run_id}", 409): (
+        "/api/v1/runs/r1",
+        None,
+        _reject("run", "delete", ValueError("带状态导出进行中，稍后再试：r1")),
     ),
     ("POST", "/api/v1/runs/{run_id}/export", 404): (
         "/api/v1/runs/r0/export",

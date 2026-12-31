@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -28,8 +29,11 @@ from httpx import ASGITransport, AsyncClient
 from workflow_controller.api.http.routes import runs_routes
 from workflow_controller.api.run_api import RunAPI
 from workflow_controller.core.run_coordinator import RunConfig, RunCoordinator
+from workflow_controller.core.run_export import RunExportService
+from workflow_controller.core.run_state_export import RunStateExporter, WorkspaceArchiveHooks
 from workflow_controller.core.runs import RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
+from workflow_controller.core.workspace.repository import WorkspaceRepository
 from workflow_controller.plugin.run_driver import SessionSpec, StartSession
 from workflow_controller.session.events import Event, EventType
 from workflow_controller.store.event_store import EventStore
@@ -828,3 +832,92 @@ class TestExportWithState:
             resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json=body)
             assert resp.status_code == 422, body
         assert set(runs_routes._EXPORT_TASKS) == before
+
+
+def _inject_gated_state_export(
+    h: Harness, reached: threading.Event, release: threading.Event
+) -> None:
+    """注入带卡闸的带状态导出服务（真实 RunStateExporter + 假工作区钩子）：后台导出线程的
+    loop 里 archive_bundle 置 reached 后等 release——此时记录切片已读、WIP 已打、bundle 未出。"""
+
+    async def archive_wip(run, scope_rows) -> None:
+        return None
+
+    async def archive_bundle(run, dest) -> None:
+        reached.set()
+        await asyncio.to_thread(release.wait, 10)
+        dest.write_bytes(b"BUNDLE")
+
+    async def read_seed_file(run, relative_path):
+        return None
+
+    async def sync_call(fmt, fn, *args):
+        return fn(*args)
+
+    exporter = RunStateExporter(
+        run_store=h.store,
+        run_root=h.coord.run_data_root,
+        factory_lookup=lambda fmt: None,
+        config=SimpleNamespace(),
+        workspace=WorkspaceArchiveHooks(
+            tree_dir=lambda run: h.program.parent / "tree",  # 非 None = 有私有仓
+            archive_wip=archive_wip,
+            archive_bundle=archive_bundle,
+            read_seed_file=read_seed_file,
+        ),
+    )
+    service = RunExportService(
+        run_store=h.store,
+        event_store=h.event_store,
+        run_root=h.coord.run_data_root,
+        factory_lookup=lambda fmt: None,
+        guarded_call=sync_call,
+        state_exporter=exporter,
+    )
+    setattr(h.coord, "_export_service", service)
+
+
+class TestControlsDuringWithStateExport:
+    """带状态导出进行中（路由后台线程 + 独立 loop）的控制面：resume 409、driver/op 503、
+    DELETE 409，detail 同文案；导出结束后照常受理。run 级锁是 threading.Lock，主 loop 上的
+    非阻塞探测跨线程成立。"""
+
+    async def test_resume_driver_op_delete_refused_until_export_finishes(
+        self, tmp_path, monkeypatch
+    ):
+        h = Harness(tmp_path)
+        monkeypatch.setattr(runs_routes, "_start_exports_janitor_locked", lambda: None)
+        work_dir = tmp_path / "wd"
+        run_id = (
+            await h.coord.start_run(RunConfig(format="fake@1", work_dir=str(work_dir)), h.program)
+        ).run_id
+        await h.eventually(lambda: h.so.started)
+        assert (await h.client.post(f"/api/v1/runs/{run_id}/pause")).status_code == 202
+        # 路由同步门只看私有仓目录在不在：占位即可，归档本体走注入的假钩子
+        WorkspaceRepository(work_dir, run_id).repo_dir.mkdir(parents=True)
+        reached, release = threading.Event(), threading.Event()
+        _inject_gated_state_export(h, reached, release)
+        resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json={"with_state": True})
+        assert resp.status_code == 200
+        task_id = resp.json()["task_id"]
+        assert await asyncio.to_thread(reached.wait, 5)  # 后台导出已持锁、卡在 bundle 钩子
+        text = f"带状态导出进行中，稍后再试：{run_id}"
+        base = f"/api/v1/runs/{run_id}"
+        r = await h.client.post(f"{base}/resume")
+        assert r.status_code == 409 and text in r.json()["detail"]
+        r = await h.client.post(f"{base}/driver/op", json={"op": "reload"})
+        assert r.status_code == 503 and text in r.json()["detail"]
+        r = await h.client.delete(base)
+        assert r.status_code == 409 and text in r.json()["detail"]
+        assert (await h.store.get(run_id)).status == "paused"  # 被拒的动作零副作用
+        release.set()
+
+        def export_done() -> bool:
+            with runs_routes._EXPORT_LOCK:
+                return runs_routes._EXPORT_TASKS[task_id]["status"] == "done"
+
+        await h.eventually(export_done)
+        r = await h.client.post(f"{base}/resume")
+        assert r.status_code == 202 and r.json()["status"] == "running"
+        await h.coord.stop_run(run_id)
+        runs_routes._EXPORT_TASKS.pop(task_id, None)

@@ -320,7 +320,7 @@ async def _control(
             record = await api.run.stop(run_id)
     except RunApiNotFoundError as e:
         raise HTTPException(404, f"run 不存在：{run_id}") from e
-    except ValueError as e:  # 隐式 run / auth 档恢复 / 非终态重开：冲突而非出错
+    except ValueError as e:  # 隐式 run / auth 档恢复 / 非终态重开 / 带状态导出进行中：冲突而非出错
         raise HTTPException(409, str(e)) from e
     return {"run_id": run_id, "status": record.status, "accepted": True}
 
@@ -674,6 +674,12 @@ async def send_session(request: Request, run_id: str, session_id: str) -> dict[s
 
 @router.delete("/{run_id}")
 async def delete_run(request: Request, run_id: str) -> dict[str, Any]:
-    """级联删除：run 不存在（含重复删除）同样返回成功；不碰 work_dir。"""
-    await get_core_api(request).run.delete(run_id)
+    """级联删除：run 不存在（含重复删除）同样返回成功；不碰 work_dir。
+
+    带状态导出进行中同步 409（导出正读着 run 根与私有仓，删了必产残包或半途失败）。
+    """
+    try:
+        await get_core_api(request).run.delete(run_id)
+    except ValueError as e:  # RunStateExportingError：冲突而非出错，导出结束后重试
+        raise HTTPException(409, str(e)) from e
     return {"run_id": run_id, "deleted": True}

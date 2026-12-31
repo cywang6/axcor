@@ -118,6 +118,13 @@ class RunExportRefusedError(ValueError):
     """run 形态不接受导出（隐式 run / pending 无事实 / 运行中要求带状态）。"""
 
 
+class RunStateExportingError(ValueError):
+    """带状态导出进行中：期间会改动工作区或记录的控制动作同步拒绝（路由 409 / driver op 503）。"""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__(f"带状态导出进行中，稍后再试：{run_id}")
+
+
 class RunExportFailedError(RuntimeError):
     """导出失败（贡献者异常 / 校验拒绝 / 单元生产意外错误 / 状态归档失败）。"""
 
