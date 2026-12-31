@@ -33,7 +33,7 @@ related_adrs:
 
 ## 3. 导出三条规则
 
-- **确定性**：路径排序、uid/gid/mtime 归零、gzip mtime 0；清单不含墙上时钟。
+- **确定性**：路径排序、uid/gid/mtime 归零、gzip mtime 0；清单不含墙上时钟。运行包 zip 逐文件流式写入（`ZipFile.open(…, "w")` + `shutil.copyfileobj`）：`state.tar.gz` 可达几百 MB，不整读进内存，与恢复侧的流式摘要 / 解包对称。
 - **一致性**：`quiescent`，只在暂停或终态导出；运行中要求带状态返回 409（路由在 POST 时同步拒绝，不入队）。暂停只是入场条件，不是全程保证：导出期间读记录切片、给活动作用域打 WIP 提交、`git bundle create --all` 分属不同时点，POST 时暂停的 run 若中途被 `resume`，续跑流程会移除作用域工作区（导出失败于 `git write-tree … No such file or directory`），即使不失败也会导出跨时点的混合状态。因此带状态导出**全程**持 run 级锁（`RunCoordinator`，`threading.Lock`：导出在路由后台线程的独立事件循环里跑、resume/stop 在主 loop，`asyncio.Lock` 绑定创建它的 loop，跨 loop 等锁会永久挂起）。持锁期间会改动工作区或记录的控制动作同步拒绝而非等待：`resume` / `stop` / `restart` / `DELETE` 返回 409，`driver/op` 返回 503，detail 为 `带状态导出进行中，稍后再试：<run_id>`（`RunStateExportingError`，导出结束后重试即可）；`GET /state` 的投影请求同样被拒，但路由有盘上降级，照常应答。不带 `with_state` 的导出不持锁（时点快照本就不承诺一致）。选拒绝而非等待：stop 这类控制动作不该排在一个可能持续数十秒的导出后面无声挂起，确定的 409 让调用方自己决定何时重试；导出侧则阻塞等锁——它本来就要等处理中的控制动作做完才能取到干净切片。**已知边界**：run 级锁只串行化「导出 ↔ 控制入口」，不覆盖处理中的异步回滚链——回滚族驱动 op 立即返回 `operation_id`，真正的 git 工作在后续 decide 轮推进（暂停期照常）——也不覆盖 `reload_run_definition` 在 op 之外的冻结 / 入口提升写；操作方须等 `GET /operations/{id}` 为 `succeeded` 再带状态导出。另一处：控制动作撞上处理中的纯读驱动 op（`__projection__` 等，窗口为 op 往返）也会收到同一条「带状态导出进行中」文案，重试即可。
 - **WIP 进包**：活动 / 待集成的非根作用域用临时索引 `add -A --force` → `write-tree` → `commit-tree -p HEAD`，落 `refs/archive/<作用域>/wip`；不动作用域分支与工作区索引。WIP 提交的作者 / 提交时间固定（epoch 0），同一状态重复归档得到同一提交号——否则两次导出的 `repo.bundle` 会因提交号不同而字节不同。根检出的未提交状态不在任何分支上，由恢复步 4 的集成线提交承接。
 

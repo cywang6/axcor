@@ -1066,14 +1066,19 @@ def _zip_entry_info(path: Path, bundle_dir: Path) -> zipfile.ZipInfo:
 def write_bundle_zip(bundle_dir: Path, archive_path: Path) -> None:
     """确定性压缩（固定时间戳）；解压后与目录产物逐字节一致。
 
-    先写同目录临时文件再原子换名：并发导出的下载方只会看到旧的或新的完整
-    包，不会读到写一半被截断的 zip（与 _publish_bundle 的发布语义一致）。
+    逐文件流式写入：``state.tar.gz`` 在真实项目里可达几百 MB，不整读进内存（与恢复侧的
+    流式摘要 / 解包对称）。先写同目录临时文件再原子换名：并发导出的下载方只会看到旧的或新的
+    完整包，不会读到写一半被截断的 zip（与 _publish_bundle 的发布语义一致）。
     """
     tmp_path = archive_path.with_name(archive_path.name + ".tmp")
     try:
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for path in sorted(p for p in bundle_dir.rglob("*") if p.is_file()):
-                zf.writestr(_zip_entry_info(path, bundle_dir), path.read_bytes())
+                info = _zip_entry_info(path, bundle_dir)
+                # 先定大小：ZipFile 据此判 zip64，超 2 GiB 的归档才写得进去
+                info.file_size = path.stat().st_size
+                with path.open("rb") as src, zf.open(info, "w") as dst:
+                    shutil.copyfileobj(src, dst)
         tmp_path.replace(archive_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
