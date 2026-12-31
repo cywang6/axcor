@@ -84,13 +84,12 @@ uv run pytest -q packages/plugins/graph/tests/test_mini_registry_baseline.py
 都从 axcor 仓根执行（`PY=$PWD/.venv/bin/python` 即 `uv run` 用的解释器）；`$A`、`$B` 是各自的实验目录；
 `curl -d` 直接发 JSON 体；`sed -i ''` 是 macOS 写法。
 
-**A 机**——有夹具、`HOME` 里有一个本工作流用不到的全局 skill、工作目录基线非空：
+**A 机**——有夹具、工作目录基线非空：
 
 ```bash
-PY=$PWD/.venv/bin/python; A=~/x1/a; PA=18601; SK=$A/home/.config/workflow-controller/skills
-mkdir -p $SK/decoy-skill $A/work/op-task $A/start $A/settings $A/cannbot/plugins-official
-echo x > $SK/decoy-skill/SKILL.md; cp -R examples/mini-registry $A/cannbot/plugins-official/
-echo "# op-task" > $A/work/op-task/README.md; echo "skills_path: $SK" > $A/start/workflow-controller-config.yaml
+PY=$PWD/.venv/bin/python; A=~/x1/a; PA=18601
+mkdir -p $A/work/op-task $A/start $A/settings $A/cannbot/plugins-official
+cp -R examples/mini-registry $A/cannbot/plugins-official/; echo "# op-task" > $A/work/op-task/README.md
 (cd $A/start && HOME=$A/home $PY -I -m workflow_controller serve --settings-dir $A/settings --port $PA --hook-port 18765 &)
 A1=http://127.0.0.1:$PA; ENTRY=$A/cannbot/plugins-official/mini-registry/skills/mini-registry-invoke/workflows/mini-op-develop.yaml
 # 1. 起 run；反复查到 write-design passed、cp1-hold running（十几秒）

@@ -76,7 +76,7 @@ _STAGING_DIR = ".restore-staging"
 _BUNDLE = "workspace/repo.bundle"
 _TREE_CONFIG = "workspace/tree-config.json"
 _TREE_OPLOG = "workspace/oplog.json"
-_RUN_ROOT_TREES = ("program", "definition", "agents", "global_skills")
+_RUN_ROOT_TREES = ("program", "definition", "agents")
 _LIVE_SCOPE_STATES = frozenset({"active", "awaiting_integration"})
 _RUN_ID_FOR_ROOT = "0" * 12  # 借 run 根函数取 runs 根的占位标识
 _RESTORE_COMMIT_MESSAGE = "restore: rebind workflow status"
@@ -613,7 +613,7 @@ def _plan(
 
 
 def _materialize_files(unpacked: Path, plan: _Plan, tree_dir: Path) -> list[Path]:
-    """run 根四个目录、树目录簿记（root_dir 改写）、新提示文件、旧提示删除、status.json 三键
+    """run 根三个目录、树目录簿记（root_dir 改写）、新提示文件、旧提示删除、status.json 三键
     重写；返回触及的根目录文件（提交到集成线用）。小文件从 unpacked/ 读盘，其余按文件复制，不经内存。"""
     for name in _RUN_ROOT_TREES:
         if (unpacked / name).is_dir():

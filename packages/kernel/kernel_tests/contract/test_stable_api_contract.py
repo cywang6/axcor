@@ -274,7 +274,7 @@ _STATUS_CASES: dict[
         None,
         _refuse_export("隐式 run 不支持导出"),
     ),
-    # B2：with_state / skills 须为布尔值（运行中 + with_state 的同步 409 另有专项用例：
+    # B2：with_state 须为布尔值（运行中 + with_state 的同步 409 另有专项用例：
     # test_export_with_state_running_run_rejected_synchronously，同一登记码不重复入表）
     ("POST", "/api/v1/runs/{run_id}/export", 422): (
         "/api/v1/runs/r1/export",

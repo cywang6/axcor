@@ -137,7 +137,8 @@ async def test_export_endpoint_starts_background_task(monkeypatch) -> None:
 
 
 async def test_export_with_state_running_run_rejected_synchronously(monkeypatch) -> None:
-    """B2：运行中 + with_state → 同步 409（不入队、不登记任务）；暂停态同请求受理并把参数交给后台任务。"""
+    """B2：运行中 + with_state → 同步 409（不入队、不登记任务）；暂停态同请求受理，后台任务只收
+    with_state——已删除的 ``skills`` 字段按未知字段忽略：不 422、不传下去。"""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -178,7 +179,7 @@ async def test_export_with_state_running_run_rejected_synchronously(monkeypatch)
     getattr(rr, "_EXPORT_TASKS").pop(resp["task_id"], None)
     task_id = resp["task_id"]
     assert started[0]["args"][0] == task_id and started[0]["args"][1] == "r1"
-    assert started[0]["kwargs"] == {"with_state": True, "skills": True}
+    assert started[0]["kwargs"] == {"with_state": True}
 
 
 async def test_export_with_state_without_workspace_tree_rejected_synchronously(monkeypatch) -> None:
@@ -228,11 +229,10 @@ async def test_export_with_state_without_workspace_tree_rejected_synchronously(m
     [
         {"with_state": "yes"},
         {"with_state": 1},
-        {"skills": "true"},
     ],
 )
 async def test_export_with_state_body_must_be_boolean(body: dict[str, Any]) -> None:
-    """B2：with_state / skills 须为布尔值，否则 422（与 send 的 allow_resume 同约定）。"""
+    """B2：with_state 须为布尔值，否则 422（与 send 的 allow_resume 同约定）。"""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 

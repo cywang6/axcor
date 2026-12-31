@@ -15,7 +15,7 @@
 """运行状态归档导出器——state.tar.gz 的确定性装配（设计稿 §8.1 / §8.2）。
 
 一个暂停或终态 run 的精确状态打成**一个** ``state.tar.gz``：清单、记录切片（B1）、冻结程序、
-可选的 ``$SKILLS`` 根、用户提示、agents、可选的全局 skills、工作区私有仓 bundle 与树目录簿记；
+可选的 ``$SKILLS`` 根、用户提示、agents、工作区私有仓 bundle 与树目录簿记；
 同一 run 同一状态两次导出字节相同。不碰工作区核心（WIP、bundle 与种子读取由协调器注入），
 不出现 git 子进程；agents 目录经驱动工厂的可选资源面复用运行时翻译，核心不自实现回退。
 """
@@ -67,7 +67,6 @@ _CREDENTIAL_PATTERNS = tuple(
 W_AGENTS_UNRESOLVED = "agents_dir_unresolved"
 W_DEFINITION_TOO_LARGE = "definition_too_large"
 W_CREDENTIALS = "inner_git_config_may_contain_credentials"
-W_GLOBAL_SKILLS_UNAVAILABLE = "global_skills_unavailable"
 
 
 def program_digest(files: Mapping[str, str]) -> str:
@@ -129,7 +128,7 @@ class RunStateExporter:
         """run 有私有仓（开启了工作区隔离）：带状态导出的前提，没有的 run 由调用方先拒绝。"""
         return self._workspace.tree_dir(run) is not None
 
-    async def export(self, run_id: str, *, dest: Path, global_skills: bool = False) -> StateExport:
+    async def export(self, run_id: str, *, dest: Path) -> StateExport:
         """导出 run 的状态到 ``dest``（quiescent：调用方保证 run 已暂停或终态，且有私有仓）。"""
         run = await self._run_store.get(run_id)
         ledger = await self._run_store.export_ledger_slice(run_id)
@@ -157,12 +156,6 @@ class RunStateExporter:
             warnings.append(W_AGENTS_UNRESOLVED)
         else:
             _add_tree(sources, "agents", agents_dir)
-        if global_skills:
-            skills_root = _existing_dir(getattr(self._config, "skills_path", None))
-            if skills_root is None:
-                warnings.append(W_GLOBAL_SKILLS_UNAVAILABLE)
-            else:
-                _add_tree(sources, "global_skills", skills_root)
         seed_config: bytes | None = None
         with contextlib.ExitStack() as stack:
             tree_dir = self._workspace.tree_dir(run)

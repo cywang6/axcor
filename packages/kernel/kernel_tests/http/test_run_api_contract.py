@@ -824,11 +824,11 @@ class TestExportWithState:
             for task_id in set(runs_routes._EXPORT_TASKS) - before:
                 runs_routes._EXPORT_TASKS.pop(task_id, None)
 
-    async def test_with_state_and_skills_must_be_boolean(self, tmp_path):
+    async def test_with_state_must_be_boolean(self, tmp_path):
         h = Harness(tmp_path)
         run_id = await h.start_workflow()
         before = set(runs_routes._EXPORT_TASKS)
-        for body in ({"with_state": "yes"}, {"with_state": 1}, {"skills": None}):
+        for body in ({"with_state": "yes"}, {"with_state": 1}):
             resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json=body)
             assert resp.status_code == 422, body
         assert set(runs_routes._EXPORT_TASKS) == before

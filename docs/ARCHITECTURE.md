@@ -529,14 +529,14 @@ class RunRecord:
   503，不落 run 任何状态）。`archive_name` 只取文件名（basename），落点限定在 run 根
   `export/` 内，绝对路径与 `..` 一律压平。路由经 CoreAPI 新增的 RunAPI
   子 API 操作，不直摸 orchestrator（依赖门禁）。
-- **带状态导出**：`POST /api/v1/runs/{id}/export` 的可选 body `{"with_state": true, "skills": true}`
+- **带状态导出**：`POST /api/v1/runs/{id}/export` 的可选 body `{"with_state": true}`
   让运行包多一个确定性的 `state.tar.gz`（内容见 `docs/specs/run-state-archive-restore.md` §2：
-  清单、记录切片、冻结程序、可选 `$SKILLS` 根、用户提示、agents、可选全局 skills、私有仓
+  清单、记录切片、冻结程序、可选 `$SKILLS` 根、用户提示、agents、私有仓
   bundle 与树目录簿记），`workflow.json` 的 `data` 多三个可选块 `definition`（冻结程序摘要与
   入口）、`lineage`（`parent_run_id`，恢复产物才有）、`state`（归档 sha256 / 字节数 / 版本门）；
   不带 `with_state` 时逐字节同旧路径。装配住 `core/run_state_export.py`（`RunStateExporter`），
   由 `RunExportService` 在暂存目录内调用、随包一起发布；状态归档只在暂停或终态进行
-  （quiescent）——运行中 + `with_state` 在 POST 时同步 409（`running`），`with_state` / `skills`
+  （quiescent）——运行中 + `with_state` 在 POST 时同步 409（`running`），`with_state`
   不是布尔值 422。私有仓的 WIP 提交（`refs/archive/<作用域>/wip`，提交时间固定）、全引用
   bundle 与基线种子读取经 `WorkspaceRepository` 的新方法完成，由 `RunCoordinator` 以
   `WorkspaceArchiveHooks` 注入——导出模块不引用工作区核心，也不出现 git 子进程；没有私有仓的

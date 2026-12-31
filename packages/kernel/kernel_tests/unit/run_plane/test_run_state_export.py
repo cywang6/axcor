@@ -15,8 +15,7 @@
 """B2 带状态导出的内核单测：合成 run 上的归档边界、确定性与可选块；repository 的 WIP 归档。
 
 合成 run 不经工作区核心：WIP 提交与 bundle 由假钩子顶替，覆盖无 agents、definition 超
-64 MiB、令牌形态、全局 skills 选带等边界；``repository.py`` 的 ``archive_wip`` /
-``archive_bundle`` / ``read_seed_file`` 另以真实私有仓固定（分支不动、提交时间固定）。
+64 MiB、令牌形态等边界；``repository.py`` 的 ``archive_wip`` / ``archive_bundle`` / ``read_seed_file`` 另以真实私有仓固定（分支不动、提交时间固定）。
 """
 
 from __future__ import annotations
@@ -91,7 +90,7 @@ class _Factory:
 
 
 class _Layout:
-    """合成 run 的磁盘布局：$SKILLS 根（入口 skill + 兄弟）、agents、全局 skills、工作目录与 run 根。"""
+    """合成 run 的磁盘布局：$SKILLS 根（入口 skill + 兄弟）、agents、工作目录与 run 根。"""
 
     def __init__(self, tmp: Path) -> None:
         self.tmp = tmp
@@ -105,9 +104,6 @@ class _Layout:
         self.agents = tmp / "agents"
         self.agents.mkdir()
         (self.agents / "a.md").write_text("agent a\n")
-        self.global_skills = tmp / "global"
-        (self.global_skills / "g").mkdir(parents=True)
-        (self.global_skills / "g" / "SKILL.md").write_text("# g\n")
         self.work_dir = tmp / "wd"
         self.work_dir.mkdir()
         self.tree_dir = tmp / "tree"
@@ -191,14 +187,10 @@ def _exporter(
     factory: Any = None,
     tree_dir: Path | None = None,
     agents_path: Path | None = None,
-    skills_path: Path | None = None,
     seed_file: bytes | None = None,
 ) -> tuple[RunStateExporter, dict[str, Any]]:
     hooks, calls = _hooks(tree_dir, seed_file=seed_file)
-    config = SimpleNamespace(
-        agents_path=str(agents_path) if agents_path else None,
-        skills_path=str(skills_path) if skills_path else None,
-    )
+    config = SimpleNamespace(agents_path=str(agents_path) if agents_path else None)
     exporter = RunStateExporter(
         run_store=layout.store,
         run_root=layout.run_root,
@@ -209,8 +201,8 @@ def _exporter(
     return exporter, calls
 
 
-async def _export(exporter: RunStateExporter, run_id: str, dest: Path, **kwargs: Any) -> Any:
-    return await exporter.export(run_id, dest=dest, **kwargs)
+async def _export(exporter: RunStateExporter, run_id: str, dest: Path) -> Any:
+    return await exporter.export(run_id, dest=dest)
 
 
 async def test_export_archive_layout_manifest_and_determinism(tmp_path: Path) -> None:
@@ -413,32 +405,6 @@ async def test_export_ledger_redacts_session_config(tmp_path: Path) -> None:
     assert config == {"runtime": "claude", "cwd": str(layout.work_dir)}
     assert [row["session_id"] for row in ledger["run_sessions"]] == ["s1"]
     assert json.loads(ledger["driver_state"]["blob"])["schema_version"] == 1
-
-
-async def test_export_global_skills_opt_in(tmp_path: Path) -> None:
-    """global_skills/ 只在选带且控制器 skills_path 是目录时出现；选带而不可用 → warnings。"""
-    layout = _Layout(tmp_path)
-    run_id = await layout.seed_run()
-    exporter, _ = _exporter(
-        layout,
-        factory=_Factory(layout.agents),
-        tree_dir=layout.tree_dir,
-        skills_path=layout.global_skills,
-    )
-    plain = await _export(exporter, run_id, tmp_path / "a" / STATE_ARCHIVE_NAME)
-    files, _ = _read_state(plain.path)
-    assert not any(name.startswith("global_skills/") for name in files) and plain.warnings == ()
-    opted = await _export(exporter, run_id, tmp_path / "b" / STATE_ARCHIVE_NAME, global_skills=True)
-    files, _ = _read_state(opted.path)
-    assert files["global_skills/g/SKILL.md"] == b"# g\n" and opted.warnings == ()
-
-    exporter, _ = _exporter(layout, factory=_Factory(layout.agents), tree_dir=layout.tree_dir)
-    missing = await _export(
-        exporter, run_id, tmp_path / "c" / STATE_ARCHIVE_NAME, global_skills=True
-    )
-    files, _ = _read_state(missing.path)
-    assert not any(name.startswith("global_skills/") for name in files)
-    assert "global_skills_unavailable" in missing.warnings
 
 
 async def test_export_without_workspace_tree_is_refused(tmp_path: Path) -> None:

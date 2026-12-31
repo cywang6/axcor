@@ -301,12 +301,10 @@ class RunAPI:
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
         with_state: bool = False,
-        skills: bool = False,
     ) -> dict[str, Any]:
         """导出 run 为 workflow bundle（幂等覆盖；形态拒绝为 409）。
 
-        with_state 多产出一个 ``state.tar.gz``（运行中 → RunApiExportRefusedError），
-        ``skills`` 只随 with_state 生效（opt-in 带控制器全局 skills）。
+        with_state 多产出一个 ``state.tar.gz``（运行中 → RunApiExportRefusedError）。
         """
         try:
             return await self._coord.export_run(
@@ -315,7 +313,6 @@ class RunAPI:
                 progress_cb=progress_cb,
                 archive_name=archive_name,
                 with_state=with_state,
-                skills=skills,
             )
         except RunNotFoundError as e:
             raise RunApiNotFoundError(run_id) from e

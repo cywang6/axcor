@@ -14,8 +14,7 @@
 
 """X1：跨机续跑实验——本机两个子进程 daemon 当 A / B 两台机器，只走真实 HTTP 面。
 
-A 有夹具、`HOME` 里有一个本工作流用不到的全局 skill、工作目录基线非空；B 没有夹具、`HOME` 为空、
-`work_dir` 路径完全不同。序列（计划 §8 X1、设计稿 §8.9）：A 跑到 CP1 闸门并留下未提交改动 → 暂停 →
+A 有夹具、工作目录基线非空；B 没有夹具、`HOME` 为空、`work_dir` 路径完全不同。序列（计划 §8 X1、设计稿 §8.9）：A 跑到 CP1 闸门并留下未提交改动 → 暂停 →
 `with_state` 导出 → 下载 zip → 落到 B 解压 → `workflow-controller restore` 子进程 → B 断言暂停态、`/state`
 一致、`definition/` 物化、WIP 留作未提交改动 → SIGKILL B 的 daemon 同参数重启仍是暂停态 → 续跑到底，
 `$SKILLS` 落在 B 的 run 根 → 同一包再恢复一次 → HTTP 回滚 → 改设计 → 续跑，`dist/` 与 X0 原地回滚基线
@@ -116,7 +115,7 @@ class _Machine:
 
 @contextmanager
 def _machines(tmp_path: Path, ports: Any) -> Iterator[tuple[_Machine, _Machine]]:
-    """A、B 两台机器（随机端口，尚未起 daemon——A 要先放好启动目录的配置）；退出时回收已起的 daemon。"""
+    """A、B 两台机器（随机端口，尚未起 daemon）；退出时回收已起的 daemon。"""
     a, b = _Machine(tmp_path / "a", ports(), ports()), _Machine(tmp_path / "b", ports(), ports())
     try:
         yield a, b
@@ -352,31 +351,19 @@ async def test_cross_machine_export_restore_resume_rollback_and_restart(
     rollback_baseline = _comparable_dist(rollback_root / "wd")
 
     with _machines(tmp_path, unused_tcp_port_factory) as (a, b):
-        # A 机：夹具拷到 cannbot 的 plugin 布局下；HOME 里一个本工作流用不到的全局 skill，控制器的
-        # skills_path（启动目录的 yaml）指向它；工作目录预置 README.md，基线非空
+        # A 机：夹具拷到 cannbot 的 plugin 布局下；工作目录预置 README.md，基线非空
         entry = b5._fixture_copy(a.root / "cannbot" / "plugins-official" / "mini-registry")
-        decoy = a.home / ".config" / "workflow-controller" / "skills" / "decoy-skill" / "SKILL.md"
-        decoy.parent.mkdir(parents=True)
-        decoy.write_text(
-            "---\nname: decoy-skill\n---\n\nA 机独有的全局 skill。\n", encoding="utf-8"
-        )
-        a.start.mkdir(parents=True)  # 启动目录的 yaml 在 boot 前放好（daemon 启动时读）
-        (a.start / "workflow-controller-config.yaml").write_text(
-            f"skills_path: {decoy.parents[1]}\n", encoding="utf-8"
-        )
         work_a = a.root / "work" / "op-task"
         work_a.mkdir(parents=True)
         readme = "# op-task\n\nA 机的既有工作目录，基线非空。\n"
         (work_a / "README.md").write_text(readme, encoding="utf-8")
         a.boot()
-        assert b5._get(a.client, "/api/v1/config")["skills_path"] == str(decoy.parents[1])
-        # B 机：HOME 还不存在（daemon 起来后也是空的）、没有夹具、没有全局 skills、工作目录不存在
+        # B 机：HOME 还不存在（daemon 起来后也是空的）、没有夹具、工作目录不存在
         assert not list(b.home.glob("*")) and not list(b.runs_root.glob("*"))
         work_b = b.root / "data" / "projects" / "op-task"
         assert not work_b.exists()
         b.boot()
         assert not any(b.home.iterdir())
-        assert b5._get(b.client, "/api/v1/config")["skills_path"] == ""
         assert not list(b.root.rglob("skills.json"))  # 夹具（cannbot 约定标记）不在 B 的任何地方
 
         # ── 1. A：起 run，等到 write-design 通过、cp1-hold 停在闸门上 ──────────
@@ -427,10 +414,6 @@ async def test_cross_machine_export_restore_resume_rollback_and_restart(
             assert set(archive.namelist()) == b5._ZIP_ENTRIES
             archive.extractall(bundle)
         archive_files = _read_state(bundle / "state.tar.gz")
-        # 归档里没有 A 的全局 skills（opt-in 才带）：B 不需要它
-        assert not [
-            name for name in archive_files if name.startswith("global_skills/") or "decoy" in name
-        ]
         document = _read_json(bundle / "workflow.json")
         assert (
             set(document["data"]) == b5._DATA_KEYS and "lineage" not in document["data"]
@@ -477,14 +460,13 @@ async def test_cross_machine_export_restore_resume_rollback_and_restart(
         assert (run_root / "program" / x0.ENTRY.name).is_file()
         assert facts["program_ref"] == f"{definition}/{_ENTRY_SKILL_DIR}/{x0.ENTRY.name}"
         assert facts["yaml_path"] == f"{run_root}/program/{x0.ENTRY.name}"
-        # B 的 HOME、settings、run 根、work_dir 里没有 A 的任何路径（诱饵 skill 也不在 B 上）。两处按设计
+        # B 的 HOME、settings、run 根、work_dir 里没有 A 的任何路径。两处按设计
         # 除外：daemon 记录库 runs.labels.restore_paths 保留 A 的原值作诊断（库文件不在扫描范围内）；
         # cp1-hold-w* 作用域 worktree 里的 .workflow/status.json 是作用域基线提交的历史产物（A 的路径），
         # 续跑后该 worktree 被回收，第 6 步对 work_dir 的扫描就不再除外它
         a_root = str(a.root).encode()
         assert _files_mentioning([b.home, b.settings, b.runs_root], a_root) == []
         assert _files_mentioning([work_b], a_root, skip=("env.json", "status.json")) == []
-        assert not list(b.root.rglob("decoy*"))
         # work_dir 已检出且是 CP1 现场：基线在、design/ 在、op/ 还没有
         assert (work_b / "README.md").read_text(encoding="utf-8") == readme
         assert (work_b / "design" / "design.json").is_file() and not (work_b / "op").exists()

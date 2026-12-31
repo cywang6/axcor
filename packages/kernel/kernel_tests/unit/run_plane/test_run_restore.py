@@ -395,7 +395,7 @@ def _exporter(layout: _Layout) -> RunStateExporter:
         run_store=layout.store,
         run_root=layout.run_root,
         factory_lookup=lambda fmt: None,
-        config=SimpleNamespace(agents_path=str(layout.agents), skills_path=None),
+        config=SimpleNamespace(agents_path=str(layout.agents)),
         workspace=WorkspaceArchiveHooks(tree_dir, archive_wip, archive_bundle, read_seed_file),
     )
 

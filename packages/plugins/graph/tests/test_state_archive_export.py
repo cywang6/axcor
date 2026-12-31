@@ -215,7 +215,7 @@ async def test_export_with_state_archive_layout_and_determinism(tmp_path: Path) 
         if name != "manifest.json"
     ]
     assert "agents_dir_unresolved" not in manifest["warnings"]
-    assert manifest["warnings"] == []  # 夹具无令牌、agents 可解析、未选带全局 skills
+    assert manifest["warnings"] == []  # 夹具无令牌、agents 可解析
 
     # ── ledger.json：8 张表，成员配置剥 env_overrides / hooks ────
     ledger = json.loads(files["ledger.json"])
@@ -291,26 +291,3 @@ async def test_export_with_state_refuses_running_run(tmp_path: Path) -> None:
         await env.coord.export_run(run_id, with_state=True)
     plain = await env.coord.export_run(run_id)
     assert not Path(plain["path"], _STATE).exists()
-
-
-async def test_export_with_global_skills_opt_in(tmp_path: Path) -> None:
-    """global_skills/ 只在选带且控制器配了 skills_path 时出现；选带而未配置 → warnings 注明。"""
-    env = GraphRunPlaneEnv(tmp_path)
-    run_id = await _paused_at_gate(env)
-
-    missing = await env.coord.export_run(run_id, with_state=True, skills=True)
-    files, _ = _read_state(Path(missing["path"], _STATE))
-    assert "global_skills_unavailable" in _manifest(files)["warnings"]
-
-    skills_root = tmp_path / "global-skills"
-    (skills_root / "g").mkdir(parents=True)
-    (skills_root / "g" / "SKILL.md").write_text("# g\n", encoding="utf-8")
-    env.so.config.skills_path = str(skills_root)
-    result = await env.coord.export_run(run_id, with_state=True, skills=True)
-    files, _ = _read_state(Path(result["path"], _STATE))
-    assert files["global_skills/g/SKILL.md"] == b"# g\n"
-    assert "global_skills_unavailable" not in _manifest(files)["warnings"]
-    # 不选带时不出现
-    plain = await env.coord.export_run(run_id, with_state=True)
-    files, _ = _read_state(Path(plain["path"], _STATE))
-    assert not any(name.startswith("global_skills/") for name in files)

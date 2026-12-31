@@ -748,7 +748,6 @@ class RunCoordinator:
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
         with_state: bool = False,
-        skills: bool = False,
     ) -> dict[str, Any]:
         """导出 run 为 workflow bundle，产物落 run 根 export/；with_state 多一个 state.tar.gz。"""
         if self._export_service is None:
@@ -785,7 +784,6 @@ class RunCoordinator:
                 progress_cb=progress_cb,
                 archive_name=archive_name,
                 with_state=with_state,
-                skills=skills,
             )
         except RunNotFoundError:
             if state_lock is not None:

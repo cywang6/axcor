@@ -325,7 +325,6 @@ class RunExportService:
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
         with_state: bool = False,
-        skills: bool = False,
     ) -> dict[str, Any]:
         """导出 run 为 workflow bundle 目录（可选 zip），幂等覆盖重写。
 
@@ -336,7 +335,7 @@ class RunExportService:
         zip 归属独立，下载字节与统计头不会串到同 run 的更新导出。
         with_state：多产出一个确定性的 ``state.tar.gz``（暂停或终态 run；运行中
         RunExportRefusedError），并给 ``workflow.json`` 加 definition / lineage / state
-        三个可选块；skills 只随 with_state 生效（opt-in 带控制器全局 skills_path）。
+        三个可选块。
         """
         # 同 run 串行：临时/目标目录按 run 固定命名，并发写互毁。
         # 锁经 to_thread 在副线程等待——同步 acquire 会卡死单 loop 下的
@@ -351,7 +350,7 @@ class RunExportService:
             await asyncio.to_thread(slot.lock.acquire)
             acquired = True
             outcome = await self._export_locked(
-                run_id, archive, progress_cb, archive_name, with_state, skills
+                run_id, archive, progress_cb, archive_name, with_state
             )
         finally:
             if acquired:
@@ -384,7 +383,6 @@ class RunExportService:
         progress_cb: Callable[[int, int], None] | None,
         archive_name: str | None,
         with_state: bool = False,
-        skills: bool = False,
     ) -> _ExportOutcome:
         """持锁导出主体：组装请求/贡献/文档后写包。"""
         request = await self._assemble_request(run_id)
@@ -416,7 +414,6 @@ class RunExportService:
             progress_cb,
             archive_name,
             with_state,
-            skills,
         )
 
     def _lock_slot_for(self, run_id: str) -> _ExportLockSlot:
@@ -661,7 +658,6 @@ class RunExportService:
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
         with_state: bool = False,
-        skills: bool = False,
     ) -> _ExportOutcome:
         export_root = self._run_root(run.run_id) / "export"
         bundle_dir = export_root / f"{run.run_id}-bundle"
@@ -677,7 +673,6 @@ class RunExportService:
             bundle_dir,
             export_root,
             with_state,
-            skills,
         )
         archive_path = await self._write_archive(
             run.run_id, bundle_dir, export_root, archive, archive_name
@@ -705,7 +700,6 @@ class RunExportService:
         bundle_dir: Path,
         export_root: Path,
         with_state: bool = False,
-        skills: bool = False,
     ) -> tuple[bool, list[str], StateExport | None]:
         """暂存目录内生产会话单元与文档、校验后换名发布；返回 (完整性, 缺失会话清单, 状态归档)。
 
@@ -716,7 +710,7 @@ class RunExportService:
         try:
             (tmp_dir / "sessions").mkdir(parents=True, exist_ok=True)
             if with_state:
-                state = await self._export_state(run, tmp_dir / STATE_ARCHIVE_NAME, skills)
+                state = await self._export_state(run, tmp_dir / STATE_ARCHIVE_NAME)
             produced_ok, missing_sessions = await asyncio.to_thread(
                 self._produce_session_units,
                 document,
@@ -753,12 +747,12 @@ class RunExportService:
             raise
         return complete, missing_sessions, state
 
-    async def _export_state(self, run: RunRecord, dest: Path, skills: bool) -> StateExport:
+    async def _export_state(self, run: RunRecord, dest: Path) -> StateExport:
         """状态归档：经注入的导出器产出 state.tar.gz；插件侧解析失败与写盘失败同约 503。"""
         if self._state_exporter is None:
             raise RunExportFailedError("未装配状态导出器：无法带状态导出")
         try:
-            return await self._state_exporter.export(run.run_id, dest=dest, global_skills=skills)
+            return await self._state_exporter.export(run.run_id, dest=dest)
         except RunExportRefusedError:
             raise
         except OSError as e:

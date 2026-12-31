@@ -104,9 +104,7 @@ def _start_exports_janitor_locked() -> None:
     _arm()
 
 
-def _run_export_task(
-    task_id: str, run_id: str, api: Any, *, with_state: bool = False, skills: bool = False
-) -> None:
+def _run_export_task(task_id: str, run_id: str, api: Any, *, with_state: bool = False) -> None:
     """后台线程跑导出；progress_cb 逐会话上报进度，cancel 中断。"""
     loop = asyncio.new_event_loop()
     try:
@@ -126,7 +124,6 @@ def _run_export_task(
                 progress_cb=cb,
                 archive_name=f"{run_id}-bundle-{task_id}.zip",
                 with_state=with_state,
-                skills=skills,
             )
         )
         with _EXPORT_LOCK:
@@ -411,13 +408,13 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
     """启动后台导出，立即返回 task_id；前端轮询进度后下载 zip。
 
     同步段只做形态校验（不在账 404 / 隐式或 pending 409 / 入参 422），真正导出在
-    后台线程执行，逐会话上报 done/total 进度。body 可选：``{"with_state": true,
-    "skills": true}``——with_state 多产出一个 state.tar.gz，只在暂停或终态、且 run 开启了
-    工作区隔离时进行；运行中或没有私有仓同步 409（不入队）；skills 只随 with_state 生效。
+    后台线程执行，逐会话上报 done/total 进度。body 可选：``{"with_state": true}``——
+    with_state 多产出一个 state.tar.gz，只在暂停或终态、且 run 开启了工作区隔离时进行；
+    运行中或没有私有仓同步 409（不入队）。其他字段不认也不拒（旧调用方的 ``skills``
+    按未知字段忽略）。
     """
     body = await _read_json_object(request, optional=True)
     with_state = _bool_field(body, "with_state")
-    skills = _bool_field(body, "skills")
     api = get_core_api(request)
     try:
         run = await api.run.get_run(run_id)
@@ -450,7 +447,7 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
     threading.Thread(
         target=_run_export_task,
         args=(task_id, run_id, api),
-        kwargs={"with_state": with_state, "skills": skills},
+        kwargs={"with_state": with_state},
         daemon=True,
     ).start()
     return {"task_id": task_id}
