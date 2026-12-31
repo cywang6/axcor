@@ -84,6 +84,7 @@ _RESTORE_COMMIT_MESSAGE = "restore: rebind workflow status"
 _STATUS_FILE = Path(".workflow") / "status.json"
 _STATUS_KEYS = ("workflow", "work_dir", "user_prompt")
 _REBIND_EXCLUDES = (":(exclude).workflow/status.json", ":(exclude,glob).workflow/*/user_prompt.md")
+_UNPACK_CHUNK = 1024 * 1024  # 解包的读写块：成员按块落盘，不整体进内存
 
 
 class RestoreIncompatibleError(ValueError):
@@ -224,7 +225,7 @@ class RunRestoreService:
     ) -> RestoreResult:
         """把运行包目录（或 state.tar.gz 本身）恢复为暂停态的新 run。"""
         archive = _state_archive(Path(source_dir))
-        digest = hashlib.sha256(await asyncio.to_thread(archive.read_bytes)).hexdigest()
+        digest = await asyncio.to_thread(_file_sha256, archive)
         staging = self._runs_root() / _STAGING_DIR / uuid.uuid4().hex
         staging.mkdir(parents=True)
         try:
@@ -232,7 +233,7 @@ class RunRestoreService:
             files = await asyncio.to_thread(_unpack_archive, archive, unpacked)
             # 步 1 校验：清单、摘要、条目、版本门（归档自洽 + 本机工厂的快照版本）、bundle 真取一遍；
             # 逐文件 sha256 与 Schema 校验是 CPU 段，大归档不放事件循环上
-            manifest, ledger, blob = await asyncio.to_thread(_validate_files, files)
+            manifest, ledger, blob = await asyncio.to_thread(_validate_files, unpacked, files)
             self._assert_snapshot_version(ledger, blob)
             # 步 2 / 步 3 的零写入检查：目录落点、目录被活动 run 占用、成员会话冲突
             work_root = self._resolve_work_root(ledger, work_dir)
@@ -276,7 +277,7 @@ class RunRestoreService:
                     # 回滚受理前的根检出干净检查（git status）会把它们算脏
                     await self._repo(workspace.clean_untracked)
                 touched = await asyncio.to_thread(
-                    _materialize_files, unpacked, files, plan, workspace.tree_dir
+                    _materialize_files, unpacked, plan, workspace.tree_dir
                 )
                 await self._repo(workspace.commit_root_files, touched, _RESTORE_COMMIT_MESSAGE)
                 await self._repo(workspace.rebuild_worktrees, plan.worktrees)
@@ -430,11 +431,18 @@ def _state_archive(source: Path) -> Path:
     return candidate
 
 
-def _unpack_archive(archive: Path, dest: Path) -> dict[str, bytes]:
-    """逐条目解包到 dest 并返回 {相对路径: 字节}。条目安全：相对路径、不含 ..、只允许普通文件
-    与目录（软链、硬链、设备等一律拒绝——归档器只写普通文件，树拷贝时文件软链取的是内容）。"""
+def _file_sha256(path: Path) -> str:
+    """流式算归档的 sha256：真实项目的状态包远大于夹具，不整体读进内存。"""
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _unpack_archive(archive: Path, dest: Path) -> dict[str, tuple[int, str]]:
+    """逐条目解包到 dest 并返回 {相对路径: (字节数, sha256)}——边落盘边算，成员内容不进内存。
+    条目安全：相对路径、不含 ..、只允许普通文件与目录（软链、硬链、设备等一律拒绝——归档器只写
+    普通文件，树拷贝时文件软链取的是内容）。"""
     dest.mkdir(parents=True)
-    files: dict[str, bytes] = {}
+    files: dict[str, tuple[int, str]] = {}
     try:
         with tarfile.open(archive, "r:gz") as tf:
             for member in tf:
@@ -451,11 +459,15 @@ def _unpack_archive(archive: Path, dest: Path) -> dict[str, bytes]:
                 stream = tf.extractfile(member)
                 if stream is None:  # isfile 已保证；只为类型检查
                     continue
-                data = stream.read()
                 target = dest / name
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data)
-                files[name] = data
+                hasher, size = hashlib.sha256(), 0
+                with target.open("wb") as out:
+                    while chunk := stream.read(_UNPACK_CHUNK):
+                        out.write(chunk)
+                        hasher.update(chunk)
+                        size += len(chunk)
+                files[name] = (size, hasher.hexdigest())
     except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
         # zlib.error 不是 OSError：deflate 流坏在文件内容区时 tarfile 原样抛出（坏在头部时它才包成
         # ReadError），以前逃到端点成 500；gzip.BadGzipFile 是 OSError 子类，已在列
@@ -464,12 +476,18 @@ def _unpack_archive(archive: Path, dest: Path) -> dict[str, bytes]:
 
 
 def _validate_files(
-    files: Mapping[str, bytes],
+    unpacked: Path, files: Mapping[str, tuple[int, str]]
 ) -> tuple[dict[str, Any], LedgerSlice, dict[str, Any]]:
-    """步 1：清单过 Schema、文件集与摘要相符、复合版本门相等、记录切片可读且与清单一致。"""
+    """步 1：清单过 Schema、文件集与摘要相符（字节数与 sha256 取自解包时的统计，不读回文件内容）、
+    复合版本门相等、记录切片可读且与清单一致。只从 unpacked/ 读 manifest.json 与 ledger.json：
+    后者是 8 张表的全部行，须整体进内存构造 LedgerSlice 再单事务导入。"""
+
+    def read(name: str) -> bytes:
+        return (unpacked / name).read_bytes()
+
     try:
-        manifest = json.loads(files[MANIFEST_NAME])
-    except (KeyError, ValueError) as e:
+        manifest = json.loads(read(MANIFEST_NAME))
+    except (OSError, ValueError) as e:
         raise RestoreIncompatibleError(f"{MANIFEST_NAME} 缺失或不可解析") from e
     try:
         jsonschema.validate(manifest, RUN_STATE_MANIFEST_SCHEMA)
@@ -479,14 +497,14 @@ def _validate_files(
     if set(listed) != set(files) - {MANIFEST_NAME}:
         raise RestoreIncompatibleError("归档文件集与清单不符")
     for path, entry in listed.items():
-        data = files[path]
-        if len(data) != entry["bytes"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
+        size, sha256 = files[path]
+        if size != entry["bytes"] or sha256 != entry["sha256"]:
             raise RestoreIncompatibleError(f"文件摘要不符：{path}")
     for required in (LEDGER_NAME, _BUNDLE, _TREE_CONFIG):
         if required not in files:
             raise RestoreIncompatibleError(f"归档缺 {required}：无法精确恢复")
     try:
-        ledger = LedgerSlice(**json.loads(files[LEDGER_NAME]))
+        ledger = LedgerSlice(**json.loads(read(LEDGER_NAME)))
         blob = json.loads(ledger.driver_state["blob"]) if ledger.driver_state.get("blob") else {}
     except (TypeError, ValueError, KeyError, AttributeError) as e:
         raise RestoreIncompatibleError(f"{LEDGER_NAME} 不是记录切片") from e
@@ -594,27 +612,25 @@ def _plan(
     )
 
 
-def _materialize_files(
-    unpacked: Path, files: Mapping[str, bytes], plan: _Plan, tree_dir: Path
-) -> list[Path]:
+def _materialize_files(unpacked: Path, plan: _Plan, tree_dir: Path) -> list[Path]:
     """run 根四个目录、树目录簿记（root_dir 改写）、新提示文件、旧提示删除、status.json 三键
-    重写；返回触及的根目录文件（提交到集成线用）。"""
+    重写；返回触及的根目录文件（提交到集成线用）。小文件从 unpacked/ 读盘，其余按文件复制，不经内存。"""
     for name in _RUN_ROOT_TREES:
         if (unpacked / name).is_dir():
             shutil.copytree(unpacked / name, plan.run_root / name, dirs_exist_ok=True)
     tree_dir.mkdir(parents=True, exist_ok=True)
-    config = json.loads(files[_TREE_CONFIG])
+    config = json.loads((unpacked / _TREE_CONFIG).read_text(encoding="utf-8"))
     config["root_dir"] = remap_path(config.get("root_dir"), plan.path_map) or str(plan.work_root)
     (tree_dir / Path(_TREE_CONFIG).name).write_text(
         json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    if _TREE_OPLOG in files:
-        (tree_dir / Path(_TREE_OPLOG).name).write_bytes(files[_TREE_OPLOG])
+    if (unpacked / _TREE_OPLOG).is_file():
+        shutil.copyfile(unpacked / _TREE_OPLOG, tree_dir / Path(_TREE_OPLOG).name)
     touched: list[Path] = []
     if plan.prompt_path is not None:
         plan.prompt_path.parent.mkdir(parents=True, exist_ok=True)
-        if "user_prompt.md" in files:
-            plan.prompt_path.write_bytes(files["user_prompt.md"])
+        if (unpacked / "user_prompt.md").is_file():
+            shutil.copyfile(unpacked / "user_prompt.md", plan.prompt_path)
             touched.append(plan.prompt_path)
     if plan.stale_prompt is not None and plan.stale_prompt.is_file():
         plan.stale_prompt.unlink()

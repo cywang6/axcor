@@ -26,9 +26,11 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import shutil
 import sqlite3
 import tarfile
+import tracemalloc
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -779,6 +781,47 @@ async def test_restore_service_maps_zlib_error_to_incompatible_with_zero_write(
     assert await b.store.list_runs(include_implicit=True) == []
     assert _journal(b.tmp) == []
     assert not work.exists()
+
+
+# 大成员的体量（十进制 64 MB），留在导出侧 definition/ 的 64 MiB 上限之内
+_BIG_MEMBER_BYTES = 64_000_000
+
+
+def _write_big_member(dest: Path) -> str:
+    """分块写一个随机内容的大文件（不可压缩，归档本身也这么大），返回它的 sha256。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    hasher = hashlib.sha256()
+    with dest.open("wb") as fh:
+        for offset in range(0, _BIG_MEMBER_BYTES, 1024 * 1024):
+            chunk = os.urandom(min(1024 * 1024, _BIG_MEMBER_BYTES - offset))
+            fh.write(chunk)
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+async def test_restore_streams_archive_instead_of_loading_it_into_memory(tmp_path: Path) -> None:
+    """摘要与解包都是流式：归档带一个 ~64 MB 的随机成员（definition/ 下）时，整个恢复期间 Python 堆
+    峰值远小于它；改回顾档 read_bytes 或成员整读，峰值随之越到 64 MB 之上。"""
+    a = _Layout(tmp_path / "a")
+    big_sha256 = _write_big_member(a.skills / "sibling" / "big.bin")
+    run_id = await a.seed()
+    archive = tmp_path / "pkg" / STATE_ARCHIVE_NAME
+    await _exporter(a).export(run_id, dest=archive)
+    assert archive.stat().st_size >= _BIG_MEMBER_BYTES  # 随机内容不可压缩，归档与成员同量级
+    b = _Target(tmp_path / "b")
+    work = tmp_path / "b" / "wd"
+
+    tracemalloc.start()
+    try:
+        result = await b.service(with_rebaser=False).restore(archive, work_dir=str(work))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert (await b.store.get(result.run_id)).status == "paused"
+    restored = b.run_root(result.run_id) / "definition" / "sibling" / "big.bin"
+    with restored.open("rb") as fh:
+        assert hashlib.file_digest(fh, "sha256").hexdigest() == big_sha256
+    assert peak < 16 * 1024 * 1024, f"恢复期间 Python 堆峰值 {peak} 字节"
 
 
 def _journal(tmp: Path) -> list[dict[str, Any]]:
