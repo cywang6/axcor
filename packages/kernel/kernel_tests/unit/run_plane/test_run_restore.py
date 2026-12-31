@@ -17,7 +17,7 @@
 合成 run 不经 graph 驱动：工厂没有 ``rebase_snapshot`` 时快照原样写回；记录切片的路径列
 （第 1、4、5 处）由 ``import_ledger_slice`` 按映射改写；工作区文件（第 6、7、8 处）与私有仓
 由 ``repository.py`` 的新方法落地（``init_from_bundle`` 取回 clone 会丢的引用、根检出与集成线
-比对、指定文件提交到集成线、worktree 重建并应用 WIP）。graph 侧的端到端见
+比对、reset 时清未跟踪文件、指定文件提交到集成线、worktree 重建并应用 WIP）。graph 侧的端到端见
 ``packages/plugins/graph/tests/test_state_restore_service.py``。
 """
 
@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shutil
 import sqlite3
 import tarfile
 import zlib
@@ -45,6 +46,7 @@ from workflow_controller.core.checkpoints import (
 from workflow_controller.core.run_restore import (
     JOURNAL_NAME,
     W_ENVIRONMENT_UNVERIFIED,
+    W_ROOT_NOT_CLEAN,
     RestoreConflictError,
     RestoreIncompatibleError,
     RestoreWorkdirError,
@@ -105,8 +107,8 @@ async def _seed_bundle(root: Path) -> tuple[WorkspaceRepository, str]:
 
 async def test_repository_rebuilds_from_bundle_root_line_and_worktrees(tmp_path: Path) -> None:
     """init_from_bundle：建仓→校验→fetch refs/*:refs/*（clone 会丢的检查点与归档引用都在）；
-    root_matches_line 的三种判定；checkout_root；commit_root_files 落账增删改且无变化不提交；
-    rebuild_worktrees 建区并把 WIP 留作未提交改动。"""
+    root_matches_line 的判定（缺文件、未跟踪、被忽略文件与 git status 同语义）；checkout_root；
+    commit_root_files 落账增删改且无变化不提交；rebuild_worktrees 建区并把 WIP 留作未提交改动。"""
     source, bundle = await _seed_bundle(tmp_path / "src")
     garbage = tmp_path / "garbage.bundle"
     garbage.write_bytes(b"not a bundle")
@@ -192,6 +194,22 @@ async def test_repository_rebuilds_from_bundle_root_line_and_worktrees(tmp_path:
     with pytest.raises(WorkspaceRepositoryError, match="已存在"):
         await target.rebuild_worktrees([spec])
 
+    # 被忽略文件与 git status --porcelain 同语义：不在集成线上的被忽略文件不算改动；集成线上有的
+    # （基线以 add -A --force 捕获）照常比对——改了算改动，缺了 missing_ok 放行、严格判不算相等
+    (work / ".gitignore").write_text("ignored/\n")
+    await target.commit_root_files([work / ".gitignore"], "ignore")
+    (work / "ignored").mkdir()
+    (work / "ignored" / "x").write_text("local only\n")
+    assert await target.root_matches_line()
+    (work / "ignored" / "y").write_text("on line\n")
+    await target.commit_root_files([work / "ignored" / "y"], "ignored but tracked")
+    assert await target.root_matches_line()
+    (work / "ignored" / "y").write_text("edited\n")
+    assert not await target.root_matches_line(missing_ok=True)
+    (work / "ignored" / "y").unlink()
+    assert await target.root_matches_line(missing_ok=True)
+    assert not await target.root_matches_line()
+
 
 # ── 恢复服务：合成归档（真实私有仓 + 真实导出器），无 graph 驱动 ───────────
 
@@ -199,9 +217,10 @@ async def test_repository_rebuilds_from_bundle_root_line_and_worktrees(tmp_path:
 class _Layout:
     """A 侧的合成 run：$SKILLS 根（入口 skill 带 skills.json 标记）、agents、工作目录（带私有仓、
     状态文件与用户提示）、run 根冻结程序、成员会话行、驱动快照与一棵带活动作用域的树。
-    session_id 可换：同一实例要接受两份不同归档时，成员会话 id 不能相同。"""
+    session_id / gitignore 可换：同一实例要接受两份不同归档时，成员会话 id 不能相同；
+    reset 恢复要核对被忽略文件时，基线里得有 .gitignore。"""
 
-    def __init__(self, tmp: Path, *, session_id: str = "s1") -> None:
+    def __init__(self, tmp: Path, *, session_id: str = "s1", gitignore: str | None = None) -> None:
         self.tmp = tmp
         self.session_id = session_id
         self.skills = tmp / "skills"
@@ -217,6 +236,8 @@ class _Layout:
         self.work = tmp / "wd"
         self.work.mkdir()
         (self.work / "README.md").write_text("base\n")
+        if gitignore is not None:
+            (self.work / ".gitignore").write_text(gitignore)
         self.store = RunStore(tmp / ".workflow-controller" / "events.db")
         self.events = EventStore(self.tmp / ".workflow-controller" / "events.db")
 
@@ -506,7 +527,7 @@ async def test_restore_service_five_steps_without_driver_hook(tmp_path: Path) ->
 
 
 async def test_restore_service_uses_rebaser_hook_and_guards_work_dir(tmp_path: Path) -> None:
-    """工厂有 rebase_snapshot 时快照经钩子改写后入库；脏目录 409 且不留树目录，reset 放行并告警。"""
+    """工厂有 rebase_snapshot 时快照经钩子改写后入库；脏目录 409 且不留树目录，reset 放行且无告警。"""
     a = _Layout(tmp_path / "a")
     run_id = await a.seed()
     archive = tmp_path / "pkg" / STATE_ARCHIVE_NAME
@@ -528,6 +549,127 @@ async def test_restore_service_uses_rebaser_hook_and_guards_work_dir(tmp_path: P
     assert (len(b.rebases), b.rebases[0][0]) == (1, a.blob)
     # README.md 在集成线上：reset 覆盖后根检出干净，没有需要告警的残留
     assert result.warnings == (W_ENVIRONMENT_UNVERIFIED,)
+
+
+async def test_restore_reset_removes_untracked_but_keeps_ignored_nested_and_user_git(
+    tmp_path: Path,
+) -> None:
+    """reset = 让目录等于归档状态：read-tree 覆盖集成线上的文件之后 clean_untracked 删掉未跟踪的
+    notes.txt 与用户仓自己跟踪但不在集成线上的 mine.txt（未跟踪以集成线为准；用户仓历史不动）；
+    被 .gitignore 忽略的 build/out.txt、嵌套 git 仓 vendor/x/（git 单个 -f 跳过）、用户 .git
+    （git 的特殊路径）与 .workflow-controller/ 里的私有仓（-e 保护）都保留。留下的嵌套仓让根检出
+    仍与集成线不符（与回滚受理前的 git status 同语义），告警如实；被忽略的文件不算改动，移走嵌套仓
+    后根检出就与集成线相符。"""
+    a = _Layout(tmp_path / "a", gitignore="build/\n")
+    run_id = await a.seed()
+    archive = tmp_path / "pkg" / STATE_ARCHIVE_NAME
+    await _exporter(a).export(run_id, dest=archive)
+    b = _Target(tmp_path / "b")
+    work = tmp_path / "b" / "wd"
+    work.mkdir(parents=True)
+    # 用户仓：真 git init 并提交基线里的同一份 README.md，另提交一个不在集成线上的 mine.txt
+    await run_git(["init", "-q", "."], cwd=work)
+    (work / "README.md").write_text("base\n")
+    (work / "mine.txt").write_text("committed in the user repo\n")
+    await run_git(["add", "README.md", "mine.txt"], cwd=work)
+    await run_git(["commit", "-q", "-m", "init"], cwd=work)
+    user_head = (await run_git(["rev-parse", "HEAD"], cwd=work)).decode().strip()
+    (work / "notes.txt").write_text("untracked\n")
+    (work / "build").mkdir()
+    (work / "build" / "out.txt").write_text("ignored\n")
+    nested = work / "vendor" / "x"
+    nested.mkdir(parents=True)
+    await run_git(["init", "-q", "."], cwd=nested)
+    (nested / "f.txt").write_text("v\n")
+    await run_git(["add", "f.txt"], cwd=nested)
+    await run_git(["commit", "-q", "-m", "v"], cwd=nested)
+
+    result = await b.service().restore(archive, work_dir=str(work), reset=True)
+    assert result.warnings == (W_ENVIRONMENT_UNVERIFIED, W_ROOT_NOT_CLEAN)
+    assert not (work / "notes.txt").exists()
+    assert (work / "build" / "out.txt").read_text() == "ignored\n"
+    assert (nested / ".git").is_dir() and (nested / "f.txt").read_text() == "v\n"
+    assert (work / ".git" / "HEAD").is_file()
+    assert (await run_git(["rev-parse", "HEAD"], cwd=work)).decode().strip() == user_head
+    # 用户仓自己跟踪但不在集成线上的文件同样算未跟踪：被删；用户仓历史不动，可从那里恢复
+    assert not (work / "mine.txt").exists()
+    assert (await run_git(["show", "HEAD:mine.txt"], cwd=work)).decode().strip() == (
+        "committed in the user repo"
+    )
+    tree = work / ".workflow-controller" / "scopes" / result.run_id
+    assert (tree / "repo.git" / "HEAD").is_file() and (tree / "tree-config.json").is_file()
+    repo = WorkspaceRepository(work, result.run_id)
+    assert not await repo.root_matches_line()
+    shutil.rmtree(work / "vendor")  # 嵌套仓移走后，被忽略的 build/ 不再让根检出与集成线不符
+    assert await repo.root_matches_line()
+    assert (work / "build" / "out.txt").read_text() == "ignored\n"
+
+
+async def test_restore_into_dir_with_ignored_files_is_not_dirty(tmp_path: Path) -> None:
+    """非 reset 路径：目录等于集成线、另有被 .gitignore 忽略的 node_modules/x.js → 不算未提交改动
+    （与回滚受理前的 git status --porcelain 同语义），不 409、无告警，忽略文件原样保留。"""
+    a = _Layout(tmp_path / "a", gitignore="node_modules/\n")
+    run_id = await a.seed()
+    archive = tmp_path / "pkg" / STATE_ARCHIVE_NAME
+    await _exporter(a).export(run_id, dest=archive)
+    b = _Target(tmp_path / "b")
+    work = tmp_path / "b" / "wd"
+    shutil.copytree(a.work, work, ignore=shutil.ignore_patterns(".workflow-controller"))
+    (work / "node_modules").mkdir()
+    (work / "node_modules" / "x.js").write_text("ignored\n")
+
+    result = await b.service().restore(archive, work_dir=str(work))
+    assert result.warnings == (W_ENVIRONMENT_UNVERIFIED,)
+    assert (work / "node_modules" / "x.js").read_text() == "ignored\n"
+    assert await WorkspaceRepository(work, result.run_id).root_matches_line()
+
+
+async def test_restore_refuses_commit_less_nested_repo_as_dirty(tmp_path: Path) -> None:
+    """非 reset：目录里有仅 init 无提交的嵌套仓——git add -A 装不进索引（does not have a commit
+    checked out），root_matches_line 视为不符 → RestoreWorkdirError（409 语义），不是私有仓操作
+    失败的 422；零写入，用户的目录原样。"""
+    a = _Layout(tmp_path / "a")
+    run_id = await a.seed()
+    archive = tmp_path / "pkg" / STATE_ARCHIVE_NAME
+    await _exporter(a).export(run_id, dest=archive)
+    b = _Target(tmp_path / "b")
+    work = tmp_path / "b" / "wd"
+    nested = work / "vendor" / "x"
+    nested.mkdir(parents=True)
+    await run_git(["init", "-q", "."], cwd=nested)
+    (nested / "draft.txt").write_text("wip\n")
+
+    with pytest.raises(RestoreWorkdirError, match="未提交改动"):
+        await b.service().restore(archive, work_dir=str(work))
+    assert await b.store.list_runs(include_implicit=True) == []
+    assert not (work / ".workflow-controller").exists()
+    assert not (work / "README.md").exists()  # 全新检出的文件也没落
+    assert (nested / ".git").is_dir() and (nested / "draft.txt").read_text() == "wip\n"
+
+
+async def test_restore_reset_keeps_commit_less_nested_repo_and_warns(tmp_path: Path) -> None:
+    """reset：未跟踪的 notes.txt 被清（git clean 对无提交的嵌套仓同样跳过），末尾 root_matches_line
+    对装不进索引的嵌套仓视为不符 → 恢复成功且告警 root_checkout_not_clean，不再以私有仓操作失败
+    回滚成 422（那会在用户文件已删之后再让恢复失败）。"""
+    a = _Layout(tmp_path / "a")
+    run_id = await a.seed()
+    archive = tmp_path / "pkg" / STATE_ARCHIVE_NAME
+    await _exporter(a).export(run_id, dest=archive)
+    b = _Target(tmp_path / "b")
+    work = tmp_path / "b" / "wd"
+    work.mkdir(parents=True)
+    (work / "notes.txt").write_text("untracked\n")
+    nested = work / "vendor" / "x"
+    nested.mkdir(parents=True)
+    await run_git(["init", "-q", "."], cwd=nested)
+    (nested / "draft.txt").write_text("wip\n")
+
+    result = await b.service().restore(archive, work_dir=str(work), reset=True)
+    assert result.warnings == (W_ENVIRONMENT_UNVERIFIED, W_ROOT_NOT_CLEAN)
+    assert not (work / "notes.txt").exists()
+    assert (nested / ".git").is_dir() and (nested / "draft.txt").read_text() == "wip\n"
+    assert (work / "README.md").read_text() == "base\n"
+    assert (await b.store.get(result.run_id)).status == "paused"
 
 
 async def test_restore_service_maps_repo_failures_to_incompatible_and_rolls_back(
@@ -664,6 +806,7 @@ def test_repository_satisfies_restore_workspace_protocol() -> None:
         "verify_bundle",
         "init_from_bundle",
         "checkout_root",
+        "clean_untracked",
         "root_matches_line",
         "rebuild_worktrees",
         "commit_root_files",

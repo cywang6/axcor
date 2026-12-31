@@ -146,7 +146,12 @@ cp -R $B/in/$RUN-bundle /tmp/t && $PY -c "p='/tmp/t/state.tar.gz';b=bytearray(op
 $PY -I -m workflow_controller restore /tmp/t --work-dir $B/data/projects/rejected --url $B1
 mkdir -p $B/data/projects/dirty && echo x > $B/data/projects/dirty/notes.txt
 $PY -I -m workflow_controller restore $B/in/$RUN-bundle --work-dir $B/data/projects/dirty --url $B1
-$PY -I -m workflow_controller restore $B/in/$RUN-bundle --work-dir $B/data/projects/dirty --reset --url $B1   # 告警 root_checkout_not_clean
+$PY -I -m workflow_controller restore $B/in/$RUN-bundle --work-dir $B/data/projects/dirty --reset --url $B1   # 201，无 root_checkout_not_clean；notes.txt 已删
+# 恢复 → 回滚（须在放行前：放行后 cp1-hold 的集成会把根目录里的未跟踪文件扫进集成线）：暂停态直接回滚已集成的 write-design
+THIRD=<run_id>; W3=$B/data/projects/dirty; S=$B1/api/v1/runs/$THIRD/scopes; R3=$(curl -s $S | jq '[.scopes[]|select(.scope_kind=="root")][0].root_epoch')
+curl -s -X POST $B1/api/v1/runs/$THIRD/driver/op -d '{"op":"rollback_nodes","args":{"client_op_id":"reset-probe","expected_root_epoch":'$R3',"targets":[{"node_id":"write-design","expected_epoch":'$(curl -s $S | jq '[.scopes[]|select(.owner_ref=="write-design" and .state!="discarded")][0].scope_epoch')'}]}}' | jq .
+OP=<operation_id>; curl -s $B1/api/v1/runs/$THIRD/operations/$OP | jq .phase   # succeeded
+mkdir -p $W3/.workflow/release && touch $W3/.workflow/release/cp2 && curl -s -X POST $B1/api/v1/runs/$THIRD/resume; echo   # 续跑：cp1-hold 再次停到闸门
 ```
 
 版本门负例（改 `manifest.format_version` 后重打 tar → 422 "format_version 不匹配"）手工做要重打 tar，

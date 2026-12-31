@@ -555,7 +555,10 @@ class RunRecord:
   bundle 在一次性空仓里真取一遍——`git bundle verify` 只核包头）不符抛
   `RestoreIncompatibleError`、零写入；步 2 工作目录——
   不存在或为空则全新检出，内容相对集成线有未提交改动抛 `RestoreWorkdirError`（显式
-  `reset` 才覆盖），同目录已有活动 run 同样拒绝，永不碰用户 `.git`；步 3 铸新 run_id，
+  `reset` 才放行：覆盖与集成线不符的内容并删除未跟踪且未被忽略的文件——未跟踪以集成线为准，
+  用户仓自己跟踪但不在集成线上的文件同样删除，用户 `.git` 不动；被忽略以检出后的 `.gitignore`
+  为准，不算未提交改动，与回滚受理前的 `git status` 同语义），同目录已有活动 run 同样拒绝，
+  永不碰用户 `.git`；步 3 铸新 run_id，
   成员会话 id 已在库抛 `RestoreConflictError`；步 4 重定位并物化——八处路径映射里记录的
   路径列由 `import_ledger_slice` 改写，驱动快照经驱动工厂的可选方法 `rebase_snapshot`
   （SDK 协议 `RunDriverRebaser`，同住 `plugin/run_driver.py`；入参不可原地改写）改写，
@@ -563,8 +566,9 @@ class RunRecord:
   （`WorkspaceRepositoryError`、git 子进程失败）一律按"归档不可用"拒绝（端点 → 422）；
   步 5 单事务导入后经
   `recover_run` 复用 boot 恢复的驱动重建段（`_RecoveryService.recover_run`，同一实现），
-  运行时停在暂停轮。私有仓的重建（`init_from_bundle` 取回 `refs/*`、根检出、与集成线比对、
-  指定文件提交、worktree 重建并应用 WIP、bundle 真取校验）是 `WorkspaceRepository` 的新方法，
+  运行时停在暂停轮。私有仓的重建（`init_from_bundle` 取回 `refs/*`、根检出、reset 时清未跟踪文件、
+  与集成线比对、指定文件提交、worktree 重建并应用 WIP、bundle 真取校验）是 `WorkspaceRepository`
+  的新方法，
   由协调器以 `workspace_for` 注入（私有仓的异常类型一并注入），恢复模块不引用工作区核心，
   也不出现 git 子进程。journal 条目先于任何落盘；此后失败即回滚（记录行、run 根、树目录、
   提示目录），工作目录本身不删；`<runs_root>/.restore-journal.jsonl` 以归档 sha256 记每次
@@ -579,7 +583,11 @@ class RunRecord:
   `{run_id, parent_run_id, work_dir, warnings[], status}`。路由把 `RunApiRestoreIncompatibleError`
   （及其他 `ValueError`）映成 422，`RunApiRestoreConflictError` 映成 409；步 5 的驱动重建失败（本机
   没有该格式的驱动工厂、快照无法恢复）由恢复服务包成 `RestoreIncompatibleError`（同样 422）并回滚。
-  恢复在请求内同步完成（有限步、秒级；服务内部已把阻塞段与校验的 CPU 段放到线程），不入异步任务表；
+  恢复在请求内同步完成（有限步、秒级；服务内部已把阻塞段与校验的 CPU 段放到线程），不入异步任务表，
+  单实例内全局互斥（`RunCoordinator.restore_run` 持 `asyncio.Lock` 包住五步全程，恢复只在主 loop 上跑；
+  并发请求串行，同一归档的第二个在第一个完成后才做占用检查，稳定落 409——同目录是工作目录已被
+  活动 run 占用，另一目录是成员会话已存在——而不是交错检出后以底层冲突失败；跨进程共享 runs 根
+  不在范围）；
   `status` 是恢复后 run 的当前状态——首轮维护 decide 失败时 run 已落 `failed` 而恢复五步本身仍算完成，
   调用方据回执一眼可见。`workflow-controller restore <目录> [--work-dir <dir>] [--reset]
   [--url http://127.0.0.1:<port>]` 是对该端点的薄 HTTP 客户端（`__main__.py`，标准库 `urllib`，

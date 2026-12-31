@@ -291,7 +291,13 @@ def _exit_restore(status: int | None, detail: Any, note: str, exit_code: int) ->
     default=None,
     help="工作目录落点（缺省用归档记录里的原路径）",
 )
-@click.option("--reset", is_flag=True, help="工作目录相对集成线有未提交改动时仍覆盖")
+@click.option(
+    "--reset",
+    is_flag=True,
+    help="工作目录相对集成线有未提交改动时仍放行：覆盖与集成线不符的内容并删除未跟踪且未被忽略的文件"
+    "（未跟踪以集成线为准：用户仓自己跟踪但不在集成线上的文件同样删除，用户 .git 不动；"
+    "被忽略以检出后的 .gitignore 为准）",
+)
 @click.option(
     "--url",
     default=f"http://127.0.0.1:{DEFAULT_HTTP_API_PORT}",

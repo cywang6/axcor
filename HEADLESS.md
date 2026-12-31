@@ -229,6 +229,8 @@ curl -s -X POST http://127.0.0.1:18600/api/v1/runs/restore \
   -d '{"source": "/abs/path/to/bundle", "work_dir": {"path": "/abs/path/to/work", "reset": false}}'
 ```
 
+`--reset` 用于工作目录相对集成线有未提交改动的情形：让目录等于归档状态——覆盖与集成线不符的内容并删除未跟踪且未被忽略的文件。未跟踪以集成线为准：用户仓自己跟踪但不在集成线上的文件同样删除；用户 `.git` 不动，已提交的可从用户仓历史恢复。被忽略以检出后的 `.gitignore`（即集成线上的）为准：被忽略的文件与嵌套 git 仓保留，被忽略且不在集成线上的文件不算未提交改动（与回滚受理前的 `git status` 同语义，不带 `--reset` 也不会因此 409），留下的嵌套仓则让根检出仍不干净，回执以告警 `root_checkout_not_clean` 如实报出，移走后回滚才受理。
+
 成功时 stdout 恰好一行 JSON，即 daemon 的 201 应答体：`{"run_id": "…", "parent_run_id": "…", "work_dir": "…", "warnings": ["environment_unverified"], "status": "paused"}`。`status` 是恢复后 run 的当前状态；若为 `failed`，说明运行时在首轮维护决策就失败（例如定义文件在归档之外被改过），恢复本身已完成。失败时 stdout 同样是一行（用法错误退出 2 时 stdout 为空）：`{"error": {"status": <HTTP 状态码，连不上为 null>, "detail": "…"}}`，人类可读说明写 stderr。续跑、回滚仍走既有端点（`/resume`、`/driver/op`）。
 
 | 退出码 | 含义 |
@@ -238,7 +240,7 @@ curl -s -X POST http://127.0.0.1:18600/api/v1/runs/restore \
 | 2 | 用法错误（目录不存在、`--url` 不是 `http://` / `https://`） |
 | 3 | daemon 以其他状态拒绝：403 请求来源不是回环、404、5xx 等 |
 | 4 | 422：归档与本 controller 不兼容、已损坏，目录里没有 `state.tar.gz`，或本机没有该格式的驱动（无法重建运行时） |
-| 5 | 409：成员会话已在库（同一份归档只能恢复一次）、工作目录有未提交改动（加 `--reset` 覆盖）或被活动 run 占用 |
+| 5 | 409：成员会话已在库（同一份归档只能恢复一次）、工作目录有未提交改动（加 `--reset` 放行）或被活动 run 占用 |
 
 ## 注意事项
 

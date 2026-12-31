@@ -678,7 +678,7 @@ def test_rebase_snapshot_rewrites_paths_without_mutating_input(tmp_path: Path) -
 async def test_restore_guards_work_dir_and_retries_converge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """脏目录 409（显式 reset 放行并告警根检出不干净）、同目录活动 run 409、失败后重试收敛
+    """脏目录 409（显式 reset 放行：未跟踪文件被删、无告警）、同目录活动 run 409、失败后重试收敛
     （journal 清理上次留下的目录）。"""
     a = _env(tmp_path / "a")
     state = await _export(a, await _paused_at_gate(a), tmp_path / "state" / _STATE)
@@ -692,8 +692,8 @@ async def test_restore_guards_work_dir_and_retries_converge(
     assert not (dirty / ".workflow-controller").exists()  # 树目录随拒绝清理
     assert (dirty / "notes.txt").read_text(encoding="utf-8") == "user file\n"
     reset = await b.coord.restore_run(state, work_dir=str(dirty), reset=True)
-    assert reset.warnings == ("environment_unverified", "root_checkout_not_clean")
-    assert (dirty / "notes.txt").exists()  # 未跟踪文件不删，但如实告警
+    assert reset.warnings == ("environment_unverified",)
+    assert not (dirty / "notes.txt").exists()  # reset 让目录等于归档状态：未跟踪文件被删
 
     # 同目录已有其他活动 run → 409，零写入
     with pytest.raises(RestoreWorkdirError, match="占用"):

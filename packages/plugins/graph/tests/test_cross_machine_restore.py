@@ -19,7 +19,8 @@ A 有夹具、`HOME` 里有一个本工作流用不到的全局 skill、工作�
 `with_state` 导出 → 下载 zip → 落到 B 解压 → `workflow-controller restore` 子进程 → B 断言暂停态、`/state`
 一致、`definition/` 物化、WIP 留作未提交改动 → SIGKILL B 的 daemon 同参数重启仍是暂停态 → 续跑到底，
 `$SKILLS` 落在 B 的 run 根 → 同一包再恢复一次 → HTTP 回滚 → 改设计 → 续跑，`dist/` 与 X0 原地回滚基线
-逐文件相同 → 篡改（归档打不开、逐文件 sha256 不符）/ 版本 / 脏目录负例零写入。血统（`labels`）与回滚要带的
+逐文件相同 → 篡改（归档打不开、逐文件 sha256 不符）/ 版本 / 脏目录负例零写入 → `--reset` 恢复出的 run
+在暂停态直接回滚被受理、放行后照常续跑（恢复 → 回滚 → 续跑在 reset 路径上成立）。血统（`labels`）与回滚要带的
 作用域代次经 `GET /runs/{id}`、`GET /runs/{id}/scopes` 取，操作状态经 `GET /runs/{id}/operations/{id}`；
 B 本机记录库的直读只作交叉核对。进程内版本见 B3、B5。
 """
@@ -65,6 +66,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _OP_ID = "cp1-regenerate"
+# 第 8 步 reset 恢复出的 run 在放行前对 write-design 的回滚探针
+_RESET_PROBE_OP_ID = "reset-probe"
 _WIP_NOTE = "# WIP\n\nA 机评审者在 cp1-hold 的作用域工作区里留下的未提交笔记。\n"
 # 操作员的事实来源是 HTTP 面（labels 走 GET /runs/{id}，作用域行走 GET /runs/{id}/scopes）；记录库直读只作交叉核对
 _BLOB_SQL = "SELECT blob FROM run_driver_state WHERE run_id = ?"
@@ -282,21 +285,26 @@ def _ledger(machine: _Machine, run_id: str) -> dict[str, Any]:
     }
 
 
-async def _rollback_over_http(machine: _Machine, run_id: str) -> dict[str, Any]:
-    """暂停态经 HTTP 面回滚 [cp1-hold, gen-branches]：expected_epoch 取各节点作用域的当前代次、
+async def _rollback_over_http(
+    machine: _Machine,
+    run_id: str,
+    *,
+    targets: tuple[str, ...] = x0.ROLLBACK_TARGETS,
+    op_id: str = _OP_ID,
+) -> dict[str, Any]:
+    """暂停态经 HTTP 面回滚 targets：expected_epoch 取各节点作用域的当前代次、
     expected_root_epoch 取根作用域的（均经 GET /scopes）；操作状态经 GET /runs/{id}/operations/{op_id}
     等到终相，返回 (回执视图, 回滚前的根代次)。"""
     facts = _ledger(machine, run_id)
-    op_id = b5._post(
+    operation = b5._post(
         machine.client,
         f"/api/v1/runs/{run_id}/driver/op",
         {
             "op": "rollback_nodes",
             "args": {
-                "client_op_id": _OP_ID,
+                "client_op_id": op_id,
                 "targets": [
-                    {"node_id": n, "expected_epoch": facts["scope_epochs"][n]}
-                    for n in x0.ROLLBACK_TARGETS
+                    {"node_id": n, "expected_epoch": facts["scope_epochs"][n]} for n in targets
                 ],
                 "expected_root_epoch": facts["root_epoch"],
             },
@@ -305,10 +313,10 @@ async def _rollback_over_http(machine: _Machine, run_id: str) -> dict[str, Any]:
     views: list[dict[str, Any]] = []
 
     def finished() -> bool:
-        views.append(b5._get(machine.client, f"/api/v1/runs/{run_id}/operations/{op_id}"))
+        views.append(b5._get(machine.client, f"/api/v1/runs/{run_id}/operations/{operation}"))
         return views[-1]["phase"] in ("succeeded", "failed")
 
-    b5._poll(finished, lambda: f"回滚未到终相：{views[-1] if views else op_id}")
+    b5._poll(finished, lambda: f"回滚未到终相：{views[-1] if views else operation}")
     return {**views[-1], "root_epoch_before": facts["root_epoch"]}
 
 
@@ -614,12 +622,23 @@ async def test_cross_machine_export_restore_resume_rollback_and_restart(
         # 四次拒绝：run 列表与记录库各表行数都不变
         assert len(b5._get(b.client, "/api/v1/runs")["runs"]) == runs_before
         assert _table_counts(b.db_path) == tables_before
-        # 显式 --reset 放行：未跟踪文件不删，但如实告警
+        # 显式 --reset 放行：目录被清成归档状态（未跟踪的 notes.txt 已删），根检出干净、无告警
         code, reset = _restore_cli(b, bundle, dirty, "--reset")
-        assert code == 0 and reset["warnings"] == [
-            "environment_unverified",
-            "root_checkout_not_clean",
-        ], reset
+        assert code == 0 and reset["warnings"] == ["environment_unverified"], reset
         assert (reset["parent_run_id"], reset["status"]) == (run_id, "paused")
+        reset_id = reset["run_id"]
         assert len(b5._get(b.client, "/api/v1/runs")["runs"]) == runs_before + 1
-        assert (dirty / "notes.txt").is_file()
+        assert not (dirty / "notes.txt").exists()
+
+        # ── 8b. 恢复 → 回滚：reset 恢复出的 run 还在暂停态，对已集成的 write-design 请求回滚 → 受理。
+        #       此前 notes.txt 留在根检出里，这一步被「根检出存在未提交变化」拒绝。回滚须在放行前做：
+        #       放行后 cp1-hold 的集成会经父侧状态提交把根目录里的未跟踪文件扫进集成线（实测该提交里
+        #       有 notes.txt），之后再回滚就看不出差别 ──────────────────────────────────────────────
+        receipt = await _rollback_over_http(
+            b, reset_id, targets=("write-design",), op_id=_RESET_PROBE_OP_ID
+        )
+        assert receipt["phase"] == "succeeded", receipt
+        # 续跑：放行后重跑 write-design，cp1-hold 再次停到闸门上
+        x0._release_cp2(dirty)
+        assert b5._post(b.client, f"/api/v1/runs/{reset_id}/resume")["accepted"] is True
+        _await_node(b.client, reset_id, "cp1-hold", "running", "cp1-hold 未回到闸门")

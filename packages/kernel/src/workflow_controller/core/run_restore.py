@@ -16,7 +16,8 @@
 
 校验（清单过 Schema、逐文件 sha256、tar 条目只允许相对路径的普通文件、复合版本门相等、
 bundle 在一次性空仓里校验；任一不符 ``RestoreIncompatibleError``、零写入）→ 定工作目录
-（脏目录与被活动 run 占用都拒绝，显式 ``reset`` 才覆盖，永不碰用户 ``.git``）→ 铸新身份
+（脏目录与被活动 run 占用都拒绝，显式 ``reset`` 才放行：覆盖与集成线不符的内容并删掉未跟踪且未被
+忽略的文件，永不碰用户 ``.git``）→ 铸新身份
 （成员会话冲突拒绝）→ 重定位并物化（§8.4 八处路径映射、驱动快照经 ``rebase_snapshot`` 钩子
 改写、私有仓从 bundle 重建、根检出、``status.json`` 三键重写并落账、作用域 worktree 与 WIP）
 → 记录单事务导入并复用 boot 恢复链重建驱动。步 2 之后失败即回滚本次写入，工作目录本身不删；
@@ -91,7 +92,7 @@ class RestoreIncompatibleError(ValueError):
 
 
 class RestoreWorkdirError(RuntimeError):
-    """工作目录不可用：相对集成线有未提交改动（显式 reset 才覆盖）或已被其他活动 run 占用。"""
+    """工作目录不可用：相对集成线有未提交改动（显式 reset 才放行）或已被其他活动 run 占用。"""
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,7 @@ class RestoreWorkspace(Protocol):
     async def verify_bundle(bundle: Path, scratch_dir: Path) -> None: ...
     async def init_from_bundle(self, bundle: Path) -> None: ...
     async def checkout_root(self) -> None: ...
+    async def clean_untracked(self) -> None: ...
     async def root_matches_line(
         self, exclude_pathspecs: Sequence[str] = (), *, missing_ok: bool = False
     ) -> bool: ...
@@ -264,10 +266,15 @@ class RunRestoreService:
                     workspace.root_matches_line, _REBIND_EXCLUDES, missing_ok=True
                 ):
                     raise RestoreWorkdirError(
-                        f"工作目录相对集成线有未提交改动，显式 reset 才覆盖：{work_root}"
+                        f"工作目录相对集成线有未提交改动，显式 reset 才放行：{work_root}"
                     )
-                # 物化：根检出 → run 根与树目录文件 → 提示与 status.json 落账 → worktree 与 WIP
+                # 物化：根检出（reset 时再清未跟踪文件）→ run 根与树目录文件 → 提示与 status.json 落账
+                # → worktree 与 WIP
                 await self._repo(workspace.checkout_root)
+                if reset:
+                    # reset = 让目录等于归档状态：read-tree 只覆盖集成线上的文件，未跟踪的留在原地，
+                    # 回滚受理前的根检出干净检查（git status）会把它们算脏
+                    await self._repo(workspace.clean_untracked)
                 touched = await asyncio.to_thread(
                     _materialize_files, unpacked, files, plan, workspace.tree_dir
                 )
@@ -286,6 +293,8 @@ class RunRestoreService:
                     await self._repo(
                         workspace.commit_root_files, [plan.prompt_path], _RESTORE_COMMIT_MESSAGE
                     )
+                # clean 之后仍与集成线不符就告警（例如保留下来的嵌套 git 仓）；与回滚受理前的
+                # git status 同语义
                 if not await self._repo(workspace.root_matches_line):
                     warnings.append(W_ROOT_NOT_CLEAN)
             except BaseException:

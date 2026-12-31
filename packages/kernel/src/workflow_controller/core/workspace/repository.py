@@ -479,14 +479,37 @@ class WorkspaceRepository:
             cwd=self.root_dir,
         )
 
+    async def clean_untracked(self) -> None:
+        """删除根目录里未跟踪且未被忽略的文件与目录（``git clean -fd``，紧随 ``checkout_root``）：
+        reset 恢复时让目录等于归档状态。``read-tree`` 只覆盖集成线上的文件，未跟踪的原样留下，
+        回滚受理前的根检出干净检查（``git status``）会把它们算脏。未跟踪以集成线为准：用户仓自己
+        跟踪但不在集成线上的文件同样删除；被忽略以检出后的 ``.gitignore`` 为准。
+
+        不带 ``-x``：被 ``.gitignore`` 忽略的文件（``node_modules``、``.venv``、构建产物）保留；
+        不带 ``-ff``：嵌套 git 仓（含 ``.git`` 的目录，无提交的也一样）保留，git 只打一行
+        ``Skipping repository``；
+        ``-e .workflow-controller``：私有仓住根目录之内、不在集成线树上，不排除会被一并删掉；
+        用户 ``.git`` 是 git 的特殊路径，``git status`` 从不把它列为未跟踪，``git clean`` 也不删
+        （分离环境、用户仓另有 HEAD 时也如此）。
+        """
+        await self._run_repo_git(
+            ["clean", "-fd", "-e", ".workflow-controller"],
+            work_tree=self.root_dir,
+            cwd=self.root_dir,
+        )
+
     async def root_matches_line(
         self, exclude_pathspecs: Sequence[str] = (), *, missing_ok: bool = False
     ) -> bool:
         """根目录现有内容是否恰等于集成线（临时索引比对，不碰共享索引与工作区文件）。
 
-        临时索引只装工作区现状（排除规格略过恢复服务自己要重写的文件；用户 ``.git`` 与托管
-        目录固定排除），再与集成线比：新增 / 修改 / 类型变化一律算改动；集成线上有而目录里
-        没有的文件在 ``missing_ok`` 下不算（全新检出会补齐）。目录不存在视为相等。
+        临时索引先装集成线（``read-tree``）再用 ``add -A`` 更新成工作区现状（不带 ``--force``：
+        与回滚受理前的 ``git status --porcelain`` 同语义；用户 ``.git``、托管目录与排除规格略过的
+        路径保持集成线版本），再与集成线比：集成线上有的文件照常比对（含被忽略但在树上的），
+        不在树上又被忽略的文件跳过，不在树上且未被忽略的算新增；修改 / 类型变化一律算改动；
+        集成线上有而目录里没有的文件在 ``missing_ok`` 下不算（全新检出会补齐）。git 无法把目录
+        现状装进索引（如仅 init 无提交的嵌套仓，``add`` 报 does not have a commit checked out）
+        也视为不符。目录不存在视为相等。
         """
         if not self.root_dir.is_dir():
             return True
@@ -495,17 +518,13 @@ class WorkspaceRepository:
             self._run_repo_git, work_tree=self.root_dir, cwd=self.root_dir, index_file=temp_index
         )
         try:
-            await git(
-                [
-                    "add",
-                    "-A",
-                    "--force",
-                    "--",
-                    ".",
-                    *_BASELINE_EXCLUDE_PATHSPECS,
-                    *exclude_pathspecs,
-                ]
-            )
+            await git(["read-tree", ROOT_INTEGRATION_REF])
+            try:
+                await git(
+                    ["add", "-A", "--", ".", *_BASELINE_EXCLUDE_PATHSPECS, *exclude_pathspecs]
+                )
+            except WorkspaceRepositoryError:
+                return False
             status = await git(["diff", "--cached", "--name-status", ROOT_INTEGRATION_REF])
         finally:
             temp_index.unlink(missing_ok=True)
