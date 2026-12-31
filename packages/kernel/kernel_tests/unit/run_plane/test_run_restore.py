@@ -198,10 +198,12 @@ async def test_repository_rebuilds_from_bundle_root_line_and_worktrees(tmp_path:
 
 class _Layout:
     """A 侧的合成 run：$SKILLS 根（入口 skill 带 skills.json 标记）、agents、工作目录（带私有仓、
-    状态文件与用户提示）、run 根冻结程序、成员会话行、驱动快照与一棵带活动作用域的树。"""
+    状态文件与用户提示）、run 根冻结程序、成员会话行、驱动快照与一棵带活动作用域的树。
+    session_id 可换：同一实例要接受两份不同归档时，成员会话 id 不能相同。"""
 
-    def __init__(self, tmp: Path) -> None:
+    def __init__(self, tmp: Path, *, session_id: str = "s1") -> None:
         self.tmp = tmp
+        self.session_id = session_id
         self.skills = tmp / "skills"
         self.entry = self.skills / "entry-skill" / "workflows" / "op.yaml"
         self.entry.parent.mkdir(parents=True)
@@ -263,8 +265,8 @@ class _Layout:
         self.scope_path = scope.path
         await self.events.upsert_roster(
             {
-                "id": "s1",
-                "name": "s1",
+                "id": self.session_id,
+                "name": self.session_id,
                 "role": "executor",
                 "state": "idle",
                 "loop_status": "no",
@@ -273,7 +275,9 @@ class _Layout:
                 "last_activity": _NOW,
             }
         )
-        await self.store.attach_session(run.run_id, "s1", role="executor", context="node=n1")
+        await self.store.attach_session(
+            run.run_id, self.session_id, role="executor", context="node=n1"
+        )
         self.blob = {
             "schema_version": 1,
             "yaml_path": str(program / "op.yaml"),

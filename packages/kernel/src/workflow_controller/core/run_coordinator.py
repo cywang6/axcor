@@ -659,6 +659,10 @@ class RunCoordinator:
         # 重载定义串行锁：冻结/换装/入口清单推进为一次原子序列，防并发
         # 重载把对方尚未换装完成的冻结面当陈旧面清走
         self._reload_lock = asyncio.Lock()
+        # 恢复全局互斥：五步全程串行（占用检查、journal 清理、物化、记录导入、运行时登记）。
+        # asyncio.Lock 而非 threading.Lock：恢复只在主 loop 的请求协程里跑，不像带状态导出
+        # 在后台线程的独立事件循环里跑
+        self._restore_lock = asyncio.Lock()
         # stop 受理标记：_spawn 同步复查，关闭 mint→spawn 窗口竞态
         # （标记在 _spawn 拒绝拉起或 run 任务退出时清除）
         self._stop_marked: set[str] = set()
@@ -1143,7 +1147,13 @@ class RunCoordinator:
     async def restore_run(
         self, source_dir: Path, *, work_dir: str | None = None, reset: bool = False
     ) -> RestoreResult:
-        """把状态归档（运行包目录或 state.tar.gz）恢复为暂停态的新 run（设计稿 §8.3 五步）。"""
+        """把状态归档（运行包目录或 state.tar.gz）恢复为暂停态的新 run（设计稿 §8.3 五步）。
+
+        全局互斥：并发的恢复请求在这里串行，同一归档的第二个请求等第一个完成后才做占用检查，
+        落到既有的 409（同目录 → 工作目录已被活动 run 占用；另一目录 → 成员会话已存在于本库），
+        而不是两个请求同时通过检查、交错检出根目录与重写 status.json 后以底层冲突失败；
+        journal「run 已不在记录库即死尝试」的清理也不再与处理中的恢复赛跑。
+        """
         service = RunRestoreService(
             run_store=self._run_store,
             run_root_fn=self.run_data_root,
@@ -1153,7 +1163,8 @@ class RunCoordinator:
             workspace_for=self._restore_workspace,
             workspace_error=WorkspaceRepositoryError,
         )
-        return await service.restore(source_dir, work_dir=work_dir, reset=reset)
+        async with self._restore_lock:
+            return await service.restore(source_dir, work_dir=work_dir, reset=reset)
 
     # ── 驱动通道 ────────────────────────────────────────────────
 

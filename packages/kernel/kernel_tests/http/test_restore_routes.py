@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""恢复端点路由面（B4）：回环检查、body 校验、错误码映射，以及真归档经真协调器恢复的 201 回执。"""
+"""恢复端点路由面（B4）：回环检查、body 校验、错误码映射，以及真归档经真协调器恢复的 201 回执；
+并发恢复在协调器里全局互斥（同归档串行落 409、不同归档都成功）。"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,7 +34,12 @@ from workflow_controller.api.run_api import (
     RunApiRestoreConflictError,
     RunApiRestoreIncompatibleError,
 )
-from workflow_controller.core.run_restore import JOURNAL_NAME
+from workflow_controller.core.run_restore import (
+    JOURNAL_NAME,
+    W_ENVIRONMENT_UNVERIFIED,
+    RestoreResult,
+    RestoreWorkdirError,
+)
 from workflow_controller.core.run_state_export import STATE_ARCHIVE_NAME
 
 from ..unit.run_plane.test_run_restore import _exporter, _Layout
@@ -248,8 +255,108 @@ async def test_restore_reports_unrecoverable_driver_as_incompatible(
         assert resp.json()["detail"].startswith("驱动无法重建：格式 fake@1 没有驱动工厂")
         assert await h.store.list_runs(include_implicit=True) == []
         assert not (work / ".workflow-controller").exists()
-        journal = h.coord.runs_data_root() / JOURNAL_NAME
-        attempts = [json.loads(line) for line in journal.read_text().splitlines()]
+        attempts = _journal(h)
         assert len(attempts) == 1 and not Path(attempts[0]["run_root"]).exists()
+    finally:
+        await h.coord.shutdown()
+
+
+def _journal(h: Harness) -> list[dict[str, Any]]:
+    """runs 根的恢复 journal（每行一次尝试）。"""
+    path = h.coord.runs_data_root() / JOURNAL_NAME
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+# ── 并发恢复：协调器全局互斥 ──────────────────────────────────────────
+
+
+async def test_concurrent_restores_of_same_archive_to_same_dir_are_serialized(
+    tmp_path: Path,
+) -> None:
+    """同一归档并发恢复到同一目录：协调器全局互斥让两个请求串行——恰一个成功，另一个等第一个完成后
+    落到既有的占用检查（工作目录已被活动 run 占用 → 409），不是两个请求同时通过检查、交错检出
+    根目录与重写 status.json 后的底层冲突；runs 根、树目录、提示目录只有成功那个的残留，journal
+    只有一条且是活的（不串行时两个请求都在导入前各记一条）。"""
+    _, package = await _archive(tmp_path)
+    h = Harness(tmp_path / "b")
+    work = tmp_path / "b" / "wd"
+    try:
+        outcomes = await asyncio.gather(
+            h.coord.restore_run(package, work_dir=str(work)),
+            h.coord.restore_run(package, work_dir=str(work)),
+            return_exceptions=True,
+        )
+        [done] = [o for o in outcomes if isinstance(o, RestoreResult)]
+        [refused] = [o for o in outcomes if o is not done]
+        assert isinstance(refused, RestoreWorkdirError) and "占用" in str(refused), refused
+        assert done.warnings == (W_ENVIRONMENT_UNVERIFIED,)
+        assert [r.run_id for r in await h.store.list_runs(include_implicit=True)] == [done.run_id]
+        runs_root = h.coord.runs_data_root()
+        assert [p.name for p in runs_root.iterdir() if not p.name.startswith(".")] == [done.run_id]
+        assert [p.name for p in (work / ".workflow-controller" / "scopes").iterdir()] == [
+            done.run_id
+        ]
+        assert sorted(p.name for p in (work / ".workflow").iterdir()) == [
+            done.run_id,
+            "status.json",
+        ]
+        assert [e["new_run_id"] for e in _journal(h)] == [done.run_id]
+    finally:
+        await h.coord.shutdown()
+
+
+async def test_concurrent_restores_of_different_archives_both_succeed(tmp_path: Path) -> None:
+    """两份不同归档（成员会话 id 不同）并发恢复到不同目录：串行执行互不破坏，都成功、都落暂停态，
+    journal 两条都是活的。"""
+    packages = []
+    for name, session_id in (("a1", "s1"), ("a2", "s2")):
+        layout = _Layout(tmp_path / name, session_id=session_id)
+        run_id = await layout.seed()
+        package = tmp_path / f"pkg-{name}"
+        await _exporter(layout).export(run_id, dest=package / STATE_ARCHIVE_NAME)
+        packages.append(package)
+    h = Harness(tmp_path / "b")
+    try:
+        results = await asyncio.gather(
+            *(
+                h.coord.restore_run(package, work_dir=str(tmp_path / "b" / f"wd-{i}"))
+                for i, package in enumerate(packages)
+            )
+        )
+        assert len({r.run_id for r in results}) == 2
+        runs = {r.run_id: r for r in await h.store.list_runs(include_implicit=True)}
+        assert all(runs[r.run_id].status == "paused" for r in results)
+        assert sorted(e["new_run_id"] for e in _journal(h)) == sorted(r.run_id for r in results)
+    finally:
+        await h.coord.shutdown()
+
+
+async def test_concurrent_restore_requests_get_201_and_designed_409(tmp_path: Path) -> None:
+    """路由级：同一归档并发 POST 两次（不同目录）→ 一个 201 一个 409，detail 是设计文案「成员会话…
+    已存在于本库」，不是 500 或底层冲突；被拒的落点目录不出现任何东西，journal 只有 201 那条。"""
+    _, package = await _archive(tmp_path)
+    h = Harness(tmp_path / "b")
+    work_dirs = [tmp_path / "b" / name for name in ("wd1", "wd2")]
+    try:
+        responses = await asyncio.gather(
+            *(
+                h.client.post(
+                    "/api/v1/runs/restore",
+                    json={"source": str(package), "work_dir": {"path": str(work)}},
+                )
+                for work in work_dirs
+            )
+        )
+        assert sorted(r.status_code for r in responses) == [201, 409], [r.text for r in responses]
+        [ok] = [r for r in responses if r.status_code == 201]
+        [refused] = [r for r in responses if r.status_code == 409]
+        detail = refused.json()["detail"]
+        assert "成员会话" in detail and "已存在于本库" in detail, detail
+        [refused_dir] = [w for w in work_dirs if w.resolve() != Path(ok.json()["work_dir"])]
+        assert not refused_dir.exists()
+        assert len(await h.store.list_runs(include_implicit=True)) == 1
+        assert [e["new_run_id"] for e in _journal(h)] == [ok.json()["run_id"]]
     finally:
         await h.coord.shutdown()
